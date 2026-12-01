@@ -180,6 +180,30 @@ void main() {
                 float streak = valueNoise(vec2(wallCoord.x * 2.2, wallCoord.y * 0.18));
                 albedo *= mix(1.0, mix(0.68, 0.84, streak), rainWetness * 0.7);
                 roughness = mix(roughness, 0.28, rainWetness * 0.6);
+
+                // Phase 5 Procedural Neon Holographic Commercial Signage (lower-mid street facades, Q64:A)
+                if (inWorldPos.y > 4.6 && inWorldPos.y < 16.5) {
+                    vec2 signCell = floor(wallCoord / vec2(7.5, 5.2));
+                    vec2 signUv = fract(wallCoord / vec2(7.5, 5.2));
+                    float signSeed = hash12(signCell + floor(inWorldPos.xz * 0.02));
+                    bool hasSign = (signSeed > 0.76) &&
+                                   (signUv.x > 0.12 && signUv.x < 0.88) &&
+                                   (signUv.y > 0.24 && signUv.y < 0.76);
+                    if (hasSign) {
+                        float border = step(signUv.x, 0.16) + step(0.84, signUv.x) +
+                                       step(signUv.y, 0.29) + step(0.71, signUv.y);
+                        float glyphBar = step(0.45, valueNoise(vec2(signUv.x * 16.0, signUv.y * 8.0) + signCell));
+                        float scanline = 0.78 + 0.22 * sin(signUv.y * 72.0 + time * 4.5);
+                        vec3 cyanSign = vec3(0.08, 0.90, 1.0);
+                        vec3 amberSign = vec3(1.0, 0.46, 0.12);
+                        vec3 magentaSign = vec3(1.0, 0.16, 0.58);
+                        vec3 signCol = (signSeed > 0.91) ? magentaSign : ((signSeed > 0.84) ? amberSign : cyanSign);
+                        float glowMask = clamp(border * 0.9 + glyphBar * 0.65, 0.0, 1.0) * scanline;
+                        albedo = vec3(0.03, 0.04, 0.06);
+                        roughness = 0.10;
+                        emissive += signCol * glowMask * (0.45 + 2.8 * nightFactor);
+                    }
+                }
             }
         } else if (N.y > 0.7 && emissiveIntensity < 0.05) {
             float n = fbm(inWorldPos.xz * 0.35);
@@ -233,6 +257,34 @@ void main() {
         float puddleHeight = fbm(p * 0.09 + vec2(4.2, -2.7));
         float puddleMask = smoothstep(0.62 - 0.32 * rainWetness, 0.72 - 0.25 * rainWetness, puddleHeight) * rainWetness;
 
+        // Phase 5 Urban Street Micro-Details: lane markings, zebra crosswalks & cast-iron manhole covers (Q64:A)
+        vec2 roadLocal = mod(p + vec2(150.0), vec2(300.0)) - vec2(150.0);
+        float nearMainX = abs(roadLocal.x);
+        float nearMainZ = abs(roadLocal.y);
+        float centerDashZ = step(nearMainX, 0.14) * step(0.45, fract(p.y * 0.18)) * step(18.0, nearMainZ);
+        float centerDashX = step(nearMainZ, 0.14) * step(0.45, fract(p.x * 0.18)) * step(18.0, nearMainX);
+        float edgeLineZ = step(abs(nearMainX - 7.8), 0.11) * step(18.0, nearMainZ);
+        float edgeLineX = step(abs(nearMainZ - 7.8), 0.11) * step(18.0, nearMainX);
+
+        float crossZ = step(abs(nearMainZ - 15.5), 1.9) * step(nearMainX, 7.6) * step(0.45, fract(p.x * 0.95));
+        float crossX = step(abs(nearMainX - 15.5), 1.9) * step(nearMainZ, 7.6) * step(0.45, fract(p.y * 0.95));
+        float paintMask = clamp(centerDashZ + centerDashX + edgeLineZ + edgeLineX + crossZ + crossX, 0.0, 1.0);
+        vec3 paintColor = ((centerDashZ + centerDashX) > 0.5) ? vec3(0.82, 0.64, 0.14) : vec3(0.76, 0.78, 0.80);
+        float paintWear = mix(0.65, 1.0, aggregate);
+        albedo = mix(albedo, paintColor * paintWear, paintMask * 0.82);
+
+        // Cast-iron drainage manhole covers along boulevard curbs
+        vec2 manholeGrid = floor(p / 22.0);
+        vec2 manholeLocal = fract(p / 22.0) * 22.0 - vec2(11.0);
+        float manholeDist = length(manholeLocal);
+        float manholeMask = (1.0 - smoothstep(0.46, 0.52, manholeDist)) * step(0.62, hash12(manholeGrid));
+        if (manholeMask > 0.05) {
+            float ridge = 0.5 + 0.5 * sin(manholeDist * 42.0);
+            albedo = mix(albedo, vec3(0.14, 0.15, 0.17) * (0.8 + 0.25 * ridge), manholeMask);
+            metallic = mix(metallic, 0.80, manholeMask);
+            roughness = mix(roughness, mix(0.34, 0.16, rainWetness), manholeMask);
+        }
+
         float dampFactor = mix(1.0, 0.52, rainWetness * 0.75);
         albedo *= mix(dampFactor, 0.36, puddleMask);
 
@@ -253,8 +305,9 @@ void main() {
     }
 
     // Subtle lock-free audio-reactive neon micro-pulsation driven by engine/urban low-frequency energy
+    // Clamped well below FP16 max (65504) to prevent Inf/NaN propagation into mediump post passes
     float neonPulse = 1.0 + clamp(uFrame.audioReactiveParams.z, 0.0, 1.0) * 0.08 * sin(time * 24.0 + inWorldPos.x * 0.3);
-    emissive = clamp(emissive * neonPulse, vec3(0.0), vec3(64.0));
+    emissive = clamp(emissive * neonPulse, vec3(0.0), vec3(24.0));
 
     // Unjittered UV-space motion vector (currUv - prevUv) for SGSR 2.0 & TAAU
     vec2 currNdc = inCurrClipPos.xy / max(inCurrClipPos.w, 1e-5);

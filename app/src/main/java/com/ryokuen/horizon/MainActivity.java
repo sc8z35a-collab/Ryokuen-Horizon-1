@@ -2,6 +2,8 @@ package com.ryokuen.horizon;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.GameManager;
+import android.app.GameState;
 import android.content.Context;
 import android.content.res.AssetManager;
 import android.graphics.Color;
@@ -31,15 +33,18 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 3).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 5).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
- * - Android 16 BasicEnvelopeBuilder haptics + Android 17 background audio & anomaly profiling hooks.
- * - Adaptive large-screen layout + touch/gyroscope/USB-BT gamepad abstraction.
+ * - Android 16 BasicEnvelopeBuilder haptics + Android 17 PQC ML-DSA-65 Save Vault,
+ *   Background Audio Hardening, large-screen arbitrary resizability & TRIGGER_TYPE_ANOMALY hooks.
+ * - Android Game State API (GameManager.setGameState) synchronized with 3x3 arena streaming state.
+ * - Act 5 three-branch verdict HUD panel + tamper-recovery status banner.
  */
 public final class MainActivity extends Activity
         implements SurfaceHolder.Callback, Choreographer.FrameCallback, SensorEventListener {
 
     static {
+        // Static APK-embedded native library load only (Android 17 Safer Native DCL compliant; never System.load)
         System.loadLibrary("ryokuen_engine");
     }
 
@@ -57,6 +62,8 @@ public final class MainActivity extends Activity
                                        boolean toggleVehicle, boolean cycleWeather,
                                        boolean advanceTimeFast);
     private native void nativeTriggerScanPulse(long handle);
+    private native boolean nativeSelectVerdict(long handle, int verdictCode);
+    private native void nativeNoteTamperRecovery(long handle);
     private native void nativeOnMemoryAnomaly(long handle);
     private native void nativeOnTrimMemory(long handle, int trimLevel);
     private native String nativeGetTelemetryJson(long handle);
@@ -66,14 +73,23 @@ public final class MainActivity extends Activity
     private long engineHandle = 0L;
     private boolean surfaceReady = false;
     private boolean running = false;
+    private boolean activityResumed = false;
+    private boolean audioActive = false;
+    private boolean verdictPanelVisible = false;
 
     private SurfaceView surfaceView;
     private TextView hudTelemetryView;
+    private LinearLayout verdictPanel;
     private KeystoreSaveVault saveVault;
     private HapticsEngine hapticsEngine;
     private AnomalyProfilerBridge anomalyProfilerBridge;
+    private GameManager gameManager;
     private SensorManager sensorManager;
     private Sensor gyroSensor;
+
+    private int lastGameStateMode = -1;
+    private boolean lastGameStateLoading = false;
+    private String vaultStatusTag = "";
 
     private int movePointerId = -1;
     private float moveOriginX = 0f;
@@ -103,10 +119,13 @@ public final class MainActivity extends Activity
         saveVault = new KeystoreSaveVault(this);
         hapticsEngine = new HapticsEngine(this);
         anomalyProfilerBridge = new AnomalyProfilerBridge();
+        gameManager = getSystemService(GameManager.class);
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
             gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         }
+
+        updateGameState(true, GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
 
         long totalRamBytes = 12L * 1024L * 1024L * 1024L;
         ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
@@ -124,13 +143,68 @@ public final class MainActivity extends Activity
                 nativeOnMemoryAnomaly(engineHandle);
             }
         });
-        byte[] saved = saveVault.loadWithFallback("autosave");
-        if (saved != null && engineHandle != 0L) {
-            nativeRestoreSave(engineHandle, saved);
+
+        KeystoreSaveVault.LoadResult loadRes = saveVault.loadWithDiagnostics("autosave");
+        if (loadRes.plaintext != null && engineHandle != 0L) {
+            boolean restored = nativeRestoreSave(engineHandle, loadRes.plaintext);
+            if (!restored) {
+                nativeNoteTamperRecovery(engineHandle);
+                vaultStatusTag = "[SAVE REJECTED -> FRESH] ";
+            } else if (loadRes.recoveredFromBackup) {
+                nativeNoteTamperRecovery(engineHandle);
+                vaultStatusTag = "[BACKUP V" + loadRes.envelopeVersion + " RECOVERED] ";
+            } else if (loadRes.envelopeVersion == 3) {
+                vaultStatusTag = "[PQC-V3] ";
+            }
+        } else if (loadRes.tamperDetected && engineHandle != 0L) {
+            nativeNoteTamperRecovery(engineHandle);
+            vaultStatusTag = "[VAULT TAMPER -> FRESH] ";
         }
 
         buildAdaptiveLayout();
         configureEdgeToEdgeImmersive();
+    }
+
+    private void updateGameState(boolean isLoading, int mode) {
+        if (gameManager == null) {
+            return;
+        }
+        if (mode == lastGameStateMode && isLoading == lastGameStateLoading) {
+            return; // Deduplicate IPC calls to avoid Android 17 excessive Binder anomaly triggers
+        }
+        lastGameStateMode = mode;
+        lastGameStateLoading = isLoading;
+        try {
+            gameManager.setGameState(new GameState(isLoading, mode));
+        } catch (RuntimeException ignored) {
+            // Non-fatal if OEM ROM restricts GameManager state transitions
+        }
+    }
+
+    private void setForegroundAudioActive(boolean requestedActive) {
+        boolean allowed = requestedActive && activityResumed && hasWindowFocus();
+        if (allowed == audioActive || engineHandle == 0L) {
+            return;
+        }
+        audioActive = allowed;
+        nativeSetAudioActive(engineHandle, audioActive);
+    }
+
+    private void applyVerdictSelection(int verdictCode) {
+        if (engineHandle == 0L) {
+            return;
+        }
+        if (nativeSelectVerdict(engineHandle, verdictCode)) {
+            hapticsEngine.playImpactThud(0.8f);
+            verdictPanelVisible = false;
+            if (verdictPanel != null) {
+                verdictPanel.setVisibility(View.GONE);
+            }
+            byte[] payload = nativeSerializeSave(engineHandle);
+            if (payload != null) {
+                saveVault.saveAtomic("autosave", payload);
+            }
+        }
     }
 
     private void buildAdaptiveLayout() {
@@ -149,7 +223,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // Phase 4 Aliased RenderGraph + 5-District Stream + Horizon-Log Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 5 Arena+HLOD+LocalRead Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -192,6 +266,23 @@ public final class MainActivity extends Activity
                 Gravity.TOP | Gravity.END);
         actLp.setMargins(24, 24, 24, 24);
         root.addView(actions, actLp);
+
+        // Act 5 Three-Branch Verdict Modal Bar (hidden until all 6 Civic Grid nodes are decrypted, Q68:A)
+        verdictPanel = new LinearLayout(this);
+        verdictPanel.setOrientation(LinearLayout.HORIZONTAL);
+        verdictPanel.setBackgroundColor(Color.argb(190, 14, 22, 34));
+        verdictPanel.setPadding(16, 12, 16, 12);
+        verdictPanel.setVisibility(View.GONE);
+        verdictPanel.addView(createHudButton("1: BROADCAST", v -> applyVerdictSelection(1)));
+        verdictPanel.addView(createHudButton("2: BARGAIN", v -> applyVerdictSelection(2)));
+        verdictPanel.addView(createHudButton("3: BURY", v -> applyVerdictSelection(3)));
+
+        FrameLayout.LayoutParams verdictLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        verdictLp.setMargins(24, 24, 24, 36);
+        root.addView(verdictPanel, verdictLp);
 
         setContentView(root);
     }
@@ -349,6 +440,7 @@ public final class MainActivity extends Activity
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (engineHandle != 0L) {
+            updateGameState(true, GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
             surfaceReady = nativeSetSurface(engineHandle, holder.getSurface());
         }
     }
@@ -383,35 +475,53 @@ public final class MainActivity extends Activity
             vehicleTogglePulse = false;
             weatherCyclePulse = false;
 
-            int hapticFlags = nativeRenderFrame(engineHandle);
+            int frameFlags = nativeRenderFrame(engineHandle);
             long nowMs = System.currentTimeMillis();
-            if ((hapticFlags & 4) != 0) {
+            if ((frameFlags & 4) != 0) {
                 hapticsEngine.playImpactThud(0.75f);
-            } else if ((hapticFlags & 1) != 0) {
+            } else if ((frameFlags & 1) != 0) {
                 hapticsEngine.playGearShiftPulse();
-            } else if ((hapticFlags & 2) != 0 && (nowMs - lastDriftHapticMs) > 220L) {
+            } else if ((frameFlags & 2) != 0 && (nowMs - lastDriftHapticMs) > 220L) {
                 lastDriftHapticMs = nowMs;
                 hapticsEngine.playImpactThud(0.45f);
             }
 
+            // Couple Android Game State API isLoading with live 3x3 arena DMA streaming (Q69:A)
+            boolean streamingBusy = (frameFlags & 8) != 0;
+            updateGameState(streamingBusy, GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
+
+            // Toggle Act 5 three-branch verdict bar without per-frame layout invalidation (Q68:A)
+            boolean shouldShowVerdict = (frameFlags & 16) != 0;
+            if (shouldShowVerdict != verdictPanelVisible && verdictPanel != null) {
+                verdictPanelVisible = shouldShowVerdict;
+                verdictPanel.setVisibility(shouldShowVerdict ? View.VISIBLE : View.GONE);
+            }
+
             if (nowMs - lastHudUpdateMs >= 400L) {
                 lastHudUpdateMs = nowMs;
-                hudTelemetryView.setText("RYOKUEN HORIZON // " + nativeGetTelemetryJson(engineHandle));
+                hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + nativeGetTelemetryJson(engineHandle));
             }
         }
         Choreographer.getInstance().postFrameCallback(this);
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // Android 17 Background Audio Hardening: restrict AAudio strictly to focused foreground state (Q67:A)
+        setForegroundAudioActive(hasFocus);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         configureEdgeToEdgeImmersive();
         if (sensorManager != null && gyroSensor != null) {
             sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
         }
-        if (engineHandle != 0L) {
-            nativeSetAudioActive(engineHandle, true);
-        }
+        setForegroundAudioActive(true);
+        updateGameState(false, GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE);
         running = true;
         Choreographer.getInstance().postFrameCallback(this);
     }
@@ -419,18 +529,28 @@ public final class MainActivity extends Activity
     @Override
     protected void onPause() {
         running = false;
+        activityResumed = false;
         Choreographer.getInstance().removeFrameCallback(this);
         if (sensorManager != null) {
             sensorManager.unregisterListener(this);
         }
+        setForegroundAudioActive(false);
+        updateGameState(false, GameState.MODE_NONE);
         if (engineHandle != 0L) {
-            nativeSetAudioActive(engineHandle, false);
             byte[] payload = nativeSerializeSave(engineHandle);
             if (payload != null) {
                 saveVault.saveAtomic("autosave", payload);
             }
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        activityResumed = false;
+        setForegroundAudioActive(false);
+        updateGameState(false, GameState.MODE_NONE);
+        super.onStop();
     }
 
     @Override
@@ -443,6 +563,7 @@ public final class MainActivity extends Activity
 
     @Override
     protected void onDestroy() {
+        setForegroundAudioActive(false);
         if (engineHandle != 0L) {
             nativeDestroy(engineHandle);
             engineHandle = 0L;

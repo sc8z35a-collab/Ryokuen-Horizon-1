@@ -41,7 +41,7 @@ struct WorldChunkHeader {
     std::array<uint8_t, 32> sha256{};
 };
 
-// Octahedral 8-direction billboard HLOD impostor proxy for distant skyline cells (Q57:A)
+// Octahedral 8-direction billboard/silhouette HLOD impostor proxy for distant skyline cells (Q57:A, Q63:A)
 struct OctahedralHlodProxy {
     CellCoord cell{};
     DistrictType district{DistrictType::NeonCore};
@@ -62,7 +62,7 @@ struct StreamedCellData {
 
 // 5-District 2.25 km^2 (5x5 grid x 300m cells = 1500m x 1500m) Asynchronous/Budgeted Cell Streamer
 // Maintains a 3x3 high-detail active window around player + octahedral HLOD impostors for distant cells,
-// enforcing fail-closed chunk SHA-256 & geometry budget hard-clamps (Q57:A / Q59:A).
+// enforcing fail-closed chunk SHA-256 & geometry budget hard-clamps (Q57:A / Q59:A / Q63:A).
 class WorldStreamer {
 public:
     static constexpr int32_t kGridMin = -2;
@@ -80,6 +80,7 @@ public:
     [[nodiscard]] static const char* districtName(DistrictType d) noexcept;
     [[nodiscard]] static uint8_t computeOctantDirection(const math::Vec3& cameraPos,
                                                         const math::Vec3& cellCenter) noexcept;
+    [[nodiscard]] static uint64_t cellKey(CellCoord c) noexcept;
 
     // Deterministic chunk generation -> verified binary chunk serialization -> fail-closed validation
     [[nodiscard]] static std::vector<std::byte> serializeVerifiedCellChunk(CellCoord coord, uint32_t worldSeed);
@@ -94,10 +95,16 @@ public:
     void evictAll() noexcept;
 
     [[nodiscard]] uint32_t activeCellCount() const noexcept { return static_cast<uint32_t>(activeCells_.size()); }
+    [[nodiscard]] uint32_t targetWindowCellCount() const noexcept;
+    [[nodiscard]] bool isStreamingBusy() const noexcept { return activeCellCount() < targetWindowCellCount(); }
+    [[nodiscard]] uint64_t worldRevision() const noexcept { return worldRevision_; }
     [[nodiscard]] uint32_t rejectedChunkCount() const noexcept { return rejectedChunks_; }
     [[nodiscard]] uint64_t totalResidentBytes() const noexcept;
     [[nodiscard]] DistrictType currentDistrict() const noexcept { return currentDistrict_; }
     [[nodiscard]] CellCoord currentCenterCell() const noexcept { return currentCenter_; }
+    [[nodiscard]] const std::unordered_map<uint64_t, StreamedCellData>& activeCells() const noexcept {
+        return activeCells_;
+    }
     [[nodiscard]] const std::vector<OctahedralHlodProxy>& distantHlodProxies() const noexcept {
         return hlodProxies_;
     }
@@ -106,7 +113,6 @@ public:
     void gatherActiveColliders(std::vector<AabbCollider>& outColliders) const;
 
 private:
-    static uint64_t cellKey(CellCoord c) noexcept;
     static CityMeshData generateDistrictCellMesh(CellCoord coord, DistrictType district, uint32_t worldSeed);
 
     uint32_t worldSeed_{20290417U};
@@ -114,6 +120,7 @@ private:
     DistrictType currentDistrict_{DistrictType::NeonCore};
     std::unordered_map<uint64_t, StreamedCellData> activeCells_;
     std::vector<OctahedralHlodProxy> hlodProxies_;
+    uint64_t worldRevision_{0ULL};
     uint32_t rejectedChunks_{0U};
 };
 

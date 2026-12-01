@@ -510,11 +510,14 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
 
 void VulkanTbdrRenderer::updateSubpassInputDescriptors() {
     const std::array<VkImageView, 4> views{gbuf0_.view, gbuf1_.view, gbuf2_.view, depth_.view};
+    const VkImageLayout colorInLayout = dynamicRenderingLocalReadActive_
+        ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkImageLayout depthInLayout = dynamicRenderingLocalReadActive_
+        ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+        : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     const std::array<VkImageLayout, 4> layouts{
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+        colorInLayout, colorInLayout, colorInLayout, depthInLayout
     };
     std::array<VkDescriptorImageInfo, 4> imgInfos{};
     std::array<VkWriteDescriptorSet, 4> writes{};
@@ -691,6 +694,7 @@ bool VulkanTbdrRenderer::createFramebuffers() {
 
 bool VulkanTbdrRenderer::createGraphicsPipelines() {
     VkShaderModule gVert = VK_NULL_HANDLE, dVert = VK_NULL_HANDLE, gFrag = VK_NULL_HANDLE;
+    VkShaderModule hVert = VK_NULL_HANDLE, hFrag = VK_NULL_HANDLE;
     VkShaderModule lVert = VK_NULL_HANDLE, lFrag = VK_NULL_HANDLE;
     VkShaderModule pVert = VK_NULL_HANDLE, pFrag = VK_NULL_HANDLE;
 
@@ -698,6 +702,8 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
         if (gVert) vkDestroyShaderModule(device_, gVert, nullptr);
         if (dVert) vkDestroyShaderModule(device_, dVert, nullptr);
         if (gFrag) vkDestroyShaderModule(device_, gFrag, nullptr);
+        if (hVert) vkDestroyShaderModule(device_, hVert, nullptr);
+        if (hFrag) vkDestroyShaderModule(device_, hFrag, nullptr);
         if (lVert) vkDestroyShaderModule(device_, lVert, nullptr);
         if (lFrag) vkDestroyShaderModule(device_, lFrag, nullptr);
         if (pVert) vkDestroyShaderModule(device_, pVert, nullptr);
@@ -707,6 +713,8 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     if (!loadSpirvShaderModule("shaders/gbuffer_city.vert.spv", gVert) ||
         !loadSpirvShaderModule("shaders/dynamic_entity.vert.spv", dVert) ||
         !loadSpirvShaderModule("shaders/gbuffer_city.frag.spv", gFrag) ||
+        !loadSpirvShaderModule("shaders/hlod_impostor.vert.spv", hVert) ||
+        !loadSpirvShaderModule("shaders/hlod_impostor.frag.spv", hFrag) ||
         !loadSpirvShaderModule("shaders/deferred_lighting.vert.spv", lVert) ||
         !loadSpirvShaderModule("shaders/deferred_lighting.frag.spv", lFrag) ||
         !loadSpirvShaderModule("shaders/post_agx_hdr.vert.spv", pVert) ||
@@ -738,6 +746,26 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0U,
         1U, &vBind, static_cast<uint32_t>(vAttrs.size()), vAttrs.data()
     };
+
+    // Instanced Octahedral HLOD Skyline vertex + per-instance attributes (Q63:A)
+    std::array<VkVertexInputBindingDescription, 2> hBinds{{
+        {0U, 32U, VK_VERTEX_INPUT_RATE_VERTEX},
+        {1U, static_cast<uint32_t>(sizeof(HlodInstanceGpu)), VK_VERTEX_INPUT_RATE_INSTANCE}
+    }};
+    std::array<VkVertexInputAttributeDescription, 6> hAttrs{{
+        {0U, 0U, VK_FORMAT_R32G32B32_SFLOAT, 0U},
+        {1U, 0U, VK_FORMAT_R32G32B32_SFLOAT, 12U},
+        {2U, 0U, VK_FORMAT_R32G32_SFLOAT, 24U},
+        {3U, 1U, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(HlodInstanceGpu, centerAndHalfExtent)},
+        {4U, 1U, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(HlodInstanceGpu, tintAndHeight)},
+        {5U, 1U, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(HlodInstanceGpu, octantAndDistrict)}
+    }};
+    VkPipelineVertexInputStateCreateInfo hVi{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0U,
+        static_cast<uint32_t>(hBinds.size()), hBinds.data(),
+        static_cast<uint32_t>(hAttrs.size()), hAttrs.data()
+    };
+
     VkPipelineInputAssemblyStateCreateInfo iaCi{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0U, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
     VkPipelineViewportStateCreateInfo vpCi{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0U, 1U, nullptr, 1U, nullptr};
     std::array<VkDynamicState, 2> dynStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -756,11 +784,53 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_FALSE, VK_FALSE, {}, {}, 0.0f, 1.0f
     };
 
-    std::array<VkPipelineColorBlendAttachmentState, 4> gBlendAtts{};
+    // VK_KHR_dynamic_rendering_local_read pipeline descriptors (Q65:A)
+    const std::array<VkFormat, 5> dynColorFmts{
+        hdrScene_.format, gbuf0_.format, gbuf1_.format, gbuf2_.format, velocityTex_.format
+    };
+    const std::array<uint32_t, 5> gbufLocMap{VK_ATTACHMENT_UNUSED, 0U, 1U, 2U, 3U};
+    const std::array<uint32_t, 5> lightLocMap{0U, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED};
+    const std::array<uint32_t, 5> lightInputMap{VK_ATTACHMENT_UNUSED, 0U, 1U, 2U, VK_ATTACHMENT_UNUSED};
+    const uint32_t depthInputIdx = 3U;
+
+    VkRenderingAttachmentLocationInfo gbufLocInfo{};
+    gbufLocInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR;
+    gbufLocInfo.colorAttachmentCount = static_cast<uint32_t>(gbufLocMap.size());
+    gbufLocInfo.pColorAttachmentLocations = gbufLocMap.data();
+
+    VkPipelineRenderingCreateInfo gbufDynRenderCi{};
+    gbufDynRenderCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    gbufDynRenderCi.pNext = &gbufLocInfo;
+    gbufDynRenderCi.colorAttachmentCount = static_cast<uint32_t>(dynColorFmts.size());
+    gbufDynRenderCi.pColorAttachmentFormats = dynColorFmts.data();
+    gbufDynRenderCi.depthAttachmentFormat = depth_.format;
+
+    VkRenderingInputAttachmentIndexInfo lightInputInfo{};
+    lightInputInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR;
+    lightInputInfo.colorAttachmentCount = static_cast<uint32_t>(lightInputMap.size());
+    lightInputInfo.pColorAttachmentInputIndices = lightInputMap.data();
+    lightInputInfo.pDepthInputAttachmentIndex = &depthInputIdx;
+
+    VkRenderingAttachmentLocationInfo lightLocInfo{};
+    lightLocInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR;
+    lightLocInfo.pNext = &lightInputInfo;
+    lightLocInfo.colorAttachmentCount = static_cast<uint32_t>(lightLocMap.size());
+    lightLocInfo.pColorAttachmentLocations = lightLocMap.data();
+
+    VkPipelineRenderingCreateInfo lightDynRenderCi{};
+    lightDynRenderCi.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    lightDynRenderCi.pNext = &lightLocInfo;
+    lightDynRenderCi.colorAttachmentCount = static_cast<uint32_t>(dynColorFmts.size());
+    lightDynRenderCi.pColorAttachmentFormats = dynColorFmts.data();
+    lightDynRenderCi.depthAttachmentFormat = depth_.format;
+
+    std::array<VkPipelineColorBlendAttachmentState, 5> gBlendAtts{};
     for (auto& a : gBlendAtts) a.colorWriteMask = 0x0FU;
     VkPipelineColorBlendStateCreateInfo gBlend{
         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U,
-        VK_FALSE, VK_LOGIC_OP_COPY, static_cast<uint32_t>(gBlendAtts.size()), gBlendAtts.data(), {0, 0, 0, 0}
+        VK_FALSE, VK_LOGIC_OP_COPY,
+        dynamicRenderingLocalReadActive_ ? 5U : 4U,
+        gBlendAtts.data(), {0, 0, 0, 0}
     };
 
     std::array<VkPipelineShaderStageCreateInfo, 2> gStages{{
@@ -769,12 +839,15 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     }};
     VkGraphicsPipelineCreateInfo gPci{};
     gPci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gPci.pNext = dynamicRenderingLocalReadActive_ ? &gbufDynRenderCi : nullptr;
     gPci.stageCount = 2U; gPci.pStages = gStages.data();
     gPci.pVertexInputState = &gVi; gPci.pInputAssemblyState = &iaCi;
     gPci.pViewportState = &vpCi; gPci.pRasterizationState = &gRast;
     gPci.pMultisampleState = &msCi; gPci.pDepthStencilState = &gDepth;
     gPci.pColorBlendState = &gBlend; gPci.pDynamicState = &dynCi;
-    gPci.layout = gbufferPipelineLayout_; gPci.renderPass = tbdrRenderPass_; gPci.subpass = 0U;
+    gPci.layout = gbufferPipelineLayout_;
+    gPci.renderPass = dynamicRenderingLocalReadActive_ ? VK_NULL_HANDLE : tbdrRenderPass_;
+    gPci.subpass = 0U;
     if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &gbufferPipeline_) != VK_SUCCESS) { cleanup(); return false; }
 
     std::array<VkPipelineShaderStageCreateInfo, 2> dStages{{
@@ -784,6 +857,14 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     gPci.pStages = dStages.data();
     if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &dynamicEntityPipeline_) != VK_SUCCESS) { cleanup(); return false; }
 
+    std::array<VkPipelineShaderStageCreateInfo, 2> hStages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, hVert, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, hFrag, "main", nullptr}
+    }};
+    gPci.pStages = hStages.data();
+    gPci.pVertexInputState = &hVi;
+    if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &hlodSkylinePipeline_) != VK_SUCCESS) { cleanup(); return false; }
+
     VkPipelineVertexInputStateCreateInfo fsVi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0U, 0U, nullptr, 0U, nullptr};
     VkPipelineRasterizationStateCreateInfo fsRast{};
     fsRast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -791,9 +872,20 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     fsRast.cullMode = VK_CULL_MODE_NONE;
     fsRast.lineWidth = 1.0f;
     VkPipelineDepthStencilStateCreateInfo fsDepth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0U, VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_FALSE, VK_FALSE, {}, {}, 0.0f, 1.0f};
-    VkPipelineColorBlendAttachmentState fsBlendAtt{};
-    fsBlendAtt.colorWriteMask = 0x0FU;
-    VkPipelineColorBlendStateCreateInfo fsBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U, VK_FALSE, VK_LOGIC_OP_COPY, 1U, &fsBlendAtt, {0, 0, 0, 0}};
+    std::array<VkPipelineColorBlendAttachmentState, 5> lightBlendAtts{};
+    for (auto& a : lightBlendAtts) a.colorWriteMask = 0x0FU;
+    VkPipelineColorBlendStateCreateInfo lightBlend{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U,
+        VK_FALSE, VK_LOGIC_OP_COPY,
+        dynamicRenderingLocalReadActive_ ? 5U : 1U,
+        lightBlendAtts.data(), {0, 0, 0, 0}
+    };
+    VkPipelineColorBlendAttachmentState postBlendAtt{};
+    postBlendAtt.colorWriteMask = 0x0FU;
+    VkPipelineColorBlendStateCreateInfo postBlend{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U,
+        VK_FALSE, VK_LOGIC_OP_COPY, 1U, &postBlendAtt, {0, 0, 0, 0}
+    };
 
     std::array<VkPipelineShaderStageCreateInfo, 2> lStages{{
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, lVert, "main", nullptr},
@@ -801,12 +893,15 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     }};
     VkGraphicsPipelineCreateInfo lPci{};
     lPci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    lPci.pNext = dynamicRenderingLocalReadActive_ ? &lightDynRenderCi : nullptr;
     lPci.stageCount = 2U; lPci.pStages = lStages.data();
     lPci.pVertexInputState = &fsVi; lPci.pInputAssemblyState = &iaCi;
     lPci.pViewportState = &vpCi; lPci.pRasterizationState = &fsRast;
     lPci.pMultisampleState = &msCi; lPci.pDepthStencilState = &fsDepth;
-    lPci.pColorBlendState = &fsBlend; lPci.pDynamicState = &dynCi;
-    lPci.layout = lightingPipelineLayout_; lPci.renderPass = tbdrRenderPass_; lPci.subpass = 1U;
+    lPci.pColorBlendState = &lightBlend; lPci.pDynamicState = &dynCi;
+    lPci.layout = lightingPipelineLayout_;
+    lPci.renderPass = dynamicRenderingLocalReadActive_ ? VK_NULL_HANDLE : tbdrRenderPass_;
+    lPci.subpass = dynamicRenderingLocalReadActive_ ? 0U : 1U;
     if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &lPci, nullptr, &lightingPipeline_) != VK_SUCCESS) { cleanup(); return false; }
 
     std::array<VkPipelineShaderStageCreateInfo, 2> pStages{{
@@ -814,7 +909,9 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, pFrag, "main", nullptr}
     }};
     VkGraphicsPipelineCreateInfo pPci = lPci;
+    pPci.pNext = nullptr;
     pPci.pStages = pStages.data();
+    pPci.pColorBlendState = &postBlend;
     pPci.layout = postPipelineLayout_;
     pPci.renderPass = postRenderPass_;
     pPci.subpass = 0U;

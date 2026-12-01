@@ -34,7 +34,6 @@ void appendBox(CityMeshData& mesh,
                float roughness,
                float shadingModel,
                float emissive) {
-    const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
     const float x0 = center.x - halfExt.x;
     const float x1 = center.x + halfExt.x;
     const float y0 = center.y - halfExt.y;
@@ -73,7 +72,6 @@ void appendBox(CityMeshData& mesh,
         mesh.indices.push_back(qBase + 3U);
     };
 
-    (void)base;
     pushQuad({{{x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}}}, {0.0f, 0.0f, 1.0f});
     pushQuad({{{x1, y0, z0}, {x0, y0, z0}, {x0, y1, z0}, {x1, y1, z0}}}, {0.0f, 0.0f, -1.0f});
     pushQuad({{{x0, y0, z0}, {x0, y0, z1}, {x0, y1, z1}, {x0, y1, z0}}}, {-1.0f, 0.0f, 0.0f});
@@ -175,6 +173,20 @@ uint64_t WorldStreamer::cellKey(CellCoord c) noexcept {
     return (ux << 32ULL) | uz;
 }
 
+uint32_t WorldStreamer::targetWindowCellCount() const noexcept {
+    uint32_t count = 0U;
+    for (int32_t dz = -1; dz <= 1; ++dz) {
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            const int32_t cx = currentCenter_.x + dx;
+            const int32_t cz = currentCenter_.z + dz;
+            if (cx >= kGridMin && cx <= kGridMax && cz >= kGridMin && cz <= kGridMax) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
 CityMeshData WorldStreamer::generateDistrictCellMesh(CellCoord coord,
                                                      DistrictType district,
                                                      uint32_t worldSeed) {
@@ -185,10 +197,12 @@ CityMeshData WorldStreamer::generateDistrictCellMesh(CellCoord coord,
                    (static_cast<uint32_t>(coord.z + 31) * 19349663U);
     if (rng == 0U) rng = 0x51A7F3C1U;
 
-    // Ground wet asphalt slab
-    appendBox(mesh, {originX, -0.25f, originZ},
+    // Ground wet asphalt slab (Shading Model 3: wet puddles, ripple normals, road markings & manholes)
+    // Lower slightly by 0.04m in cell (0,0) so the hero vertical slice pavement takes clean Reverse-Z priority.
+    const float groundTopOffset = (coord.x == 0 && coord.z == 0) ? -0.29f : -0.25f;
+    appendBox(mesh, {originX, groundTopOffset, originZ},
               {kCellSizeMeters * 0.5f, 0.25f, kCellSizeMeters * 0.5f},
-              {0.07f, 0.075f, 0.085f, 1.0f}, 0.04f, 0.22f, 0.0f, 0.0f);
+              {0.08f, 0.085f, 0.095f, 1.0f}, 0.04f, 0.24f, 3.0f, 0.0f);
 
     const std::array<float, 4> tint = districtTint(district);
     const uint32_t blockCols = 4U;
@@ -202,59 +216,93 @@ CityMeshData WorldStreamer::generateDistrictCellMesh(CellCoord coord,
             if (std::fabs(localX) < 20.0f || std::fabs(localZ) < 20.0f) {
                 continue;
             }
+            const float wx = originX + localX;
+            const float wz = originZ + localZ;
+            // Leave central hero vertical-slice footprint open in cell (0,0) to prevent overlapping geometry
+            if (coord.x == 0 && coord.z == 0 && std::fabs(wx) < 64.0f && std::fabs(wz) < 64.0f) {
+                continue;
+            }
 
             const float w = 14.0f + rand01(rng) * 10.0f;
             const float d = 14.0f + rand01(rng) * 10.0f;
             float h = 24.0f;
-            float emissive = 0.25f;
-            float roughness = 0.38f;
-            float metallic = 0.22f;
+            float emissive = 0.0f;
+            float roughness = 0.42f;
+            float metallic = 0.18f;
+            float shadingModel = 0.0f; // Concrete + 3D Interior Mapping + procedural neon signage
 
             switch (district) {
                 case DistrictType::NeonCore:
                     h = 34.0f + rand01(rng) * 46.0f;
-                    emissive = 1.6f + rand01(rng) * 1.4f;
-                    roughness = 0.16f;
-                    metallic = 0.45f;
+                    roughness = 0.14f;
+                    metallic = 0.42f;
+                    shadingModel = 1.0f; // Curtain-wall 3D glass towers
                     break;
                 case DistrictType::HarborPort:
                     h = 8.0f + rand01(rng) * 16.0f;
-                    emissive = 0.35f;
                     roughness = 0.42f;
                     metallic = 0.65f;
+                    shadingModel = 0.0f;
                     break;
                 case DistrictType::OldArcade:
                     h = 10.0f + rand01(rng) * 12.0f;
-                    emissive = 1.1f + rand01(rng) * 0.8f;
-                    roughness = 0.55f;
+                    roughness = 0.52f;
                     metallic = 0.12f;
+                    shadingModel = 0.0f;
                     break;
                 case DistrictType::HillsideResidences:
                     h = 9.0f + rand01(rng) * 15.0f;
-                    emissive = 0.45f;
-                    roughness = 0.62f;
+                    roughness = 0.60f;
                     metallic = 0.08f;
+                    shadingModel = 0.0f;
                     break;
                 case DistrictType::IndustrialPlant:
                     h = 22.0f + rand01(rng) * 30.0f;
-                    emissive = 0.85f;
                     roughness = 0.35f;
                     metallic = 0.78f;
+                    shadingModel = 0.0f;
                     break;
                 default:
                     break;
             }
 
-            const float wx = originX + localX;
-            const float wz = originZ + localZ;
             const std::array<float, 4> col{
-                std::clamp(tint[0] * (0.65f + rand01(rng) * 0.5f), 0.06f, 0.95f),
-                std::clamp(tint[1] * (0.65f + rand01(rng) * 0.5f), 0.06f, 0.95f),
-                std::clamp(tint[2] * (0.65f + rand01(rng) * 0.5f), 0.06f, 0.95f),
+                std::clamp(tint[0] * (0.55f + rand01(rng) * 0.45f), 0.08f, 0.85f),
+                std::clamp(tint[1] * (0.55f + rand01(rng) * 0.45f), 0.08f, 0.85f),
+                std::clamp(tint[2] * (0.55f + rand01(rng) * 0.45f), 0.08f, 0.85f),
                 1.0f
             };
             appendBox(mesh, {wx, h * 0.5f, wz}, {w * 0.5f, h * 0.5f, d * 0.5f},
-                      col, metallic, roughness, 2.0f, emissive);
+                      col, metallic, roughness, shadingModel, emissive);
+
+            // District-distinct rooftop silhouette details (HVAC units, comm spires, cranes, stacks - Q64:A)
+            const std::array<float, 4> roofMetal{0.18f, 0.20f, 0.23f, 1.0f};
+            appendBox(mesh, {wx - w * 0.18f, h + 1.35f, wz + d * 0.16f}, {2.2f, 1.35f, 1.8f},
+                      roofMetal, 0.65f, 0.38f, 0.0f, 0.0f);
+            if (district == DistrictType::NeonCore) {
+                // Rooftop beacon spire + cyan/amber obstruction light
+                appendBox(mesh, {wx + w * 0.15f, h + 6.5f, wz - d * 0.15f}, {0.35f, 6.5f, 0.35f},
+                          {0.25f, 0.28f, 0.32f, 1.0f}, 0.90f, 0.25f, 0.0f, 0.0f);
+                appendBox(mesh, {wx + w * 0.15f, h + 13.4f, wz - d * 0.15f}, {0.55f, 0.55f, 0.55f},
+                          {0.98f, 0.22f, 0.18f, 1.0f}, 0.10f, 0.20f, 0.0f, 6.0f);
+            } else if (district == DistrictType::IndustrialPlant) {
+                // Twin exhaust stacks with amber warning collars
+                appendBox(mesh, {wx + w * 0.22f, h + 5.0f, wz}, {1.1f, 5.0f, 1.1f},
+                          {0.24f, 0.22f, 0.20f, 1.0f}, 0.82f, 0.42f, 0.0f, 0.0f);
+                appendBox(mesh, {wx - w * 0.22f, h + 4.2f, wz - d * 0.18f}, {0.95f, 4.2f, 0.95f},
+                          {0.24f, 0.22f, 0.20f, 1.0f}, 0.82f, 0.42f, 0.0f, 0.0f);
+            } else if (district == DistrictType::OldArcade) {
+                // Illuminated street-level neon fascia canopy
+                const std::array<float, 4> neonCol = (bx % 2U == 0U)
+                    ? std::array<float, 4>{0.95f, 0.42f, 0.12f, 1.0f}
+                    : std::array<float, 4>{0.12f, 0.85f, 0.95f, 1.0f};
+                appendBox(mesh, {wx, 4.2f, wz + d * 0.5f + 0.65f}, {w * 0.42f, 0.55f, 0.65f},
+                          neonCol, 0.15f, 0.20f, 0.0f, 4.2f);
+            } else if (district == DistrictType::HarborPort) {
+                // Harbor container gantry overhead rail
+                appendBox(mesh, {wx, h + 2.6f, wz}, {w * 0.58f, 0.75f, 1.2f},
+                          {0.72f, 0.28f, 0.14f, 1.0f}, 0.75f, 0.45f, 0.0f, 0.0f);
+            }
 
             AabbCollider bc{};
             bc.minBounds = {wx - w * 0.5f, 0.0f, wz - d * 0.5f};
@@ -460,12 +508,16 @@ uint32_t WorldStreamer::update(const math::Vec3& playerPos, uint32_t maxLoadsPer
         }
     }
 
+    if (mutations > 0U) {
+        ++worldRevision_;
+    }
     return mutations;
 }
 
 void WorldStreamer::evictAll() noexcept {
     activeCells_.clear();
     hlodProxies_.clear();
+    ++worldRevision_;
 }
 
 uint64_t WorldStreamer::totalResidentBytes() const noexcept {

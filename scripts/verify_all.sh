@@ -36,6 +36,7 @@ if command -v clang-tidy >/dev/null 2>&1; then
         app/src/main/cpp/graphics/csm_calculator.cpp \
         app/src/main/cpp/graphics/render_graph.cpp \
         app/src/main/cpp/graphics/vk_memory_pool.cpp \
+        app/src/main/cpp/graphics/vk_geometry_arena.cpp \
         app/src/main/cpp/assets/asset_loader.cpp \
         app/src/main/cpp/audio/spatial_audio_engine.cpp \
         --checks='-*,bugprone-*,clang-analyzer-*,security-*,performance-*,-bugprone-easily-swappable-parameters' \
@@ -43,6 +44,14 @@ if command -v clang-tidy >/dev/null 2>&1; then
 else
     echo "WARN: clang-tidy not found, skipping."
 fi
+
+# Android 17 Safer Native DCL & Device Harness Syntax Pre-Compliance Check (Q67:A, Q70:A)
+if grep -rnE "System\.load\(|DexClassLoader|PathClassLoader|dlopen\(" app/src/main/java app/src/main/cpp; then
+    echo "ERROR: Forbidden dynamic code loading call found (violates Android 17 Safer Native DCL policy)!" >&2
+    exit 1
+fi
+bash -n scripts/device_bench_poco_f7.sh
+echo "[Compliance Gate] Android 17 Safer Native DCL (static loadLibrary only) & device_bench_poco_f7.sh syntax OK."
 
 echo "============================================================"
 echo " [4/5] Direct Android Debug & Stripped Release APK Gate"
@@ -96,5 +105,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 4 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 5 QUALITY GATES PASSED"
 echo "============================================================"

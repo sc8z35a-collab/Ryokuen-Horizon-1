@@ -23,6 +23,12 @@ VulkanCapabilityDecision evaluateVulkanCapabilities(const VulkanProbeInput& inpu
 
     out.meetsMinimumBaseline = true;
     out.useTransientLazilyAllocatedGBuffer = input.hasLazilyAllocatedMemory;
+    out.supportsQcomTileShading = (input.apiVersion >= vulkan13) && input.hasQcomTileShading;
+    out.supportsAvp2025Core = (input.apiVersion >= vulkan13) &&
+                              input.hasVulkanMemoryModel &&
+                              input.hasShaderFloatControls &&
+                              input.hasHostQueryReset;
+    out.enableHostQueryReset = (input.apiVersion >= vulkan13) || input.hasHostQueryReset;
     out.enableGpuDrivenIndirectDraw = (input.apiVersion >= vulkan13) && input.hasDrawIndirectCount;
     out.enableOptionalMeshShaders = (input.apiVersion >= vulkan13) && input.hasMeshShader;
     out.enableOptionalRayQueryReflections =
@@ -32,22 +38,27 @@ VulkanCapabilityDecision evaluateVulkanCapabilities(const VulkanProbeInput& inpu
     out.enableAstcTextures = input.hasAstcLdr;
     out.enableGpuTimestamps = input.hasTimestampQueries;
 
-    // Prefer TileSubpass in Phase 1 while signaling Local Read readiness for Phase 2 RenderGraph
-    out.deferredPath = input.hasDynamicRenderingLocalRead
+    // Enable VK_KHR_dynamic_rendering_local_read when Vulkan 1.3 dynamicRendering + local_read are verified
+    const bool localReadReady =
+        (input.apiVersion >= vulkan13) &&
+        (input.hasDynamicRendering || input.apiVersion >= vulkan13) &&
+        input.hasDynamicRenderingLocalRead;
+    out.deferredPath = localReadReady
                            ? DeferredPathMode::DynamicRenderingLocalRead
                            : DeferredPathMode::TileSubpassFallback;
 
-    char buf[256]{};
+    char buf[320]{};
     const uint32_t major = (input.apiVersion >> 22U) & 0x7FU;
     const uint32_t minor = (input.apiVersion >> 12U) & 0x3FFU;
     std::snprintf(buf, sizeof(buf),
-                  "Device=%s Vulkan=%u.%u TBDRLazy=%d LocalRead=%d Indirect=%d Mesh=%d RayQuery=%d HDR10=%d",
+                  "Device=%s Vulkan=%u.%u TBDRLazy=%d LocalRead=%d QcomTile=%d AVP25=%d Indirect=%d RayQuery=%d HDR10=%d",
                   input.deviceName.empty() ? "Unknown" : input.deviceName.c_str(),
                   major, minor,
                   out.useTransientLazilyAllocatedGBuffer ? 1 : 0,
                   (out.deferredPath == DeferredPathMode::DynamicRenderingLocalRead) ? 1 : 0,
+                  out.supportsQcomTileShading ? 1 : 0,
+                  out.supportsAvp2025Core ? 1 : 0,
                   out.enableGpuDrivenIndirectDraw ? 1 : 0,
-                  out.enableOptionalMeshShaders ? 1 : 0,
                   out.enableOptionalRayQueryReflections ? 1 : 0,
                   out.enableHdr10PqOutput ? 1 : 0);
     out.summaryReason = buf;

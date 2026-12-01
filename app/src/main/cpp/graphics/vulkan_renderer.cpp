@@ -170,6 +170,10 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     if (!createCommandAndSyncObjects()) return false;
     if (!createSamplers()) return false;
     if (!createStaticCityBuffers(cityData, dynamicRigs, budget)) return false;
+    if (!geometryArena_.initialize(physicalDevice_, device_, budget)) {
+        RYK_LOGE("VulkanGeometryArena pre-allocation failed");
+        return false;
+    }
     if (!loadOrCreatePipelineCache()) return false;
 
     // Optional live VK_KHR_ray_query + 35m dynamic bubble BLAS/TLAS initialization (Q55:A)
@@ -194,10 +198,13 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     if (!createSwapchainResources()) return false;
 
     initialized_ = true;
-    RYK_LOGI("Phase 4 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, RT=%d, preRot=0x%x): %s",
+    RYK_LOGI("Phase 5 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, Arena=%llu KB, LocalRead=%d, QcomTile=%d, RT=%d, preRot=0x%x): %s",
              compiledGraph_.executionOrder.size(),
              static_cast<unsigned long long>(aliasedMemoryPool_.allocatedBytes() / 1024ULL),
              static_cast<unsigned long long>(physicalAliasPlan_.unaliasedBytes / 1024ULL),
+             static_cast<unsigned long long>(geometryArena_.totalArenaBytes() / 1024ULL),
+             dynamicRenderingLocalReadActive_ ? 1 : 0,
+             caps_.supportsQcomTileShading ? 1 : 0,
              rayQueryCtx_.isReady() ? 1 : 0,
              static_cast<unsigned int>(surfacePreTransform_),
              caps_.summaryReason.c_str());
@@ -210,6 +217,7 @@ void VulkanTbdrRenderer::shutdown() {
         savePipelineCache();
         destroySwapchainResources();
         rayQueryCtx_.shutdown(device_);
+        geometryArena_.shutdown(device_);
         destroyCsmResources();
 
         if (timestampQueryPool_ != VK_NULL_HANDLE) {
@@ -434,7 +442,16 @@ bool VulkanTbdrRenderer::selectPhysicalDevice() {
             break;
         }
     }
-    probe.hasDynamicRenderingLocalRead = hasExtension(devExts, "VK_KHR_dynamic_rendering_local_read");
+    probe.hasDynamicRendering = (props.apiVersion >= VK_API_VERSION_1_3) ||
+                                hasExtension(devExts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    probe.hasDynamicRenderingLocalRead = hasExtension(devExts, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+    probe.hasQcomTileShading = hasExtension(devExts, VK_QCOM_TILE_SHADING_EXTENSION_NAME);
+    probe.hasVulkanMemoryModel = (props.apiVersion >= VK_API_VERSION_1_2) ||
+                                 hasExtension(devExts, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
+    probe.hasShaderFloatControls = (props.apiVersion >= VK_API_VERSION_1_2) ||
+                                   hasExtension(devExts, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+    probe.hasHostQueryReset = (props.apiVersion >= VK_API_VERSION_1_2) ||
+                              hasExtension(devExts, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
     probe.hasRayQuery = hasExtension(devExts, VK_KHR_RAY_QUERY_EXTENSION_NAME);
     probe.hasAccelerationStructure =
         hasExtension(devExts, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
@@ -458,6 +475,12 @@ bool VulkanTbdrRenderer::selectPhysicalDevice() {
 }
 
 bool VulkanTbdrRenderer::createLogicalDevice() {
+    dynamicRenderingLocalReadActive_ = false;
+    pfnCmdBeginRendering_ = nullptr;
+    pfnCmdEndRendering_ = nullptr;
+    pfnCmdSetAttachmentLocations_ = nullptr;
+    pfnCmdSetInputAttachmentIndices_ = nullptr;
+
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{};
     qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -466,6 +489,22 @@ bool VulkanTbdrRenderer::createLogicalDevice() {
     qci.pQueuePriorities = &priority;
 
     std::vector<const char*> deviceExts{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const void* nextChain = nullptr;
+
+    VkPhysicalDeviceDynamicRenderingFeatures dynRenderFeat{};
+    dynRenderFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dynRenderFeat.dynamicRendering = VK_TRUE;
+
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR localReadFeat{};
+    localReadFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR;
+    localReadFeat.dynamicRenderingLocalRead = VK_TRUE;
+
+    if (caps_.deferredPath == DeferredPathMode::DynamicRenderingLocalRead) {
+        deviceExts.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+        dynRenderFeat.pNext = const_cast<void*>(nextChain);
+        localReadFeat.pNext = &dynRenderFeat;
+        nextChain = &localReadFeat;
+    }
 
     VkPhysicalDeviceBufferDeviceAddressFeatures bdaFeat{};
     bdaFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
@@ -474,43 +513,60 @@ bool VulkanTbdrRenderer::createLogicalDevice() {
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{};
     asFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
     asFeat.accelerationStructure = VK_TRUE;
-    asFeat.pNext = &bdaFeat;
 
     VkPhysicalDeviceRayQueryFeaturesKHR rqFeat{};
     rqFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
     rqFeat.rayQuery = VK_TRUE;
-    rqFeat.pNext = &asFeat;
-
-    VkDeviceCreateInfo dci{};
-    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1U;
-    dci.pQueueCreateInfos = &qci;
 
     if (caps_.enableOptionalRayQueryReflections) {
         deviceExts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
         deviceExts.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         deviceExts.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
-        dci.pNext = &rqFeat;
+        bdaFeat.pNext = const_cast<void*>(nextChain);
+        asFeat.pNext = &bdaFeat;
+        rqFeat.pNext = &asFeat;
+        nextChain = &rqFeat;
     }
 
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = nextChain;
+    dci.queueCreateInfoCount = 1U;
+    dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(deviceExts.size());
     dci.ppEnabledExtensionNames = deviceExts.data();
 
     if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
-        if (caps_.enableOptionalRayQueryReflections) {
-            // Graceful fallback to non-RT baseline if optional feature activation fails on a specific driver
-            caps_.enableOptionalRayQueryReflections = false;
-            deviceExts.resize(1U);
-            dci.pNext = nullptr;
-            dci.enabledExtensionCount = 1U;
-            dci.ppEnabledExtensionNames = deviceExts.data();
-            if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
-                return false;
-            }
-        } else {
+        // Graceful fallback to strict Vulkan 1.3 baseline if any optional extension activation fails
+        caps_.enableOptionalRayQueryReflections = false;
+        caps_.deferredPath = DeferredPathMode::TileSubpassFallback;
+        deviceExts.resize(1U);
+        dci.pNext = nullptr;
+        dci.enabledExtensionCount = 1U;
+        dci.ppEnabledExtensionNames = deviceExts.data();
+        if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
             return false;
         }
     }
+
+    if (caps_.deferredPath == DeferredPathMode::DynamicRenderingLocalRead) {
+        pfnCmdBeginRendering_ = reinterpret_cast<PFN_vkCmdBeginRendering>(
+            vkGetDeviceProcAddr(device_, "vkCmdBeginRendering"));
+        pfnCmdEndRendering_ = reinterpret_cast<PFN_vkCmdEndRendering>(
+            vkGetDeviceProcAddr(device_, "vkCmdEndRendering"));
+        pfnCmdSetAttachmentLocations_ = reinterpret_cast<PFN_vkCmdSetRenderingAttachmentLocationsKHR>(
+            vkGetDeviceProcAddr(device_, "vkCmdSetRenderingAttachmentLocationsKHR"));
+        pfnCmdSetInputAttachmentIndices_ = reinterpret_cast<PFN_vkCmdSetRenderingInputAttachmentIndicesKHR>(
+            vkGetDeviceProcAddr(device_, "vkCmdSetRenderingInputAttachmentIndicesKHR"));
+        if (pfnCmdBeginRendering_ != nullptr && pfnCmdEndRendering_ != nullptr &&
+            pfnCmdSetAttachmentLocations_ != nullptr && pfnCmdSetInputAttachmentIndices_ != nullptr) {
+            dynamicRenderingLocalReadActive_ = true;
+        } else {
+            caps_.deferredPath = DeferredPathMode::TileSubpassFallback;
+            dynamicRenderingLocalReadActive_ = false;
+        }
+    }
+
     vkGetDeviceQueue(device_, graphicsQueueFamily_, 0U, &graphicsQueue_);
     return true;
 }
@@ -1100,6 +1156,7 @@ void VulkanTbdrRenderer::destroySwapchainResources() {
     if (postPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, postPipelineLayout_, nullptr); postPipelineLayout_ = VK_NULL_HANDLE; }
     if (lightingPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, lightingPipeline_, nullptr); lightingPipeline_ = VK_NULL_HANDLE; }
     if (lightingPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, lightingPipelineLayout_, nullptr); lightingPipelineLayout_ = VK_NULL_HANDLE; }
+    if (hlodSkylinePipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, hlodSkylinePipeline_, nullptr); hlodSkylinePipeline_ = VK_NULL_HANDLE; }
     if (dynamicEntityPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, dynamicEntityPipeline_, nullptr); dynamicEntityPipeline_ = VK_NULL_HANDLE; }
     if (gbufferPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, gbufferPipeline_, nullptr); gbufferPipeline_ = VK_NULL_HANDLE; }
     if (gbufferPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, gbufferPipelineLayout_, nullptr); gbufferPipelineLayout_ = VK_NULL_HANDLE; }
@@ -1157,6 +1214,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
                                      const core::RenderGraphSchedule& rgSchedule,
                                      const audio::AudioReactiveSnapshot& audioReactive,
                                      const world::DynamicEntitySceneSync& dynamicScene,
+                                     const world::WorldStreamer& worldStreamer,
                                      const gameplay::ScannerRenderState& scannerState,
                                      core::FrameTelemetry& telemetry,
                                      uint64_t usedRamBytes) {
@@ -1189,13 +1247,14 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     const uint32_t quarterW = bloomMip1_.extent.width;
     const uint32_t quarterH = bloomMip1_.extent.height;
 
-    // Vulkan Pre-Rotation (Q56:A): derive logical display aspect and rotate clip-space projection
+    // Vulkan Pre-Rotation (Q56:A) + Android 17 sw>=600dp arbitrary aspect resizability clamp (Q67:A)
     const uint32_t preRotBits = static_cast<uint32_t>(surfacePreTransform_);
     const bool quarterTurn = math::isQuarterTurnTransform(preRotBits);
-    const float logicalAspect = quarterTurn
+    const float rawAspect = quarterTurn
         ? (static_cast<float>(h) / static_cast<float>(std::max(w, 1U)))
         : (static_cast<float>(w) / static_cast<float>(std::max(h, 1U)));
-    const float farClip = std::clamp(thermalState.atmosphere.farVisibilityMeters, 180.0f, 900.0f);
+    const float logicalAspect = std::clamp(rawAspect, 0.35f, 3.5f);
+    const float farClip = std::clamp(thermalState.atmosphere.farVisibilityMeters, 240.0f, 1200.0f);
     const math::Mat4 rawProj = math::perspectiveReverseZ(70.0f * math::kDegToRad, logicalAspect, 0.12f, farClip);
     const math::Mat4 proj = math::multiply(math::preRotationClipMatrix(preRotBits), rawProj);
     math::Mat4 invProj{};
@@ -1349,6 +1408,12 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     uint32_t drawCalls = 0U;
     VkDeviceSize vbOffset = 0U;
 
+    // [Stage 0] Ring-Buffered Zero-Stall GPU Geometry Arena DMA + HLOD Instance Pack (Q63:A)
+    {
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "DMA_GeometryArena_RingUpload", 0.15f, 0.85f, 0.75f);
+        geometryArena_.recordUploadsAndSync(cmd, currentFrame_, worldStreamer, totalFrameCounter_);
+    }
+
     // [Stage 1] Pre-Geometry Compute: GPU Skinning + GPU Frustum/LOD Cull + Sky LUT
     if (rgSchedule.enableSkinning && pedVertexCount_ > 0U && pedCount > 0U) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_Skinning_16Bone", 0.2f, 0.7f, 0.9f);
@@ -1377,7 +1442,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ++drawCalls;
     }
 
-    // [Stage 2] 4-Cascade Stabilized Directional Shadow Maps
+    // [Stage 2] 4-Cascade Stabilized Directional Shadow Maps (Hero Slice + 3x3 Streamed Arena Cells)
     if (rgSchedule.enableCsm) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Shadow_4CascadeCSM", 0.9f, 0.65f, 0.2f);
         VkClearValue csmClear{};
@@ -1393,35 +1458,30 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
             vkCmdBindVertexBuffers(cmd, 0U, 1U, &vertexBuffer_.buffer, &vbOffset);
             vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, cityIndexCount_, 1U, 0U, 0, 0U);
-            vkCmdEndRenderPass(cmd);
             ++drawCalls;
+            geometryArena_.recordDrawStreamedCells(cmd, drawCalls);
+            vkCmdEndRenderPass(cmd);
         }
     }
 
-    // [Stage 3] On-Chip TBDR 2-Subpass G-Buffer + Motion Vectors + Deferred PBR -> Linear HDRScene
+    // [Stage 3] On-Chip TBDR G-Buffer + 3x3 Arena + 1-Draw HLOD Skyline + Deferred PBR -> Linear HDRScene
+    // Runtime-selected VK_KHR_dynamic_rendering_local_read fast path OR Vulkan 1.3 multi-subpass fallback (Q65:A)
     VkViewport viewport{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
     VkRect2D scissor{{0, 0}, swapchainExtent_};
-    {
-        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Graphics_TBDR_GBuffer_Deferred", 0.2f, 0.85f, 0.4f);
-        std::array<VkClearValue, 6> clears{};
-        clears[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
-        clears[2].color = {{0.5f, 0.5f, 1.0f, 0.0f}};
-        clears[5].depthStencil = {0.0f, 0U};
-
-        VkRenderPassBeginInfo tbdrRpbi{
-            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, tbdrRenderPass_,
-            tbdrFramebuffer_, {{0, 0}, swapchainExtent_}, 6U, clears.data()
-        };
-        vkCmdBeginRenderPass(cmd, &tbdrRpbi, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(cmd, 0U, 1U, &viewport);
-        vkCmdSetScissor(cmd, 0U, 1U, &scissor);
-
+    auto recordGBufferDraws = [&]() {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbufferPipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbufferPipelineLayout_, 0U, 1U, &frameDescSets_[currentFrame_], 0U, nullptr);
         vkCmdBindVertexBuffers(cmd, 0U, 1U, &vertexBuffer_.buffer, &vbOffset);
         vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, cityIndexCount_, 1U, 0U, 0, 0U);
         ++drawCalls;
+
+        // 3x3 Streamed 5-District Cells from Pre-Allocated Device-Local Arena (Q63:A)
+        geometryArena_.recordDrawStreamedCells(cmd, drawCalls);
+
+        // 1-Draw-Call Instanced 8-Direction Octahedral HLOD Skyline for Outer 16 Cells (Q63:A)
+        geometryArena_.recordDrawHlodSkyline(cmd, currentFrame_, hlodSkylinePipeline_,
+                                             gbufferPipelineLayout_, frameDescSets_[currentFrame_], drawCalls);
 
         if (vehCount > 0U && vehicleIndexCount_ > 0U) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dynamicEntityPipeline_);
@@ -1439,6 +1499,129 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
             vkCmdDrawIndexed(cmd, pedIndexCount_, pedCount, 0U, 0, vehCount);
             ++drawCalls;
         }
+    };
+
+    if (dynamicRenderingLocalReadActive_) {
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Graphics_DynRenderingLocalRead_GBuffer_Deferred", 0.2f, 0.9f, 0.55f);
+        transitionImage(cmd, hdrScene_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
+        transitionImage(cmd, velocityTex_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
+        transitionImage(cmd, gbuf0_, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
+        transitionImage(cmd, gbuf1_, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
+        transitionImage(cmd, gbuf2_, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
+        transitionImage(cmd, depth_, VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, true);
+
+        std::array<VkRenderingAttachmentInfo, 5> colorAtts{};
+        for (auto& a : colorAtts) {
+            a.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        }
+        colorAtts[0].imageView = hdrScene_.view;
+        colorAtts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAtts[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAtts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        colorAtts[1].imageView = gbuf0_.view;
+        colorAtts[1].imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+        colorAtts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAtts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+        colorAtts[2].imageView = gbuf1_.view;
+        colorAtts[2].imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+        colorAtts[2].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAtts[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colorAtts[2].clearValue.color = {{0.5f, 0.5f, 1.0f, 0.0f}};
+
+        colorAtts[3].imageView = gbuf2_.view;
+        colorAtts[3].imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+        colorAtts[3].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAtts[3].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+        colorAtts[4].imageView = velocityTex_.view;
+        colorAtts[4].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAtts[4].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAtts[4].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingAttachmentInfo depthAtt{};
+        depthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depthAtt.imageView = depth_.view;
+        depthAtt.imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+        depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depthAtt.clearValue.depthStencil = {0.0f, 0U};
+
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, swapchainExtent_};
+        ri.layerCount = 1U;
+        ri.colorAttachmentCount = static_cast<uint32_t>(colorAtts.size());
+        ri.pColorAttachments = colorAtts.data();
+        ri.pDepthAttachment = &depthAtt;
+
+        pfnCmdBeginRendering_(cmd, &ri);
+        vkCmdSetViewport(cmd, 0U, 1U, &viewport);
+        vkCmdSetScissor(cmd, 0U, 1U, &scissor);
+
+        const std::array<uint32_t, 5> gbufLocMap{VK_ATTACHMENT_UNUSED, 0U, 1U, 2U, 3U};
+        VkRenderingAttachmentLocationInfo gbufLocInfo{
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR, nullptr,
+            static_cast<uint32_t>(gbufLocMap.size()), gbufLocMap.data()
+        };
+        pfnCmdSetAttachmentLocations_(cmd, &gbufLocInfo);
+        recordGBufferDraws();
+
+        // Tile-local by-region barrier inside dynamic rendering (keeps G-Buffer in Adreno on-chip GMEM)
+        VkMemoryBarrier localBarrier{
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT
+        };
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_DEPENDENCY_BY_REGION_BIT,
+                             1U, &localBarrier, 0U, nullptr, 0U, nullptr);
+
+        const std::array<uint32_t, 5> lightLocMap{0U, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED, VK_ATTACHMENT_UNUSED};
+        const std::array<uint32_t, 5> lightInputMap{VK_ATTACHMENT_UNUSED, 0U, 1U, 2U, VK_ATTACHMENT_UNUSED};
+        const uint32_t depthInputIdx = 3U;
+        VkRenderingAttachmentLocationInfo lightLocInfo{
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR, nullptr,
+            static_cast<uint32_t>(lightLocMap.size()), lightLocMap.data()
+        };
+        VkRenderingInputAttachmentIndexInfo lightInputInfo{
+            VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR, nullptr,
+            static_cast<uint32_t>(lightInputMap.size()), lightInputMap.data(),
+            &depthInputIdx, nullptr
+        };
+        pfnCmdSetAttachmentLocations_(cmd, &lightLocInfo);
+        pfnCmdSetInputAttachmentIndices_(cmd, &lightInputInfo);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lightingPipeline_);
+        std::array<VkDescriptorSet, 2> lSets{frameDescSets_[currentFrame_], inputDescSet_};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lightingPipelineLayout_, 0U, 2U, lSets.data(), 0U, nullptr);
+        vkCmdDraw(cmd, 3U, 1U, 0U, 0U);
+        pfnCmdEndRendering_(cmd);
+        ++drawCalls;
+
+        transitionImage(cmd, hdrScene_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        transitionImage(cmd, gbuf1_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        transitionImage(cmd, velocityTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        transitionImage(cmd, depth_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    } else {
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Graphics_TBDR_GBuffer_Deferred", 0.2f, 0.85f, 0.4f);
+        std::array<VkClearValue, 6> clears{};
+        clears[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        clears[2].color = {{0.5f, 0.5f, 1.0f, 0.0f}};
+        clears[5].depthStencil = {0.0f, 0U};
+
+        VkRenderPassBeginInfo tbdrRpbi{
+            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, tbdrRenderPass_,
+            tbdrFramebuffer_, {{0, 0}, swapchainExtent_}, 6U, clears.data()
+        };
+        vkCmdBeginRenderPass(cmd, &tbdrRpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdSetViewport(cmd, 0U, 1U, &viewport);
+        vkCmdSetScissor(cmd, 0U, 1U, &scissor);
+
+        recordGBufferDraws();
 
         vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lightingPipeline_);
@@ -1447,12 +1630,12 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         vkCmdDraw(cmd, 3U, 1U, 0U, 0U);
         vkCmdEndRenderPass(cmd);
         ++drawCalls;
-    }
 
-    hdrScene_.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    gbuf1_.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    velocityTex_.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    depth_.currentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        hdrScene_.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        gbuf1_.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        velocityTex_.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        depth_.currentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    }
 
     // [Stage 4] Aliased Hi-Z Reverse-Z Downsample + Half-Res GTAO + 3D Froxel Volumetric Fog
     {

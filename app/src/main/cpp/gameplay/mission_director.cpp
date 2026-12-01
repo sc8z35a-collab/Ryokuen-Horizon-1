@@ -22,6 +22,7 @@ void MissionDirector::reset() noexcept {
     scannedNodeMask_ = 0U;
     missionFlags_ = 0U;
     totalScansCompleted_ = 0U;
+    verdictEnding_ = VerdictEnding::None;
     pulseActive_ = false;
     pulseRadius_ = 0.0f;
     pulseOrigin_ = {};
@@ -31,11 +32,19 @@ void MissionDirector::reset() noexcept {
 void MissionDirector::restoreFromSave(uint32_t activeChapter,
                                       uint32_t missionFlags,
                                       uint32_t scannedNodeMask,
-                                      uint32_t totalScansCompleted) noexcept {
+                                      uint32_t totalScansCompleted,
+                                      uint32_t verdictChoice) noexcept {
     activeAct_ = std::clamp(activeChapter, 1U, kTotalActs);
-    missionFlags_ = missionFlags & 0x1FU;
-    scannedNodeMask_ = scannedNodeMask & ((1U << kTotalCivicNodes) - 1U);
+    missionFlags_ = missionFlags & 0x3FU;
+    scannedNodeMask_ = scannedNodeMask & kAllNodesMask;
     totalScansCompleted_ = totalScansCompleted;
+    if (verdictChoice >= 1U && verdictChoice <= 3U && allNodesDecrypted()) {
+        verdictEnding_ = static_cast<VerdictEnding>(verdictChoice);
+        missionFlags_ |= 0x20U;
+    } else {
+        verdictEnding_ = VerdictEnding::None;
+        missionFlags_ &= ~0x20U;
+    }
     pulseActive_ = false;
     pulseRadius_ = 0.0f;
     recomputeActProgress();
@@ -46,6 +55,19 @@ void MissionDirector::triggerScanPulse(const math::Vec3& origin) noexcept {
     pulseRadius_ = 1.0f;
     pulseOrigin_ = origin;
     ++totalScansCompleted_;
+}
+
+bool MissionDirector::selectAct5Verdict(VerdictEnding choice) noexcept {
+    if (!allNodesDecrypted() || choice == VerdictEnding::None) {
+        return false;
+    }
+    if (verdictEnding_ != VerdictEnding::None) {
+        return false; // Ending is immutable once sealed unless campaign is reset
+    }
+    verdictEnding_ = choice;
+    missionFlags_ |= 0x20U;
+    recomputeActProgress();
+    return true;
 }
 
 void MissionDirector::recomputeActProgress() noexcept {
@@ -135,9 +157,27 @@ bool MissionDirector::update(float dtSeconds, const math::Vec3& playerPos) noexc
     return decryptedNewNode;
 }
 
+const char* MissionDirector::verdictName(VerdictEnding ending) noexcept {
+    switch (ending) {
+        case VerdictEnding::PublicBroadcast:  return "PUBLIC BROADCAST";
+        case VerdictEnding::SyndicateBargain: return "SYNDICATE BARGAIN";
+        case VerdictEnding::QuietBurial:      return "QUIET BURIAL";
+        case VerdictEnding::None:
+        default:                              return "UNDECIDED";
+    }
+}
+
 const char* MissionDirector::activeActTitle() const noexcept {
     if (isCampaignComplete()) {
-        return "EPILOGUE: HORIZON UNREDACTED";
+        switch (verdictEnding_) {
+            case VerdictEnding::PublicBroadcast:  return "EPILOGUE: HORIZON UNREDACTED";
+            case VerdictEnding::SyndicateBargain: return "EPILOGUE: HARBOR LEVERAGE";
+            case VerdictEnding::QuietBurial:      return "EPILOGUE: SEALED ARCHIVE";
+            default:                              return "EPILOGUE: HORIZON UNREDACTED";
+        }
+    }
+    if (isVerdictPending()) {
+        return "ACT 5 VERDICT: CHOOSE FATE OF HORIZON-LOG";
     }
     switch (activeAct_) {
         case 1U: return "ACT 1: WET ASPHALT";
@@ -151,7 +191,12 @@ const char* MissionDirector::activeActTitle() const noexcept {
 
 std::string MissionDirector::objectiveSummary(const math::Vec3& playerPos) const {
     if (isCampaignComplete()) {
-        return "ALL 5 ACTS COMPLETE [FREE ROAM]";
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "CAMPAIGN COMPLETE [%s]", verdictName(verdictEnding_));
+        return std::string(buf);
+    }
+    if (isVerdictPending()) {
+        return "VERDICT REQUIRED: [1] BROADCAST / [2] BARGAIN / [3] BURY";
     }
     const CivicGridNode* target = nullptr;
     float bestDist = 99999.0f;

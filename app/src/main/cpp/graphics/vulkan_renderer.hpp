@@ -11,9 +11,11 @@
 #include "../gameplay/mission_director.hpp"
 #include "../world/city_generator.hpp"
 #include "../world/dynamic_entities.hpp"
+#include "../world/world_streamer.hpp"
 #include "csm_calculator.hpp"
 #include "render_graph.hpp"
 #include "vk_debug_markers.hpp"
+#include "vk_geometry_arena.hpp"
 #include "vk_memory_pool.hpp"
 #include "vk_raytracing.hpp"
 #include "vulkan_probe.hpp"
@@ -135,6 +137,7 @@ public:
                      const core::RenderGraphSchedule& rgSchedule,
                      const audio::AudioReactiveSnapshot& audioReactive,
                      const world::DynamicEntitySceneSync& dynamicScene,
+                     const world::WorldStreamer& worldStreamer,
                      const gameplay::ScannerRenderState& scannerState,
                      core::FrameTelemetry& telemetry,
                      uint64_t usedRamBytes);
@@ -146,6 +149,11 @@ public:
     [[nodiscard]] const CompiledRenderGraph& compiledRenderGraph() const noexcept { return compiledGraph_; }
     [[nodiscard]] uint32_t verifiedAssetCount() const noexcept { return static_cast<uint32_t>(integrityManifest_.entryCount()); }
     [[nodiscard]] bool isRayQueryLive() const noexcept { return rayQueryCtx_.isReady(); }
+    [[nodiscard]] bool isDynamicRenderingLocalReadActive() const noexcept { return dynamicRenderingLocalReadActive_; }
+    [[nodiscard]] bool isQcomTileShadingSupported() const noexcept { return caps_.supportsQcomTileShading; }
+    [[nodiscard]] uint32_t geometryArenaResidentSlots() const noexcept { return geometryArena_.residentSlotCount(); }
+    [[nodiscard]] uint32_t geometryArenaHlodCount() const noexcept { return geometryArena_.activeHlodCount(); }
+    [[nodiscard]] bool geometryArenaHasPendingUploads() const noexcept { return geometryArena_.hasPendingUploads(); }
     [[nodiscard]] uint64_t physicalAliasedPoolBytes() const noexcept { return aliasedMemoryPool_.allocatedBytes(); }
     [[nodiscard]] uint64_t physicalUnaliasedBytes() const noexcept { return physicalAliasPlan_.unaliasedBytes; }
 
@@ -220,6 +228,7 @@ private:
     CompiledRenderGraph compiledGraph_{};
     PhysicalAliasPlan physicalAliasPlan_{};
     VulkanAliasedMemoryPool aliasedMemoryPool_{};
+    VulkanGeometryArena geometryArena_{};
     VulkanRayQueryContext rayQueryCtx_{};
     DebugMarkerFunctions debugMarkers_{};
 
@@ -231,6 +240,11 @@ private:
     uint32_t graphicsQueueFamily_{0U};
     float timestampPeriodNs_{0.0f};
     bool validationLayerActive_{false};
+    bool dynamicRenderingLocalReadActive_{false};
+    PFN_vkCmdBeginRendering pfnCmdBeginRendering_{nullptr};
+    PFN_vkCmdEndRendering pfnCmdEndRendering_{nullptr};
+    PFN_vkCmdSetRenderingAttachmentLocationsKHR pfnCmdSetAttachmentLocations_{nullptr};
+    PFN_vkCmdSetRenderingInputAttachmentIndicesKHR pfnCmdSetInputAttachmentIndices_{nullptr};
 
     VkSwapchainKHR swapchain_{VK_NULL_HANDLE};
     VkFormat swapchainFormat_{VK_FORMAT_UNDEFINED};
@@ -297,6 +311,7 @@ private:
     VkPipelineLayout gbufferPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline gbufferPipeline_{VK_NULL_HANDLE};
     VkPipeline dynamicEntityPipeline_{VK_NULL_HANDLE};
+    VkPipeline hlodSkylinePipeline_{VK_NULL_HANDLE};
     VkPipelineLayout lightingPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline lightingPipeline_{VK_NULL_HANDLE};
     VkPipelineLayout postPipelineLayout_{VK_NULL_HANDLE};

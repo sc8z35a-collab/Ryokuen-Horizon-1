@@ -30,6 +30,7 @@ add_library(ryokuen_core STATIC
     graphics/csm_calculator.cpp
     graphics/render_graph.cpp
     graphics/vk_memory_pool.cpp
+    graphics/vk_geometry_arena.cpp
     assets/asset_loader.cpp
     audio/spatial_audio_engine.cpp
 )

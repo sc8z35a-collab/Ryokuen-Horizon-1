@@ -64,18 +64,18 @@ vec3 linearToPQ(vec3 linearNit) {
 }
 
 void main() {
-    mediump vec3 c = textureLod(uHdrScene, inUv, 0.0).rgb;
-    mediump vec3 n = textureLod(uHdrScene, inUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb;
-    mediump vec3 s = textureLod(uHdrScene, inUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb;
-    mediump vec3 e = textureLod(uHdrScene, inUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb;
-    mediump vec3 w = textureLod(uHdrScene, inUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb;
+    mediump vec3 c = clamp(textureLod(uHdrScene, inUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 n = clamp(textureLod(uHdrScene, inUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 s = clamp(textureLod(uHdrScene, inUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 e = clamp(textureLod(uHdrScene, inUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 w = clamp(textureLod(uHdrScene, inUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
 
     // Contrast-adaptive sharpening (CAS) in selective FP16
     mediump vec3 minRGB = min(c, min(min(n, s), min(e, w)));
     mediump vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
     mediump vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
     mediump vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
-    mediump vec3 scene = max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
+    mediump vec3 scene = clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0), vec3(4096.0));
 
     // Keep Reverse-Z depth read in highp FP32
     highp float depth = textureLod(uDepthTex, inUv, 0.0).r;
@@ -83,11 +83,11 @@ void main() {
         mediump float ao = textureLod(uGtaoTex, inUv, 0.0).r;
         scene *= mix(1.0, clamp(ao, 0.25, 1.0), clamp(uPost.gtaoStrength, 0.0, 1.0));
 
-        mediump vec4 refl = textureLod(uReflectionTex, inUv, 0.0);
+        mediump vec4 refl = clamp(textureLod(uReflectionTex, inUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
         scene = mix(scene, max(scene, refl.rgb), clamp(refl.a * uPost.reflectionBlend, 0.0, 0.85));
 
         highp float sliceZ = clamp(1.0 - pow(clamp(depth, 0.0, 1.0), 0.35), 0.02, 0.98);
-        mediump vec4 froxel = textureLod(uFroxelFogTex, vec3(inUv, sliceZ), 0.0);
+        mediump vec4 froxel = clamp(textureLod(uFroxelFogTex, vec3(inUv, sliceZ), 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
         mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
         scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
 
@@ -102,9 +102,10 @@ void main() {
         }
     }
 
-    // Diegetic target relay reticle in visor space when target is in front of camera
+    // Diegetic target relay reticle in visor space using exact dynamic surface aspect (large-screen & pre-rotation safe, Q67:A)
     if (uPost.scannerParams.x > 0.005 && uPost.scannerParams.z >= 0.0 && uPost.scannerParams.z <= 1.0) {
-        highp vec2 delta = (inUv - uPost.scannerParams.zw) * vec2(1.77, 1.0);
+        highp float surfaceAspect = clamp(uPost.invResolution.y / max(uPost.invResolution.x, 1e-6), 0.35, 3.5);
+        highp vec2 delta = (inUv - uPost.scannerParams.zw) * vec2(surfaceAspect, 1.0);
         highp float r = length(delta);
         mediump float reticle = smoothstep(0.006, 0.0, abs(r - 0.042)) * uPost.scannerParams.x;
         scene += vec3(1.15, 0.68, 0.14) * reticle;
@@ -115,17 +116,17 @@ void main() {
         if (coc > 0.15) {
             highp vec2 off = uPost.invResolution * coc;
             mediump vec3 blur = (scene
-                        + textureLod(uHdrScene, inUv + vec2( off.x,  off.y), 0.0).rgb
-                        + textureLod(uHdrScene, inUv + vec2(-off.x,  off.y), 0.0).rgb
-                        + textureLod(uHdrScene, inUv + vec2( off.x, -off.y), 0.0).rgb
-                        + textureLod(uHdrScene, inUv + vec2(-off.x, -off.y), 0.0).rgb) * 0.2;
+                        + clamp(textureLod(uHdrScene, inUv + vec2( off.x,  off.y), 0.0).rgb, vec3(0.0), vec3(4096.0))
+                        + clamp(textureLod(uHdrScene, inUv + vec2(-off.x,  off.y), 0.0).rgb, vec3(0.0), vec3(4096.0))
+                        + clamp(textureLod(uHdrScene, inUv + vec2( off.x, -off.y), 0.0).rgb, vec3(0.0), vec3(4096.0))
+                        + clamp(textureLod(uHdrScene, inUv + vec2(-off.x, -off.y), 0.0).rgb, vec3(0.0), vec3(4096.0))) * 0.2;
             scene = mix(scene, blur, clamp(coc * 0.35, 0.0, 1.0));
         }
     }
 
-    mediump vec3 bloom = max(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0));
+    mediump vec3 bloom = clamp(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
     mediump vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
-    mediump vec3 exposed = combined * uPost.exposureScale;
+    mediump vec3 exposed = clamp(combined * uPost.exposureScale, vec3(0.0), vec3(4096.0));
 
     if (uPost.hdrOutputMode == 1u) {
         vec3 mapped = vec3(agxToneMap(exposed * 0.55)) * max(uPost.maxNits, 1000.0);

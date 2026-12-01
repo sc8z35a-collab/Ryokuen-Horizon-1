@@ -37,12 +37,12 @@ void main() {
 
     mediump vec3 outCol = vec3(0.0);
     if (uBloom.passMode <= 1u) {
-        // Dual-Kawase 5-tap downsample with Karis weighting in selective FP16
-        mediump vec3 c0 = textureLod(uSrcTex, uv, 0.0).rgb;
-        mediump vec3 c1 = textureLod(uSrcTex, uv + vec2(-o.x, -o.y), 0.0).rgb;
-        mediump vec3 c2 = textureLod(uSrcTex, uv + vec2( o.x, -o.y), 0.0).rgb;
-        mediump vec3 c3 = textureLod(uSrcTex, uv + vec2(-o.x,  o.y), 0.0).rgb;
-        mediump vec3 c4 = textureLod(uSrcTex, uv + vec2( o.x,  o.y), 0.0).rgb;
+        // Dual-Kawase 5-tap downsample with Karis weighting in selective FP16 (clamped to prevent FP16 Inf/NaN)
+        mediump vec3 c0 = clamp(textureLod(uSrcTex, uv, 0.0).rgb, vec3(0.0), vec3(4096.0));
+        mediump vec3 c1 = clamp(textureLod(uSrcTex, uv + vec2(-o.x, -o.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        mediump vec3 c2 = clamp(textureLod(uSrcTex, uv + vec2( o.x, -o.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        mediump vec3 c3 = clamp(textureLod(uSrcTex, uv + vec2(-o.x,  o.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        mediump vec3 c4 = clamp(textureLod(uSrcTex, uv + vec2( o.x,  o.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
 
         if (uBloom.passMode == 0u) {
             c0 = softThreshold(c0, uBloom.threshold, uBloom.knee);
@@ -62,16 +62,16 @@ void main() {
     } else {
         // Dual-Kawase 8-tap tent upsample in selective FP16
         mediump vec3 sum = vec3(0.0);
-        sum += textureLod(uSrcTex, uv + vec2(-o.x * 2.0, 0.0), 0.0).rgb;
-        sum += textureLod(uSrcTex, uv + vec2( o.x * 2.0, 0.0), 0.0).rgb;
-        sum += textureLod(uSrcTex, uv + vec2(0.0, -o.y * 2.0), 0.0).rgb;
-        sum += textureLod(uSrcTex, uv + vec2(0.0,  o.y * 2.0), 0.0).rgb;
-        sum += textureLod(uSrcTex, uv + vec2(-o.x, -o.y), 0.0).rgb * 2.0;
-        sum += textureLod(uSrcTex, uv + vec2( o.x, -o.y), 0.0).rgb * 2.0;
-        sum += textureLod(uSrcTex, uv + vec2(-o.x,  o.y), 0.0).rgb * 2.0;
-        sum += textureLod(uSrcTex, uv + vec2( o.x,  o.y), 0.0).rgb * 2.0;
+        sum += clamp(textureLod(uSrcTex, uv + vec2(-o.x * 2.0, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        sum += clamp(textureLod(uSrcTex, uv + vec2( o.x * 2.0, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        sum += clamp(textureLod(uSrcTex, uv + vec2(0.0, -o.y * 2.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        sum += clamp(textureLod(uSrcTex, uv + vec2(0.0,  o.y * 2.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+        sum += clamp(textureLod(uSrcTex, uv + vec2(-o.x, -o.y), 0.0).rgb, vec3(0.0), vec3(4096.0)) * 2.0;
+        sum += clamp(textureLod(uSrcTex, uv + vec2( o.x, -o.y), 0.0).rgb, vec3(0.0), vec3(4096.0)) * 2.0;
+        sum += clamp(textureLod(uSrcTex, uv + vec2(-o.x,  o.y), 0.0).rgb, vec3(0.0), vec3(4096.0)) * 2.0;
+        sum += clamp(textureLod(uSrcTex, uv + vec2( o.x,  o.y), 0.0).rgb, vec3(0.0), vec3(4096.0)) * 2.0;
         outCol = sum / 12.0;
     }
 
-    imageStore(uDstTex, ivec2(gid), vec4(max(outCol, vec3(0.0)), 1.0));
+    imageStore(uDstTex, ivec2(gid), vec4(clamp(outCol, vec3(0.0), vec3(4096.0)), 1.0));
 }

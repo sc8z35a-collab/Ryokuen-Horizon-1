@@ -68,6 +68,7 @@ struct EngineInstance {
     uint32_t appliedWindowFps{0U};
     uint32_t appliedAdpfTargetFps{0U};
     uint64_t saveGeneration{1ULL};
+    uint32_t tamperRecoveryCount{0U};
     uint32_t lastVehicleGear{1U};
     float lastFrameCpuMs{16.6f};
     float smoothedFogDensity{0.0042f};
@@ -258,9 +259,33 @@ Java_com_ryokuen_horizon_MainActivity_nativeTriggerScanPulse(JNIEnv* /*env*/, jo
     engine->missionDirector.triggerScanPulse(origin);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_ryokuen_horizon_MainActivity_nativeSelectVerdict(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                          jlong handle, jint verdictCode) {
+    auto* engine = fromHandle(handle);
+    if (!engine || verdictCode < 1 || verdictCode > 3) return JNI_FALSE;
+    std::scoped_lock lock(engine->mutex);
+    const bool sealed = engine->missionDirector.selectAct5Verdict(
+        static_cast<ryokuen::gameplay::VerdictEnding>(verdictCode));
+    return sealed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ryokuen_horizon_MainActivity_nativeNoteTamperRecovery(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    auto* engine = fromHandle(handle);
+    if (!engine) return;
+    std::scoped_lock lock(engine->mutex);
+    ++engine->tamperRecoveryCount;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
-    // Returns bitmask of haptic events: bit0 = gear shift, bit1 = drift/impact, bit2 = civic node decrypted
+    // Returns packed frame status bitmask:
+    //   bit0 (1)  = gear shift haptic
+    //   bit1 (2)  = drift/impact haptic
+    //   bit2 (4)  = civic node decrypted haptic
+    //   bit3 (8)  = streaming/DMA upload busy (drives Android GameManager.setGameState isLoading, Q69:A)
+    //   bit4 (16) = Act 5 three-branch verdict selection pending (Q68:A)
     auto* engine = fromHandle(handle);
     if (!engine) return 0;
     std::scoped_lock lock(engine->mutex);
@@ -323,7 +348,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     engine->smoothedFogDensity += (targetFog - engine->smoothedFogDensity) * blend;
     engine->smoothedRainWetness += (targetRain - engine->smoothedRainWetness) * blend;
 
-    int32_t hapticFlags = 0;
+    int32_t frameStatusFlags = 0;
     ryokuen::math::Vec3 camPos = engine->player.eyePosition();
     ryokuen::math::Vec3 camFwd = engine->player.forwardVector();
     ryokuen::math::Mat4 viewMat = engine->player.viewMatrix();
@@ -340,10 +365,10 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         const auto cockpit = engine->vehicle.cockpit();
         if (cockpit.gear != engine->lastVehicleGear) {
             engine->lastVehicleGear = cockpit.gear;
-            hapticFlags |= 1;
+            frameStatusFlags |= 1;
         }
         if (cockpit.absOrDriftActive && cockpit.speedKmh > 25.0f) {
-            hapticFlags |= 2;
+            frameStatusFlags |= 2;
         }
 
         camPos = engine->vehicle.cockpitEyePosition();
@@ -353,9 +378,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         listenerVel = engine->vehicle.velocity();
     }
 
-    // Step 5-Act Horizon-Log Mission Director & cryptographic scanner wave (Q58:A)
+    // Step 5-Act Horizon-Log Mission Director & cryptographic scanner wave (Q58:A, Q68:A)
     if (engine->missionDirector.update(dt, camPos)) {
-        hapticFlags |= 4;
+        frameStatusFlags |= 4;
     }
 
     engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness);
@@ -398,9 +423,17 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         rgSchedule,
         audioReactive,
         engine->dynamicScene,
+        engine->worldStreamer,
         engine->missionDirector.scannerRenderState(),
         engine->telemetry,
         engine->memoryBudget->totalUsedBytes());
+
+    if (engine->worldStreamer.isStreamingBusy() || engine->renderer.geometryArenaHasPendingUploads()) {
+        frameStatusFlags |= 8;
+    }
+    if (engine->missionDirector.isVerdictPending()) {
+        frameStatusFlags |= 16;
+    }
 
     // Report actual CPU + GPU work duration to Android ADPF Performance Hint Session (Q56:A)
     if (engine->perfHintSession != nullptr && engine->workDuration != nullptr) {
@@ -432,7 +465,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     }
 
     ++engine->frameCounter;
-    return hapticFlags;
+    return frameStatusFlags;
 }
 
 JNIEXPORT void JNICALL
@@ -478,17 +511,19 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                          ? engine->vehicle.cockpitEyePosition()
                          : engine->player.eyePosition();
     const std::string objective = engine->missionDirector.objectiveSummary(pos);
-    char buf[768]{};
+    char buf[896]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s | %s %.0fkm/h G%u | Cells=%u HLOD=%zu | Alias=%llu/%lluKB RT=%d | %s",
+                  "%s | %s | %s %.0fkm/h G%u | Arena=%u/9 HLOD=%u | Alias=%llu/%lluKB LocalRd=%d QTile=%d RT=%d | %s",
                   base.c_str(),
                   ryokuen::world::WorldStreamer::districtName(engine->worldStreamer.currentDistrict()),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
                   cockpit.speedKmh, cockpit.gear,
-                  engine->worldStreamer.activeCellCount(),
-                  engine->worldStreamer.distantHlodProxies().size(),
+                  engine->renderer.geometryArenaResidentSlots(),
+                  engine->renderer.geometryArenaHlodCount(),
                   static_cast<unsigned long long>(engine->renderer.physicalAliasedPoolBytes() / 1024ULL),
                   static_cast<unsigned long long>(engine->renderer.physicalUnaliasedBytes() / 1024ULL),
+                  engine->renderer.isDynamicRenderingLocalReadActive() ? 1 : 0,
+                  engine->renderer.isQcomTileShadingSupported() ? 1 : 0,
                   engine->renderer.isRayQueryLive() ? 1 : 0,
                   objective.c_str());
     return env->NewStringUTF(buf);
@@ -515,6 +550,8 @@ Java_com_ryokuen_horizon_MainActivity_nativeSerializeSave(JNIEnv* env, jobject /
     payload.saveGeneration = engine->saveGeneration;
     payload.scannedNodeMask = engine->missionDirector.scannedNodeMask();
     payload.totalScansCompleted = engine->missionDirector.totalScansCompleted();
+    payload.verdictChoice = static_cast<uint32_t>(engine->missionDirector.verdictEnding());
+    payload.tamperRecoveryCount = engine->tamperRecoveryCount;
 
     const auto bytes = ryokuen::core::SaveSerializer::serialize(payload);
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));
@@ -539,12 +576,15 @@ Java_com_ryokuen_horizon_MainActivity_nativeRestoreSave(JNIEnv* env, jobject /*t
     ryokuen::core::SaveStatePayload parsed{};
     std::scoped_lock lock(engine->mutex);
     if (!ryokuen::core::SaveSerializer::deserializeWithAntiRollback(buf, engine->saveGeneration, parsed)) {
+        ++engine->tamperRecoveryCount;
         return JNI_FALSE;
     }
 
     engine->saveGeneration = std::max(engine->saveGeneration, parsed.saveGeneration);
+    engine->tamperRecoveryCount = std::max(engine->tamperRecoveryCount, parsed.tamperRecoveryCount);
     engine->missionDirector.restoreFromSave(parsed.activeChapter, parsed.missionFlags,
-                                            parsed.scannedNodeMask, parsed.totalScansCompleted);
+                                            parsed.scannedNodeMask, parsed.totalScansCompleted,
+                                            parsed.verdictChoice);
     engine->thermalGovernor.setUserPreferredFps(parsed.preferredFps);
     engine->player.restoreState({parsed.playerX, parsed.playerY, parsed.playerZ},
                                 parsed.playerYaw, parsed.playerPitch,

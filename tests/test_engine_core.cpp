@@ -12,6 +12,7 @@
 #include "gameplay/mission_director.hpp"
 #include "graphics/csm_calculator.hpp"
 #include "graphics/render_graph.hpp"
+#include "graphics/vk_geometry_arena.hpp"
 #include "graphics/vk_memory_pool.hpp"
 #include "graphics/vk_raytracing_plan.hpp"
 #include "graphics/vulkan_probe.hpp"
@@ -470,7 +471,14 @@ void testUnifiedAssetManifestGlbAndKtx2FromDisk() {
     AssetIntegrityManifest manifest;
     const std::string manifestText(reinterpret_cast<const char*>(manifestBytes.data()), manifestBytes.size());
     RYK_CHECK(manifest.parseManifestText(manifestText));
-    RYK_CHECK(manifest.entryCount() >= 23U); // 21 SPIR-V + 1 GLB + 1 KTX2
+    RYK_CHECK(manifest.entryCount() >= 25U); // 23 SPIR-V + 1 GLB + 1 KTX2
+
+    std::vector<std::byte> hlodVertSpv;
+    std::vector<std::byte> hlodFragSpv;
+    RYK_CHECK(readFile("app/src/main/assets/shaders/hlod_impostor.vert.spv", hlodVertSpv));
+    RYK_CHECK(readFile("app/src/main/assets/shaders/hlod_impostor.frag.spv", hlodFragSpv));
+    RYK_CHECK(manifest.verifyAsset("shaders/hlod_impostor.vert.spv", hlodVertSpv));
+    RYK_CHECK(manifest.verifyAsset("shaders/hlod_impostor.frag.spv", hlodFragSpv));
 
     std::vector<std::byte> glbBytes;
     RYK_CHECK(readFile("app/src/main/assets/models/ryokuen_beacon.glb", glbBytes));
@@ -502,18 +510,29 @@ void testCityAndVulkanProbe() {
     p.apiVersion = (1U << 22U) | (3U << 12U);
     p.deviceName = "Adreno (TM) 825";
     p.hasLazilyAllocatedMemory = true;
+    p.hasDynamicRendering = true;
     p.hasDynamicRenderingLocalRead = true;
+    p.hasQcomTileShading = true;
+    p.hasVulkanMemoryModel = true;
+    p.hasShaderFloatControls = true;
+    p.hasHostQueryReset = true;
     p.hasRayQuery = true;
     p.hasAccelerationStructure = true;
     p.hasBufferDeviceAddress = true;
     p.hasHdr10PqSurface = true;
     const auto d = evaluateVulkanCapabilities(p);
     RYK_CHECK(d.meetsMinimumBaseline && d.enableHdr10PqOutput && d.enableOptionalRayQueryReflections);
+    RYK_CHECK(d.deferredPath == DeferredPathMode::DynamicRenderingLocalRead);
+    RYK_CHECK(d.supportsQcomTileShading && d.supportsAvp2025Core && d.enableHostQueryReset);
 
-    // Without acceleration structure, ray query must fail-safe to false
+    // Without acceleration structure or local read, must fail-safe cleanly to subpass fallback & no RT
     p.hasAccelerationStructure = false;
-    const auto dNoAs = evaluateVulkanCapabilities(p);
-    RYK_CHECK(dNoAs.meetsMinimumBaseline && !dNoAs.enableOptionalRayQueryReflections);
+    p.hasDynamicRenderingLocalRead = false;
+    p.hasQcomTileShading = false;
+    const auto dFallback = evaluateVulkanCapabilities(p);
+    RYK_CHECK(dFallback.meetsMinimumBaseline && !dFallback.enableOptionalRayQueryReflections);
+    RYK_CHECK(dFallback.deferredPath == DeferredPathMode::TileSubpassFallback);
+    RYK_CHECK(!dFallback.supportsQcomTileShading);
 }
 
 void testPhysicalVkMemoryAliasPlanAndZeroOverlap() {
@@ -680,12 +699,12 @@ void testWorldStreamerFiveDistrictsHlodAndChunkSecurity() {
     RYK_CHECK(streamer.activeCellCount() == 0U && streamer.totalResidentBytes() == 0ULL);
 }
 
-void testMissionDirectorFiveActsAndSaveV2AntiRollback() {
+void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     using namespace ryokuen::gameplay;
     using namespace ryokuen::core;
 
     MissionDirector dir{};
-    RYK_CHECK(dir.activeAct() == 1U && !dir.isCampaignComplete());
+    RYK_CHECK(dir.activeAct() == 1U && !dir.isCampaignComplete() && !dir.isVerdictPending());
 
     // Out-of-order Act 5 scan during Act 1 must NOT decrypt Act 5 node prematurely
     const auto act5Pos = dir.nodes()[5].worldPos;
@@ -695,6 +714,7 @@ void testMissionDirectorFiveActsAndSaveV2AntiRollback() {
         if (dir.update(0.033f, act5Pos)) unlockedEarly = true;
     }
     RYK_CHECK(!unlockedEarly && dir.activeAct() == 1U);
+    RYK_CHECK(!dir.selectAct5Verdict(VerdictEnding::PublicBroadcast)); // Cannot seal verdict before all 6 nodes
 
     // Complete all 6 civic relay nodes sequentially across Acts 1..5
     for (uint32_t idx = 0U; idx < MissionDirector::kTotalCivicNodes; ++idx) {
@@ -706,11 +726,20 @@ void testMissionDirectorFiveActsAndSaveV2AntiRollback() {
         }
         RYK_CHECK(decrypted);
     }
-    RYK_CHECK(dir.isCampaignComplete());
+    RYK_CHECK(dir.allNodesDecrypted());
+    RYK_CHECK(dir.isVerdictPending());
+    RYK_CHECK(!dir.isCampaignComplete());
     RYK_CHECK(dir.activeAct() == 5U);
     RYK_CHECK(dir.scannedNodeMask() == 0x3FU);
 
-    // Save Schema v1 -> v2 automatic forward migration test (Q60:A)
+    // Seal Act 5 three-branch verdict (Q68:A) and verify immutability once sealed
+    RYK_CHECK(!dir.selectAct5Verdict(VerdictEnding::None));
+    RYK_CHECK(dir.selectAct5Verdict(VerdictEnding::SyndicateBargain));
+    RYK_CHECK(dir.isCampaignComplete() && !dir.isVerdictPending());
+    RYK_CHECK(dir.verdictEnding() == VerdictEnding::SyndicateBargain);
+    RYK_CHECK(!dir.selectAct5Verdict(VerdictEnding::QuietBurial)); // Immutable once sealed
+
+    // Save Schema v1 -> v3 automatic forward migration test
     SaveStatePayload legacy{};
     legacy.activeChapter = 3U;
     legacy.playerX = -12.5f;
@@ -720,33 +749,128 @@ void testMissionDirectorFiveActsAndSaveV2AntiRollback() {
     const auto v1Blob = SaveSerializer::serializeLegacyV1(legacy);
     RYK_CHECK(v1Blob.size() == SaveSerializer::kV1SerializedSize);
 
-    SaveStatePayload migrated{};
-    RYK_CHECK(SaveSerializer::deserialize(v1Blob, migrated));
-    RYK_CHECK(migrated.schemaVersion == 2U);
-    RYK_CHECK(migrated.saveGeneration == 1ULL);
-    RYK_CHECK(migrated.activeChapter == 3U && migrated.preferredFps == 60U);
+    SaveStatePayload migratedV1{};
+    RYK_CHECK(SaveSerializer::deserialize(v1Blob, migratedV1));
+    RYK_CHECK(migratedV1.schemaVersion == 3U);
+    RYK_CHECK(migratedV1.saveGeneration == 1ULL && migratedV1.verdictChoice == 0U);
+    RYK_CHECK(migratedV1.activeChapter == 3U && migratedV1.preferredFps == 60U);
 
-    // Save Schema v2 monotonic anti-rollback verification (Q60:A)
-    SaveStatePayload v2{};
-    v2.activeChapter = dir.activeAct();
-    v2.missionFlags = dir.missionFlags();
-    v2.scannedNodeMask = dir.scannedNodeMask();
-    v2.totalScansCompleted = dir.totalScansCompleted();
-    v2.saveGeneration = 7ULL;
-    const auto v2Blob = SaveSerializer::serialize(v2);
+    // Save Schema v2 -> v3 automatic forward migration test
+    SaveStatePayload legacyV2{};
+    legacyV2.activeChapter = 4U;
+    legacyV2.preferredFps = 30U;
+    legacyV2.saveGeneration = 5ULL;
+    legacyV2.scannedNodeMask = 0x1FU;
+    legacyV2.totalScansCompleted = 12U;
+    const auto v2Blob = SaveSerializer::serializeLegacyV2(legacyV2);
     RYK_CHECK(v2Blob.size() == SaveSerializer::kV2SerializedSize);
 
-    SaveStatePayload restored{};
-    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v2Blob, 7ULL, restored));
-    RYK_CHECK(restored.saveGeneration == 7ULL && restored.scannedNodeMask == 0x3FU);
-    // Reject rolled-back save whose generation (7) < minimum expected floor (8)
-    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v2Blob, 8ULL, restored));
+    SaveStatePayload migratedV2{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v2Blob, 5ULL, migratedV2));
+    RYK_CHECK(migratedV2.schemaVersion == 3U && migratedV2.saveGeneration == 5ULL);
+    RYK_CHECK(migratedV2.scannedNodeMask == 0x1FU && migratedV2.verdictChoice == 0U);
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v2Blob, 6ULL, migratedV2));
 
-    // Verify MissionDirector restore from v2 save preserves completed campaign state
+    // Save Schema v3 (80B) with Act 5 verdict & tamper recovery count + anti-rollback enforcement
+    SaveStatePayload v3{};
+    v3.activeChapter = dir.activeAct();
+    v3.missionFlags = dir.missionFlags();
+    v3.scannedNodeMask = dir.scannedNodeMask();
+    v3.totalScansCompleted = dir.totalScansCompleted();
+    v3.saveGeneration = 7ULL;
+    v3.verdictChoice = static_cast<uint32_t>(dir.verdictEnding());
+    v3.tamperRecoveryCount = 2U;
+    const auto v3Blob = SaveSerializer::serialize(v3);
+    RYK_CHECK(v3Blob.size() == SaveSerializer::kV3SerializedSize);
+
+    SaveStatePayload restored{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v3Blob, 7ULL, restored));
+    RYK_CHECK(restored.saveGeneration == 7ULL && restored.scannedNodeMask == 0x3FU);
+    RYK_CHECK(restored.verdictChoice == static_cast<uint32_t>(VerdictEnding::SyndicateBargain));
+    RYK_CHECK(restored.tamperRecoveryCount == 2U);
+    // Reject rolled-back save whose generation (7) < minimum expected floor (8)
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v3Blob, 8ULL, restored));
+
+    // Reject out-of-range tampered verdictChoice (99) fail-closed
+    SaveStatePayload badVerdict = v3;
+    badVerdict.verdictChoice = 99U;
+    const auto badBlob = SaveSerializer::serialize(badVerdict);
+    RYK_CHECK(!SaveSerializer::deserialize(badBlob, restored));
+
+    // Verify MissionDirector restore from v3 save preserves completed ending
     MissionDirector restoredDir{};
     restoredDir.restoreFromSave(restored.activeChapter, restored.missionFlags,
-                                restored.scannedNodeMask, restored.totalScansCompleted);
-    RYK_CHECK(restoredDir.isCampaignComplete() && restoredDir.scannedNodeMask() == 0x3FU);
+                                restored.scannedNodeMask, restored.totalScansCompleted,
+                                restored.verdictChoice);
+    RYK_CHECK(restoredDir.isCampaignComplete() &&
+              restoredDir.verdictEnding() == VerdictEnding::SyndicateBargain);
+}
+
+void testGeometryArenaNineSlotsLruAndHlodPacking() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::graphics;
+
+    WorldStreamer streamer(20290417U);
+    GeometryArenaPlanner arena{};
+
+    // Fill initial 3x3 window at 1 cell/frame upload cap and verify zero duplicate slots & valid arena offsets
+    streamer.update({0.0f, 1.75f, 0.0f}, 9U);
+    RYK_CHECK(streamer.activeCellCount() == 9U);
+    RYK_CHECK(!streamer.isStreamingBusy());
+
+    for (uint64_t f = 1ULL; f <= 9ULL; ++f) {
+        const auto jobs = arena.syncWithStreamer(streamer, f, 1U);
+        RYK_CHECK(jobs.size() == 1U);
+        RYK_CHECK(jobs[0].slotIndex < GeometryArenaPlanner::kSlotCount);
+        RYK_CHECK(jobs[0].vertexByteOffset + static_cast<uint64_t>(jobs[0].vertexCount) * sizeof(CityVertex) <=
+                  GeometryArenaPlanner::kTotalVertexArenaBytes);
+        RYK_CHECK(jobs[0].indexByteOffset + static_cast<uint64_t>(jobs[0].indexCount) * sizeof(uint32_t) <=
+                  GeometryArenaPlanner::kTotalIndexArenaBytes);
+    }
+    RYK_CHECK(arena.occupiedSlotCount() == 9U && arena.pendingUploadCount() == 0U);
+    // Subsequent steady-state tick must emit 0 DMA upload jobs (zero redundant transfers)
+    RYK_CHECK(arena.syncWithStreamer(streamer, 10ULL, 1U).empty());
+
+    // Pack all 16 outer cells into 48B GPU Octahedral HLOD skyline instances
+    std::array<HlodInstanceGpu, GeometryArenaPlanner::kMaxHlodInstances> hlodBuf{};
+    const uint32_t packed = GeometryArenaPlanner::packHlodInstances(streamer.distantHlodProxies(), hlodBuf);
+    RYK_CHECK(packed == 16U);
+    for (uint32_t i = 0U; i < packed; ++i) {
+        RYK_CHECK(hlodBuf[i].tintAndHeight[3] >= 20.0f);
+        RYK_CHECK(hlodBuf[i].octantAndDistrict[0] >= 0.0f && hlodBuf[i].octantAndDistrict[0] <= 7.0f);
+    }
+
+    // 1,000-tick continuous city traversal across all 5 districts: verify zero slot collisions & bounded uploads
+    for (uint64_t step = 11ULL; step < 1011ULL; ++step) {
+        const float a = static_cast<float>(step) * 0.11f;
+        streamer.update({std::cos(a) * 620.0f, 1.75f, std::sin(a) * 620.0f}, 1U);
+        const auto jobs = arena.syncWithStreamer(streamer, step, 1U);
+        RYK_CHECK(jobs.size() <= 1U);
+        RYK_CHECK(arena.occupiedSlotCount() <= GeometryArenaPlanner::kSlotCount);
+
+        // Verify zero duplicate cellKeys resident in the 9-slot arena
+        const auto& slots = arena.slots();
+        for (uint32_t i = 0U; i < GeometryArenaPlanner::kSlotCount; ++i) {
+            if (!slots[i].occupied) continue;
+            for (uint32_t j = i + 1U; j < GeometryArenaPlanner::kSlotCount; ++j) {
+                if (!slots[j].occupied) continue;
+                RYK_CHECK(slots[i].cellKey != slots[j].cellKey);
+            }
+        }
+    }
+    RYK_CHECK(arena.totalUploads() > 25ULL && arena.totalEvictions() > 15ULL);
+
+    // Emergency anomaly eviction must clear all 9 arena slots cleanly
+    streamer.evictAll();
+    RYK_CHECK(arena.syncWithStreamer(streamer, 2000ULL, 1U).empty());
+    RYK_CHECK(arena.occupiedSlotCount() == 0U);
+
+    std::printf("[GeometryArena 9-Slot LRU] Arena=%llu KB TotalUploads=%llu TotalEvictions=%llu HLOD=%u\n",
+                static_cast<unsigned long long>((GeometryArenaPlanner::kTotalVertexArenaBytes +
+                                                 GeometryArenaPlanner::kTotalIndexArenaBytes) / 1024ULL),
+                static_cast<unsigned long long>(arena.totalUploads()),
+                static_cast<unsigned long long>(arena.totalEvictions()),
+                packed);
 }
 
 void testPlayAssetDeliveryTextureCompressionPacksFromDisk() {
@@ -795,9 +919,10 @@ int main() {
     testPhysicalVkMemoryAliasPlanAndZeroOverlap();
     testRayQuery35mBubbleSelectorAndPreRotation();
     testWorldStreamerFiveDistrictsHlodAndChunkSecurity();
-    testMissionDirectorFiveActsAndSaveV2AntiRollback();
+    testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback();
+    testGeometryArenaNineSlotsLruAndHlodPacking();
     testPlayAssetDeliveryTextureCompressionPacksFromDisk();
 
-    std::printf("[Ryokuen Phase 4 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 5 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

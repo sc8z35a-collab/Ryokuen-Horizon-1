@@ -12,7 +12,12 @@ struct VulkanProbeInput {
     uint32_t vendorId{0U};
     std::string deviceName;
     bool hasLazilyAllocatedMemory{false};
+    bool hasDynamicRendering{false};
     bool hasDynamicRenderingLocalRead{false};
+    bool hasQcomTileShading{false};
+    bool hasVulkanMemoryModel{false};
+    bool hasShaderFloatControls{false};
+    bool hasHostQueryReset{false};
     bool hasRayQuery{false};
     bool hasAccelerationStructure{false};
     bool hasBufferDeviceAddress{false};
@@ -24,14 +29,17 @@ struct VulkanProbeInput {
 };
 
 enum class DeferredPathMode : uint8_t {
-    TileSubpassFallback = 0,     // Standard Vulkan 1.1+ TBDR RenderPass Subpass (widest driver safety)
-    DynamicRenderingLocalRead = 1 // VK_KHR_dynamic_rendering_local_read when verified at runtime
+    TileSubpassFallback = 0,      // Standard Vulkan 1.1+ TBDR RenderPass Subpass (widest driver safety)
+    DynamicRenderingLocalRead = 1 // VK_KHR_dynamic_rendering_local_read on-chip tile path (Q65:A)
 };
 
 struct VulkanCapabilityDecision {
     bool meetsMinimumBaseline{false};
     DeferredPathMode deferredPath{DeferredPathMode::TileSubpassFallback};
     bool useTransientLazilyAllocatedGBuffer{false};
+    bool supportsQcomTileShading{false};
+    bool supportsAvp2025Core{false};
+    bool enableHostQueryReset{false};
     bool enableGpuDrivenIndirectDraw{false};
     bool enableOptionalMeshShaders{false};
     bool enableOptionalRayQueryReflections{false};
