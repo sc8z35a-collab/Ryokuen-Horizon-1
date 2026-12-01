@@ -8,10 +8,14 @@
 #include "../core/render_graph_governor.hpp"
 #include "../core/telemetry.hpp"
 #include "../core/thermal_governor.hpp"
+#include "../gameplay/mission_director.hpp"
 #include "../world/city_generator.hpp"
 #include "../world/dynamic_entities.hpp"
 #include "csm_calculator.hpp"
 #include "render_graph.hpp"
+#include "vk_debug_markers.hpp"
+#include "vk_memory_pool.hpp"
+#include "vk_raytracing.hpp"
 #include "vulkan_probe.hpp"
 
 #include <android/asset_manager.h>
@@ -37,7 +41,7 @@ struct FrameUniformBufferGpu {
     float jitterParams[4];
     float audioReactiveParams[4]; // x=rainImpact, y=lowFreqRumble, z=engineHarmonic, w=thermalFogFloor
     uint32_t activeLightCount;
-    uint32_t qualityFlags;        // bit 0x100 = Phase 3 RenderGraph linear HDR post path
+    uint32_t qualityFlags;        // bit 0x100 = RenderGraph linear HDR post path
     uint32_t frameIndex;
     uint32_t pad0;
 };
@@ -52,6 +56,23 @@ struct CsmUniformBufferGpu {
     float shadowSettings[4]; // x=texelSize, y=normalBias, z=enableCsm(0/1), w=contactShadowStrength
 };
 
+struct PostPushGpu {
+    float invResX;
+    float invResY;
+    float exposureScale;
+    float sharpness;
+    float bloomStrength;
+    float dofFocusDepth;
+    float dofAperture;
+    uint32_t hdrOutputMode;
+    float maxNits;
+    float gtaoStrength;
+    float reflectionBlend;
+    float fogBlend;
+    float scannerParams[4]; // x=pulseIntensity, y=pulseRadiusNorm, zw=targetScreenUv
+};
+static_assert(sizeof(PostPushGpu) == 64U, "PostPushGpu must match post_agx_hdr.frag push_constant layout (<=128B)");
+
 struct GpuImageResource {
     VkImage image{VK_NULL_HANDLE};
     VkDeviceMemory memory{VK_NULL_HANDLE};
@@ -61,6 +82,7 @@ struct GpuImageResource {
     VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
     VkImageLayout currentLayout{VK_IMAGE_LAYOUT_UNDEFINED};
     bool is3D{false};
+    bool aliased{false};
 };
 
 struct GpuBufferResource {
@@ -82,6 +104,7 @@ public:
     static constexpr uint32_t kFramesInFlight = 2U;
     static constexpr uint32_t kCsmResolution = 1024U;
     static constexpr uint32_t kTimestampSlotsPerFrame = 2U;
+    static constexpr VkDeviceSize kComputeSlotStride = 256U;
 
     VulkanTbdrRenderer() = default;
     ~VulkanTbdrRenderer();
@@ -112,6 +135,7 @@ public:
                      const core::RenderGraphSchedule& rgSchedule,
                      const audio::AudioReactiveSnapshot& audioReactive,
                      const world::DynamicEntitySceneSync& dynamicScene,
+                     const gameplay::ScannerRenderState& scannerState,
                      core::FrameTelemetry& telemetry,
                      uint64_t usedRamBytes);
 
@@ -121,6 +145,9 @@ public:
     [[nodiscard]] const VulkanCapabilityDecision& capabilities() const noexcept { return caps_; }
     [[nodiscard]] const CompiledRenderGraph& compiledRenderGraph() const noexcept { return compiledGraph_; }
     [[nodiscard]] uint32_t verifiedAssetCount() const noexcept { return static_cast<uint32_t>(integrityManifest_.entryCount()); }
+    [[nodiscard]] bool isRayQueryLive() const noexcept { return rayQueryCtx_.isReady(); }
+    [[nodiscard]] uint64_t physicalAliasedPoolBytes() const noexcept { return aliasedMemoryPool_.allocatedBytes(); }
+    [[nodiscard]] uint64_t physicalUnaliasedBytes() const noexcept { return physicalAliasPlan_.unaliasedBytes; }
 
 private:
     bool loadIntegrityManifest();
@@ -149,6 +176,9 @@ private:
     void destroyComputePipelines();
     void updateComputeDescriptorSets();
 
+    bool createImageHandleOnly(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
+                               VkImageAspectFlags aspect, bool is3D, GpuImageResource& out);
+    bool createImageViewForResource(GpuImageResource& img);
     bool createImageResource(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
                              VkImageAspectFlags aspect, bool lazyPreferred, bool is3D,
                              GpuImageResource& out);
@@ -163,7 +193,7 @@ private:
     bool createFramebuffers();
     bool createGraphicsPipelines();
     void updateSubpassInputDescriptors();
-    void updatePostDescriptorSet(bool useSgsr2, bool useHistoryB);
+    void updatePostDescriptorSet(bool useSgsr2, bool useHistoryB, bool useRayQueryReflections);
 
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const;
     bool loadSpirvShaderModule(const char* assetPath, VkShaderModule& outModule) const;
@@ -179,7 +209,8 @@ private:
                          VkPipelineStageFlags srcStage,
                          VkPipelineStageFlags dstStage,
                          VkAccessFlags srcAccess,
-                         VkAccessFlags dstAccess) const;
+                         VkAccessFlags dstAccess,
+                         bool discardPreviousContents = false) const;
 
     ANativeWindow* window_{nullptr};
     AAssetManager* assetManager_{nullptr};
@@ -187,6 +218,10 @@ private:
     security::AssetIntegrityManifest integrityManifest_{};
     VulkanCapabilityDecision caps_{};
     CompiledRenderGraph compiledGraph_{};
+    PhysicalAliasPlan physicalAliasPlan_{};
+    VulkanAliasedMemoryPool aliasedMemoryPool_{};
+    VulkanRayQueryContext rayQueryCtx_{};
+    DebugMarkerFunctions debugMarkers_{};
 
     VkInstance instance_{VK_NULL_HANDLE};
     VkSurfaceKHR surface_{VK_NULL_HANDLE};
@@ -201,6 +236,7 @@ private:
     VkFormat swapchainFormat_{VK_FORMAT_UNDEFINED};
     VkColorSpaceKHR swapchainColorSpace_{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     VkExtent2D swapchainExtent_{0U, 0U};
+    VkSurfaceTransformFlagBitsKHR surfacePreTransform_{VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR};
     std::vector<VkImage> swapchainImages_;
     std::vector<VkImageView> swapchainImageViews_;
 
@@ -215,12 +251,13 @@ private:
     GpuImageResource depth_;
     GpuImageResource hdrScene_;
 
-    // Phase 3 Render Graph Compute Targets (Hi-Z, GTAO, Sky LUT, Froxel Fog, SSR, SGSR2/TAAU, Bloom)
+    // Phase 4 Render Graph Compute Targets (transient compute images packed into VulkanAliasedMemoryPool)
     GpuImageResource hiZTex_;
     GpuImageResource gtaoTex_;
     GpuImageResource skyLutTex_;
     GpuImageResource froxelFogTex_;
     GpuImageResource ssrOutTex_;
+    GpuImageResource rtReflectionTex_;
     GpuImageResource sgsrMdaTex_;
     GpuImageResource sgsrYcocgTex_;
     GpuImageResource historyA_;
@@ -265,7 +302,7 @@ private:
     VkPipelineLayout postPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline postPipeline_{VK_NULL_HANDLE};
 
-    // All 11 active non-RT Compute Pipelines wired into Phase 3 Render Graph
+    // All 12 active non-RT Compute Pipelines (plus live rt_reflections_rq inside rayQueryCtx_)
     ComputePassPipeline skinningPipe_{};
     ComputePassPipeline gpuCullPipe_{};
     ComputePassPipeline skyLutPipe_{};
@@ -286,10 +323,12 @@ private:
     // Geometry, Lighting, Dynamic Entities & Compute Buffers
     GpuBufferResource vertexBuffer_{};
     GpuBufferResource indexBuffer_{};
+    uint32_t cityVertexCount_{0U};
     uint32_t cityIndexCount_{0U};
 
     GpuBufferResource vehicleVertexBuffer_{};
     GpuBufferResource vehicleIndexBuffer_{};
+    uint32_t vehicleVertexCount_{0U};
     uint32_t vehicleIndexCount_{0U};
 
     GpuBufferResource pedSrcSkinnedBuffer_{};

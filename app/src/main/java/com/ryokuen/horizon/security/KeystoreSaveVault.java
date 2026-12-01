@@ -105,12 +105,18 @@ public final class KeystoreSaveVault {
         final File primary = new File(saveDir, slot + ".ryks");
         final File backup = new File(saveDir, slot + ".ryks.bak");
         final File tmp = new File(saveDir, slot + ".ryks.tmp");
+        final File genFile = new File(saveDir, slot + ".gen");
 
         try {
+            long nextGeneration = readMonotonicGeneration(genFile) + 1L;
+            if (nextGeneration <= 0L) {
+                nextGeneration = 1L;
+            }
+
             SecretKey key = getOrCreateMasterKey();
             Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
             cipher.init(Cipher.ENCRYPT_MODE, key);
-            byte[] aad = ("RYOKUEN_V1:" + slot).getBytes(StandardCharsets.UTF_8);
+            byte[] aad = ("RYOKUEN_V2:" + slot + ":gen=" + nextGeneration).getBytes(StandardCharsets.UTF_8);
             cipher.updateAAD(aad);
             byte[] iv = cipher.getIV();
             if (iv == null || iv.length != GCM_IV_BYTES) {
@@ -118,8 +124,10 @@ public final class KeystoreSaveVault {
             }
             byte[] ciphertext = cipher.doFinal(plaintext);
 
-            ByteBuffer blob = ByteBuffer.allocate(4 + iv.length + ciphertext.length);
-            blob.putInt(1); // Envelope format v1
+            // Envelope v2: int version (4B) + long generation (8B) + iv (12B) + ciphertext+tag
+            ByteBuffer blob = ByteBuffer.allocate(4 + 8 + iv.length + ciphertext.length);
+            blob.putInt(2);
+            blob.putLong(nextGeneration);
             blob.put(iv);
             blob.put(ciphertext);
 
@@ -137,7 +145,11 @@ public final class KeystoreSaveVault {
                 //noinspection ResultOfMethodCallIgnored
                 primary.renameTo(backup);
             }
-            return tmp.renameTo(primary);
+            boolean promoted = tmp.renameTo(primary);
+            if (promoted) {
+                writeMonotonicGeneration(genFile, nextGeneration);
+            }
+            return promoted;
         } catch (GeneralSecurityException | IOException e) {
             if (tmp.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -151,17 +163,53 @@ public final class KeystoreSaveVault {
         final String slot = sanitizeSlotName(rawSlotName);
         final File primary = new File(saveDir, slot + ".ryks");
         final File backup = new File(saveDir, slot + ".ryks.bak");
+        final File genFile = new File(saveDir, slot + ".gen");
+        final long recordedGen = readMonotonicGeneration(genFile);
 
-        byte[] data = tryDecryptFile(slot, primary);
+        // Allow primary at >= recordedGen; backup fallback allows >= (recordedGen - 1) for crash recovery
+        byte[] data = tryDecryptFile(slot, primary, recordedGen);
         if (data != null) {
             return data;
         }
-        return tryDecryptFile(slot, backup);
+        long backupFloor = recordedGen > 1L ? (recordedGen - 1L) : 0L;
+        return tryDecryptFile(slot, backup, backupFloor);
     }
 
-    private byte[] tryDecryptFile(String slot, File file) {
+    private long readMonotonicGeneration(File genFile) {
+        if (!genFile.exists() || !genFile.isFile() || genFile.length() != 8L) {
+            return 0L;
+        }
+        byte[] buf = new byte[8];
+        try (FileInputStream fis = new FileInputStream(genFile)) {
+            int n = fis.read(buf);
+            if (n != 8) {
+                return 0L;
+            }
+            long val = ByteBuffer.wrap(buf).getLong();
+            return Math.max(val, 0L);
+        } catch (IOException ignored) {
+            return 0L;
+        }
+    }
+
+    private void writeMonotonicGeneration(File genFile, long generation) {
+        File tmpGen = new File(saveDir, genFile.getName() + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmpGen, false)) {
+            ByteBuffer bb = ByteBuffer.allocate(8);
+            bb.putLong(generation);
+            fos.write(bb.array());
+            fos.flush();
+            fos.getFD().sync();
+        } catch (IOException ignored) {
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        tmpGen.renameTo(genFile);
+    }
+
+    private byte[] tryDecryptFile(String slot, File file, long minAcceptedGeneration) {
         if (!file.exists() || !file.isFile() || file.length() <= (4 + GCM_IV_BYTES + 16) ||
-                file.length() > (MAX_SAVE_FILE_BYTES + 64)) {
+                file.length() > (MAX_SAVE_FILE_BYTES + 96)) {
             return null;
         }
         try {
@@ -178,9 +226,23 @@ public final class KeystoreSaveVault {
             }
             ByteBuffer bb = ByteBuffer.wrap(raw);
             int envelopeVersion = bb.getInt();
-            if (envelopeVersion != 1) {
+            byte[] aad;
+            if (envelopeVersion == 2) {
+                if (bb.remaining() <= (8 + GCM_IV_BYTES + 16)) {
+                    return null;
+                }
+                long generation = bb.getLong();
+                if (generation <= 0L || generation < minAcceptedGeneration) {
+                    return null; // Reject anti-rollback violation fail-closed
+                }
+                aad = ("RYOKUEN_V2:" + slot + ":gen=" + generation).getBytes(StandardCharsets.UTF_8);
+            } else if (envelopeVersion == 1 && minAcceptedGeneration == 0L) {
+                // Backward-compatible legacy v1 decryption (only when no v2 generation floor exists)
+                aad = ("RYOKUEN_V1:" + slot).getBytes(StandardCharsets.UTF_8);
+            } else {
                 return null;
             }
+
             byte[] iv = new byte[GCM_IV_BYTES];
             bb.get(iv);
             byte[] ciphertext = new byte[bb.remaining()];
@@ -189,7 +251,7 @@ public final class KeystoreSaveVault {
             SecretKey key = getOrCreateMasterKey();
             Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
-            cipher.updateAAD(("RYOKUEN_V1:" + slot).getBytes(StandardCharsets.UTF_8));
+            cipher.updateAAD(aad);
             return cipher.doFinal(ciphertext);
         } catch (GeneralSecurityException | IOException e) {
             return null;

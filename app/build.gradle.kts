@@ -13,8 +13,8 @@ android {
         // Targeting Android 16-17+ flagship baseline (POCO F7 / HyperOS 3+)
         minSdk = 35
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0-phase3"
+        versionCode = 4
+        versionName = "0.4.0-phase4"
 
         ndk {
             // 64-bit ARMv8 only (16 KB page size & modern Vulkan 1.3 baseline)
@@ -32,13 +32,23 @@ android {
         }
     }
 
+    // Play Asset Delivery install-time pack with Texture Compression Format Targeting (#tcf_astc, Q62:A)
+    assetPacks += listOf(":asset_packs:ryokuen_textures")
+
+    bundle {
+        texture {
+            enableSplit = true
+            defaultFormat = "etc2"
+        }
+    }
+
     buildTypes {
         debug {
             isDebuggable = true
             isMinifyEnabled = false
             externalNativeBuild {
                 cmake {
-                    cppFlags += listOf("-DRYOKUEN_ENABLE_VK_VALIDATION=1")
+                    cppFlags += listOf("-DRYOKUEN_ENABLE_VK_VALIDATION=1", "-DRYOKUEN_ENABLE_APA_MARKERS=1")
                 }
             }
         }

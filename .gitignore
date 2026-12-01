@@ -11,3 +11,5 @@ app/src/main/assets/shaders/integrity.sha256
 app/src/main/assets/integrity.sha256
 app/src/main/assets/models/*.glb
 app/src/main/assets/textures/*.ktx2
+asset_packs/ryokuen_textures/src/main/assets/**/*.ktx2
+asset_packs/ryokuen_textures/build/

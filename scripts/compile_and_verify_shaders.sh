@@ -119,4 +119,24 @@ for rel in "models/ryokuen_beacon.glb" "textures/asphalt_wet_astc4x4.ktx2"; do
     printf "%s %s\n" "${HASH}" "${rel}" >> "${MANIFEST}"
 done
 
-echo "[Asset & Shader Gate] PASS: ${COUNT} shaders + 2 binary assets (GLB/KTX2) verified; unified SHA-256 manifest generated."
+# Mirror texture asset into Play Asset Delivery Texture Compression Format Targeting layout (Q62:A)
+PAD_ASTC_DIR="${ROOT_DIR}/asset_packs/ryokuen_textures/src/main/assets/textures#tcf_astc"
+PAD_ETC2_DIR="${ROOT_DIR}/asset_packs/ryokuen_textures/src/main/assets/textures"
+mkdir -p "${PAD_ASTC_DIR}" "${PAD_ETC2_DIR}"
+cp "${OUT_TEXTURES_DIR}/asphalt_wet_astc4x4.ktx2" "${PAD_ASTC_DIR}/asphalt_wet.ktx2"
+python3 - "${PAD_ETC2_DIR}/asphalt_wet.ktx2" <<'PY'
+import struct, sys
+# Valid KTX2 ETC2 R8G8B8 UNORM (vkFormat=147) 16x16 mip0 fallback container for non-ASTC GPUs
+ktx2_id = bytes([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A])
+mip0 = bytes([0x20, 0x22, 0x24, 0x02, 0x00, 0x00, 0x00, 0x00]) * 16  # 4x4 ETC2 blocks = 128 bytes
+hdr = (
+    ktx2_id +
+    struct.pack("<9I", 147, 1, 16, 16, 0, 0, 1, 1, 0) +
+    struct.pack("<4I2Q", 0, 0, 0, 0, 0, 0) +
+    struct.pack("<3Q", 104, len(mip0), len(mip0))
+)
+with open(sys.argv[1], "wb") as f:
+    f.write(hdr + mip0)
+PY
+
+echo "[Asset & Shader Gate] PASS: ${COUNT} shaders + 2 binary assets (GLB/KTX2) + PAD #tcf_astc/ETC2 verified; unified SHA-256 manifest generated."

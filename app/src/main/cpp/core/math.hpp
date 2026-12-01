@@ -202,4 +202,29 @@ inline Vec3 sunDirectionFromTime(float timeOfDayHours) noexcept {
     return normalize({horiz * 0.85f, elev, -0.45f});
 }
 
+// Vulkan Pre-Rotation helpers (matches VkSurfaceTransformFlagBitsKHR bit values without Vulkan header coupling):
+// IDENTITY=0x01, ROTATE_90=0x02, ROTATE_180=0x04, ROTATE_270=0x08
+inline bool isQuarterTurnTransform(uint32_t preTransformBits) noexcept {
+    return (preTransformBits == 0x02U) || (preTransformBits == 0x08U);
+}
+
+// Rotates clip-space XY coordinates to match Android display natural orientation, avoiding SurfaceFlinger rotation pass
+inline Mat4 preRotationClipMatrix(uint32_t preTransformBits) noexcept {
+    Mat4 r{};
+    if (preTransformBits == 0x02U) {
+        // 90 deg CCW in Vulkan clip space: (x', y') = (-y, x)
+        r(0, 0) = 0.0f;  r(1, 0) = -1.0f;
+        r(0, 1) = 1.0f;  r(1, 1) =  0.0f;
+    } else if (preTransformBits == 0x04U) {
+        // 180 deg: (x', y') = (-x, -y)
+        r(0, 0) = -1.0f; r(1, 0) =  0.0f;
+        r(0, 1) =  0.0f; r(1, 1) = -1.0f;
+    } else if (preTransformBits == 0x08U) {
+        // 270 deg CCW: (x', y') = (y, -x)
+        r(0, 0) =  0.0f; r(1, 0) = 1.0f;
+        r(0, 1) = -1.0f; r(1, 1) = 0.0f;
+    }
+    return r;
+}
+
 } // namespace ryokuen::math

@@ -56,6 +56,7 @@ public final class MainActivity extends Activity
                                        boolean sprint, boolean crouch,
                                        boolean toggleVehicle, boolean cycleWeather,
                                        boolean advanceTimeFast);
+    private native void nativeTriggerScanPulse(long handle);
     private native void nativeOnMemoryAnomaly(long handle);
     private native void nativeOnTrimMemory(long handle, int trimLevel);
     private native String nativeGetTelemetryJson(long handle);
@@ -148,7 +149,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // Phase 3 RenderGraph + SGSR2 + Dynamic Entities Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // Phase 4 Aliased RenderGraph + 5-District Stream + Horizon-Log Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -158,6 +159,12 @@ public final class MainActivity extends Activity
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.addView(createHudButton("SCAN", v -> {
+            if (engineHandle != 0L) {
+                nativeTriggerScanPulse(engineHandle);
+            }
+            hapticsEngine.playUiClick();
+        }));
         actions.addView(createHudButton("WEATHER", v -> {
             weatherCyclePulse = true;
             hapticsEngine.playUiClick();
@@ -303,6 +310,12 @@ public final class MainActivity extends Activity
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
                 sprintActive = true;
                 return true;
+            } else if (keyCode == KeyEvent.KEYCODE_BUTTON_R1) {
+                if (engineHandle != 0L) {
+                    nativeTriggerScanPulse(engineHandle);
+                }
+                hapticsEngine.playUiClick();
+                return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
                 crouchActive = !crouchActive;
                 return true;
@@ -372,7 +385,9 @@ public final class MainActivity extends Activity
 
             int hapticFlags = nativeRenderFrame(engineHandle);
             long nowMs = System.currentTimeMillis();
-            if ((hapticFlags & 1) != 0) {
+            if ((hapticFlags & 4) != 0) {
+                hapticsEngine.playImpactThud(0.75f);
+            } else if ((hapticFlags & 1) != 0) {
                 hapticsEngine.playGearShiftPulse();
             } else if ((hapticFlags & 2) != 0 && (nowMs - lastDriftHapticMs) > 220L) {
                 lastDriftHapticMs = nowMs;

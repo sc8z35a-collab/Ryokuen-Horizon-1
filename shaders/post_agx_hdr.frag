@@ -1,8 +1,11 @@
 #version 460
+precision highp float;
+precision highp int;
 
-// Phase 3 Render-Graph Final Post-Process Composite:
-// Upscaled HDR Scene (SGSR2/TAAU) + Half-Res GTAO + Reflections (SSR/RayQuery)
-// + 3D Froxel Volumetric Fog + Dual-Kawase Bloom + Selective DoF + CAS + AgX + HDR10 PQ / sRGB.
+// Phase 4 Render-Graph Final Post-Process Composite:
+// Upscaled HDR Scene (SGSR2/TAAU) + Half-Res GTAO + Reflections (SSR/Selective Ray Query)
+// + 3D Froxel Volumetric Fog + Dual-Kawase Bloom + Selective DoF + Diegetic Horizon-Log Visor Scanner
+// + CAS + Selective FP16 (mediump) color math + AgX + HDR10 PQ / sRGB.
 
 layout(set = 0, binding = 0) uniform sampler2D uHdrScene;
 layout(set = 0, binding = 1) uniform sampler2D uBloomTex;
@@ -23,31 +26,33 @@ layout(push_constant) uniform PostParams {
     float gtaoStrength;    // 0..1
     float reflectionBlend; // 0..1
     float fogBlend;        // 0..1
+    vec4  scannerParams;   // x=pulseIntensity(0..1), y=pulseRadiusNorm(0..1), zw=targetScreenUv(-1 if offscreen)
 } uPost;
 
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
 
-vec3 agxToneMap(vec3 color) {
-    const mat3 agxMat = mat3(
-        0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-        0.0784335999999992, 0.878468636469772, 0.0784336,
-        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+mediump vec3 agxToneMap(mediump vec3 color) {
+    const mediump mat3 agxMat = mat3(
+        0.84247906, 0.04232824, 0.04237565,
+        0.07843360, 0.87846864, 0.07843360,
+        0.07922374, 0.07916613, 0.87914297
     );
-    const mat3 agxInvMat = mat3(
-        1.19687900512017, -0.0528968517574562, -0.0529716355144438,
-        -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
-        -0.0990297440797205, -0.0989611768448433, 1.15107367264116
+    const mediump mat3 agxInvMat = mat3(
+        1.19687901, -0.05289685, -0.05297164,
+        -0.09802088, 1.15190313, -0.09804345,
+        -0.09902974, -0.09896118, 1.15107367
     );
-    vec3 v = max(agxMat * max(color, vec3(0.0)), vec3(1e-6));
+    mediump vec3 v = max(agxMat * max(color, vec3(0.0)), vec3(1e-5));
     v = clamp((log2(v) + 12.47393) / (4.026069 + 12.47393), 0.0, 1.0);
-    vec3 x2 = v * v;
-    vec3 x4 = x2 * x2;
-    vec3 curve = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
+    mediump vec3 x2 = v * v;
+    mediump vec3 x4 = x2 * x2;
+    mediump vec3 curve = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
     return clamp(agxInvMat * curve, 0.0, 1.0);
 }
 
 vec3 linearToPQ(vec3 linearNit) {
+    // Keep ST.2084 PQ encoding in highp FP32 to prevent dark-tone banding on HDR10+ AMOLED
     vec3 Y = clamp(linearNit / 10000.0, vec3(0.0), vec3(1.0));
     const float m1 = 0.1593017578125;
     const float m2 = 78.84375;
@@ -59,42 +64,57 @@ vec3 linearToPQ(vec3 linearNit) {
 }
 
 void main() {
-    vec3 c = textureLod(uHdrScene, inUv, 0.0).rgb;
-    vec3 n = textureLod(uHdrScene, inUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb;
-    vec3 s = textureLod(uHdrScene, inUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb;
-    vec3 e = textureLod(uHdrScene, inUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb;
-    vec3 w = textureLod(uHdrScene, inUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb;
+    mediump vec3 c = textureLod(uHdrScene, inUv, 0.0).rgb;
+    mediump vec3 n = textureLod(uHdrScene, inUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb;
+    mediump vec3 s = textureLod(uHdrScene, inUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb;
+    mediump vec3 e = textureLod(uHdrScene, inUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb;
+    mediump vec3 w = textureLod(uHdrScene, inUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb;
 
-    // Contrast-adaptive sharpening (CAS)
-    vec3 minRGB = min(c, min(min(n, s), min(e, w)));
-    vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
-    vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
-    vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
-    vec3 scene = max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
+    // Contrast-adaptive sharpening (CAS) in selective FP16
+    mediump vec3 minRGB = min(c, min(min(n, s), min(e, w)));
+    mediump vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
+    mediump vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
+    mediump vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
+    mediump vec3 scene = max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
 
-    float depth = textureLod(uDepthTex, inUv, 0.0).r;
+    // Keep Reverse-Z depth read in highp FP32
+    highp float depth = textureLod(uDepthTex, inUv, 0.0).r;
     if (depth > 1e-6) {
-        // Apply half-resolution GTAO crevice darkening
-        float ao = textureLod(uGtaoTex, inUv, 0.0).r;
+        mediump float ao = textureLod(uGtaoTex, inUv, 0.0).r;
         scene *= mix(1.0, clamp(ao, 0.25, 1.0), clamp(uPost.gtaoStrength, 0.0, 1.0));
 
-        // Composite half-resolution Stochastic SSR / Selective Ray Query reflections
-        vec4 refl = textureLod(uReflectionTex, inUv, 0.0);
+        mediump vec4 refl = textureLod(uReflectionTex, inUv, 0.0);
         scene = mix(scene, max(scene, refl.rgb), clamp(refl.a * uPost.reflectionBlend, 0.0, 0.85));
 
-        // Composite 3D Froxel Volumetric Fog light shafts (Reverse-Z linear slice approximation)
-        float sliceZ = clamp(1.0 - pow(clamp(depth, 0.0, 1.0), 0.35), 0.02, 0.98);
-        vec4 froxel = textureLod(uFroxelFogTex, vec3(inUv, sliceZ), 0.0);
-        vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
+        highp float sliceZ = clamp(1.0 - pow(clamp(depth, 0.0, 1.0), 0.35), 0.02, 0.98);
+        mediump vec4 froxel = textureLod(uFroxelFogTex, vec3(inUv, sliceZ), 0.0);
+        mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
         scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
+
+        // Diegetic "Horizon-Log" Cryptographic Visor Scanner (zero extra render passes, Q58:A)
+        mediump float scanIntensity = clamp(uPost.scannerParams.x, 0.0, 1.0);
+        if (scanIntensity > 0.005) {
+            highp float linearDistNorm = clamp((0.12 / max(depth, 0.002)) / 48.0, 0.0, 1.0);
+            highp float ringBand = smoothstep(0.06, 0.0, abs(linearDistNorm - uPost.scannerParams.y));
+            highp float depthEdge = clamp((abs(dFdx(depth)) + abs(dFdy(depth))) * 180.0, 0.0, 1.0);
+            mediump vec3 scanCyan = vec3(0.06, 0.92, 1.05);
+            scene += scanCyan * (ringBand * 0.85 + depthEdge * 0.45) * scanIntensity;
+        }
     }
 
-    // Selective cinematic/ADS Depth-of-Field (active only when dofFocusDepth > 0)
+    // Diegetic target relay reticle in visor space when target is in front of camera
+    if (uPost.scannerParams.x > 0.005 && uPost.scannerParams.z >= 0.0 && uPost.scannerParams.z <= 1.0) {
+        highp vec2 delta = (inUv - uPost.scannerParams.zw) * vec2(1.77, 1.0);
+        highp float r = length(delta);
+        mediump float reticle = smoothstep(0.006, 0.0, abs(r - 0.042)) * uPost.scannerParams.x;
+        scene += vec3(1.15, 0.68, 0.14) * reticle;
+    }
+
     if (uPost.dofFocusDepth > 1e-4 && uPost.dofAperture > 1e-4) {
-        float coc = clamp(abs(depth - uPost.dofFocusDepth) * uPost.dofAperture, 0.0, 4.0);
+        highp float coc = clamp(abs(depth - uPost.dofFocusDepth) * uPost.dofAperture, 0.0, 4.0);
         if (coc > 0.15) {
-            vec2 off = uPost.invResolution * coc;
-            vec3 blur = (scene
+            highp vec2 off = uPost.invResolution * coc;
+            mediump vec3 blur = (scene
                         + textureLod(uHdrScene, inUv + vec2( off.x,  off.y), 0.0).rgb
                         + textureLod(uHdrScene, inUv + vec2(-off.x,  off.y), 0.0).rgb
                         + textureLod(uHdrScene, inUv + vec2( off.x, -off.y), 0.0).rgb
@@ -103,13 +123,12 @@ void main() {
         }
     }
 
-    // Physical Dual-Kawase bloom composite
-    vec3 bloom = max(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0));
-    vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
+    mediump vec3 bloom = max(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0));
+    mediump vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
+    mediump vec3 exposed = combined * uPost.exposureScale;
 
-    vec3 exposed = combined * uPost.exposureScale;
     if (uPost.hdrOutputMode == 1u) {
-        vec3 mapped = agxToneMap(exposed * 0.55) * max(uPost.maxNits, 1000.0);
+        vec3 mapped = vec3(agxToneMap(exposed * 0.55)) * max(uPost.maxNits, 1000.0);
         outColor = vec4(linearToPQ(mapped), 1.0);
     } else {
         outColor = vec4(agxToneMap(exposed), 1.0);

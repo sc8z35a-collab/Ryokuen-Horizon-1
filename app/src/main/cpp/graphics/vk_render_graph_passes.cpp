@@ -1,0 +1,826 @@
+#include "vulkan_renderer.hpp"
+#include "vk_internal_structs.hpp"
+
+#include <android/log.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace ryokuen::graphics {
+
+namespace {
+constexpr const char* kPassLogTag = "RyokuenVkPass";
+#define RYK_PASS_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, kPassLogTag, __VA_ARGS__)
+} // namespace
+
+bool VulkanTbdrRenderer::createImageHandleOnly(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
+                                               VkImageAspectFlags aspect, bool is3D, GpuImageResource& out) {
+    out = GpuImageResource{};
+    out.format = format;
+    out.extent = extent;
+    out.aspect = aspect;
+    out.is3D = is3D;
+    out.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = is3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = extent;
+    ici.mipLevels = 1U;
+    ici.arrayLayers = 1U;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return vkCreateImage(device_, &ici, nullptr, &out.image) == VK_SUCCESS;
+}
+
+bool VulkanTbdrRenderer::createImageViewForResource(GpuImageResource& img) {
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = img.image;
+    ivci.viewType = img.is3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = img.format;
+    ivci.subresourceRange = {img.aspect, 0U, 1U, 0U, 1U};
+    return vkCreateImageView(device_, &ivci, nullptr, &img.view) == VK_SUCCESS;
+}
+
+bool VulkanTbdrRenderer::createImageResource(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
+                                             VkImageAspectFlags aspect, bool lazyPreferred, bool is3D,
+                                             GpuImageResource& out) {
+    if (!createImageHandleOnly(extent, format, usage, aspect, is3D, out)) {
+        return false;
+    }
+
+    VkMemoryRequirements memReq{};
+    vkGetImageMemoryRequirements(device_, out.image, &memReq);
+    uint32_t memIdx = UINT32_MAX;
+    if (lazyPreferred && caps_.useTransientLazilyAllocatedGBuffer) {
+        memIdx = findMemoryType(memReq.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    }
+    if (memIdx == UINT32_MAX) {
+        memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+    if (memIdx == UINT32_MAX) {
+        destroyImageResource(out);
+        return false;
+    }
+
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, memReq.size, memIdx};
+    if (vkAllocateMemory(device_, &mai, nullptr, &out.memory) != VK_SUCCESS ||
+        vkBindImageMemory(device_, out.image, out.memory, 0U) != VK_SUCCESS) {
+        destroyImageResource(out);
+        return false;
+    }
+    if (!createImageViewForResource(out)) {
+        destroyImageResource(out);
+        return false;
+    }
+    return true;
+}
+
+void VulkanTbdrRenderer::destroyImageResource(GpuImageResource& img) {
+    if (img.view != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, img.view, nullptr);
+        img.view = VK_NULL_HANDLE;
+    }
+    if (img.image != VK_NULL_HANDLE) {
+        vkDestroyImage(device_, img.image, nullptr);
+        img.image = VK_NULL_HANDLE;
+    }
+    if (!img.aliased && img.memory != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, img.memory, nullptr);
+        img.memory = VK_NULL_HANDLE;
+    }
+    img.aliased = false;
+    img.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool VulkanTbdrRenderer::createRenderGraphImages() {
+    const uint32_t w = swapchainExtent_.width;
+    const uint32_t h = swapchainExtent_.height;
+    const uint32_t halfW = std::max(w / 2U, 16U);
+    const uint32_t halfH = std::max(h / 2U, 16U);
+    const uint32_t quarterW = std::max(w / 4U, 8U);
+    const uint32_t quarterH = std::max(h / 4U, 8U);
+
+    // Compile declarative Render Graph DAG fail-closed before image creation
+    core::RenderGraphSchedule initSched{};
+    initSched.enableSelectiveRayQuery = caps_.enableOptionalRayQueryReflections;
+    compiledGraph_ = buildRyokuenPhase3RenderGraph(w, h, initSched);
+    if (!compiledGraph_.valid) {
+        RYK_PASS_LOGE("RenderGraph DAG compilation failed: %s", compiledGraph_.diagnostic.c_str());
+        return false;
+    }
+
+    const VkImageUsageFlags gbufTransient =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    const VkImageUsageFlags gbufSampled =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags storageSampled = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+    // Persistent / TBDR-tile attachments (cross-frame history, multi-frame cached LUT/Froxel, TBDR G-Buffer)
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_R8G8B8A8_UNORM, gbufTransient, VK_IMAGE_ASPECT_COLOR_BIT, true, false, gbuf0_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_A2B10G10R10_UNORM_PACK32, gbufSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, gbuf1_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_B10G11R11_UFLOAT_PACK32, gbufTransient, VK_IMAGE_ASPECT_COLOR_BIT, true, false, gbuf2_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, velocityTex_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, false, false, depth_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, hdrScene_)) return false;
+    if (!createImageResource({192U, 108U, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, skyLutTex_)) return false;
+    if (!createImageResource({160U, 90U, 32U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, true, froxelFogTex_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, historyA_)) return false;
+    if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, historyB_)) return false;
+
+    // Phase 4 Physical Shared VkDeviceMemory Aliasing for single-frame transient Compute targets (Q55:A)
+    // Exact intra-frame lifetimes match renderFrame() stage ordering [0..8]:
+    //   0:HiZ -> 1:GTAO/SSR/RT -> 2:SGSR2_Conv -> 3:SGSR2_Upscale -> 4:BloomD0 -> 5:BloomD1 -> 6:BloomUp -> 8:Post
+    struct TransientTargetSpec {
+        RgResourceId id;
+        GpuImageResource* target;
+        VkExtent3D extent;
+        VkFormat format;
+        uint32_t firstOrder;
+        uint32_t lastOrder;
+    };
+    const std::array<TransientTargetSpec, 10> transients{{
+        {0U, &hiZTex_,          {halfW, halfH, 1U},       VK_FORMAT_R32_SFLOAT,           0U, 1U},
+        {1U, &gtaoTex_,         {halfW, halfH, 1U},       VK_FORMAT_R8_UNORM,             1U, 8U},
+        {2U, &ssrOutTex_,       {halfW, halfH, 1U},       VK_FORMAT_R16G16B16A16_SFLOAT,  1U, 8U},
+        {3U, &rtReflectionTex_, {halfW, halfH, 1U},       VK_FORMAT_R16G16B16A16_SFLOAT,  1U, 8U},
+        {4U, &sgsrMdaTex_,      {w, h, 1U},               VK_FORMAT_R16G16B16A16_SFLOAT,  2U, 3U},
+        {5U, &sgsrYcocgTex_,    {w, h, 1U},               VK_FORMAT_R32_UINT,             2U, 3U},
+        {6U, &upscaledColor_,   {w, h, 1U},               VK_FORMAT_R16G16B16A16_SFLOAT,  3U, 8U},
+        {7U, &bloomMip0_,       {halfW, halfH, 1U},       VK_FORMAT_R16G16B16A16_SFLOAT,  4U, 5U},
+        {8U, &bloomMip1_,       {quarterW, quarterH, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT,  5U, 6U},
+        {9U, &bloomUpTex_,      {halfW, halfH, 1U},       VK_FORMAT_R16G16B16A16_SFLOAT,  6U, 8U},
+    }};
+
+    std::vector<PhysicalAliasRequest> aliasReqs;
+    std::vector<std::pair<RgResourceId, VkImage>> aliasImages;
+    aliasReqs.reserve(transients.size());
+    aliasImages.reserve(transients.size());
+
+    for (const auto& t : transients) {
+        if (!createImageHandleOnly(t.extent, t.format, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, *t.target)) {
+            return false;
+        }
+        t.target->aliased = true;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device_, t.target->image, &req);
+        const uint32_t memIdx = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (memIdx == UINT32_MAX) {
+            return false;
+        }
+        aliasReqs.push_back({t.id, memIdx, req.size, req.alignment, t.firstOrder, t.lastOrder});
+        aliasImages.emplace_back(t.id, t.target->image);
+    }
+
+    physicalAliasPlan_ = computePhysicalAliasPlan(aliasReqs);
+    if (!aliasedMemoryPool_.allocateAndBindImages(device_, physicalAliasPlan_, aliasImages)) {
+        RYK_PASS_LOGE("Physical shared VkDeviceMemory aliasing pool binding failed");
+        return false;
+    }
+
+    for (const auto& t : transients) {
+        if (!createImageViewForResource(*t.target)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void VulkanTbdrRenderer::destroyRenderGraphImages() {
+    destroyImageResource(bloomUpTex_);
+    destroyImageResource(bloomMip1_);
+    destroyImageResource(bloomMip0_);
+    destroyImageResource(upscaledColor_);
+    destroyImageResource(historyB_);
+    destroyImageResource(historyA_);
+    destroyImageResource(sgsrYcocgTex_);
+    destroyImageResource(sgsrMdaTex_);
+    destroyImageResource(rtReflectionTex_);
+    destroyImageResource(ssrOutTex_);
+    destroyImageResource(froxelFogTex_);
+    destroyImageResource(skyLutTex_);
+    destroyImageResource(gtaoTex_);
+    destroyImageResource(hiZTex_);
+    aliasedMemoryPool_.destroy(device_);
+    physicalAliasPlan_ = {};
+
+    destroyImageResource(hdrScene_);
+    destroyImageResource(depth_);
+    destroyImageResource(velocityTex_);
+    destroyImageResource(gbuf2_);
+    destroyImageResource(gbuf1_);
+    destroyImageResource(gbuf0_);
+}
+
+bool VulkanTbdrRenderer::buildComputePipeline(const char* spvPath,
+                                              const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+                                              uint32_t pushConstantBytes,
+                                              ComputePassPipeline& out) {
+    out = ComputePassPipeline{};
+    VkDescriptorSetLayoutCreateInfo lci{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0U,
+        static_cast<uint32_t>(bindings.size()), bindings.data()
+    };
+    if (vkCreateDescriptorSetLayout(device_, &lci, nullptr, &out.descLayout) != VK_SUCCESS) return false;
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0U, pushConstantBytes};
+    VkPipelineLayoutCreateInfo plci{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0U,
+        1U, &out.descLayout,
+        pushConstantBytes > 0U ? 1U : 0U,
+        pushConstantBytes > 0U ? &pcr : nullptr
+    };
+    if (vkCreatePipelineLayout(device_, &plci, nullptr, &out.pipelineLayout) != VK_SUCCESS) {
+        destroyComputePipeline(out);
+        return false;
+    }
+
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (!loadSpirvShaderModule(spvPath, mod)) {
+        destroyComputePipeline(out);
+        return false;
+    }
+
+    VkComputePipelineCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr};
+    cpci.layout = out.pipelineLayout;
+    const VkResult res = vkCreateComputePipelines(device_, pipelineCache_, 1U, &cpci, nullptr, &out.pipeline);
+    vkDestroyShaderModule(device_, mod, nullptr);
+    if (res != VK_SUCCESS) {
+        destroyComputePipeline(out);
+        return false;
+    }
+
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, computeDescPool_, 1U, &out.descLayout};
+    if (vkAllocateDescriptorSets(device_, &dsai, &out.descSet) != VK_SUCCESS) {
+        destroyComputePipeline(out);
+        return false;
+    }
+    return true;
+}
+
+void VulkanTbdrRenderer::destroyComputePipeline(ComputePassPipeline& cp) {
+    if (cp.descSet != VK_NULL_HANDLE && computeDescPool_ != VK_NULL_HANDLE) {
+        vkFreeDescriptorSets(device_, computeDescPool_, 1U, &cp.descSet);
+        cp.descSet = VK_NULL_HANDLE;
+    }
+    if (cp.pipeline != VK_NULL_HANDLE) { vkDestroyPipeline(device_, cp.pipeline, nullptr); cp.pipeline = VK_NULL_HANDLE; }
+    if (cp.pipelineLayout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, cp.pipelineLayout, nullptr); cp.pipelineLayout = VK_NULL_HANDLE; }
+    if (cp.descLayout != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device_, cp.descLayout, nullptr); cp.descLayout = VK_NULL_HANDLE; }
+}
+
+bool VulkanTbdrRenderer::createComputePipelines() {
+    auto bUbo = [](uint32_t b) { return VkDescriptorSetLayoutBinding{b, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}; };
+    auto bSsbo = [](uint32_t b) { return VkDescriptorSetLayoutBinding{b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}; };
+    auto bSamp = [](uint32_t b) { return VkDescriptorSetLayoutBinding{b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}; };
+    auto bImg = [](uint32_t b) { return VkDescriptorSetLayoutBinding{b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}; };
+
+    if (!buildComputePipeline("shaders/skinning.comp.spv", {bSsbo(0), bSsbo(1), bSsbo(2)}, sizeof(SkinPushGpu), skinningPipe_)) return false;
+    if (!buildComputePipeline("shaders/gpu_cull.comp.spv", {bUbo(0), bSsbo(1), bSsbo(2), bSsbo(3)}, 0U, gpuCullPipe_)) return false;
+    if (!buildComputePipeline("shaders/sky_lut.comp.spv", {bUbo(0), bImg(1)}, 0U, skyLutPipe_)) return false;
+    if (!buildComputePipeline("shaders/hiz_downsample.comp.spv", {bSamp(0), bImg(1)}, sizeof(HiZPushGpu), hiZPipe_)) return false;
+    if (!buildComputePipeline("shaders/gtao_halfres.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bImg(3)}, 0U, gtaoPipe_)) return false;
+    if (!buildComputePipeline("shaders/volumetric_fog.comp.spv", {bUbo(0), bUbo(1), bImg(2)}, 0U, froxelFogPipe_)) return false;
+    if (!buildComputePipeline("shaders/ssr_stochastic.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4)}, 0U, ssrPipe_)) return false;
+    if (!buildComputePipeline("shaders/sgsr2_convert.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4), bImg(5)}, 0U, sgsr2ConvertPipe_)) return false;
+    if (!buildComputePipeline("shaders/sgsr2_upscale.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4), bImg(5)}, 0U, sgsr2UpscalePipe_)) return false;
+    if (!buildComputePipeline("shaders/taau_fallback.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4)}, 0U, taauPipe_)) return false;
+    if (!buildComputePipeline("shaders/bloom_kawase.comp.spv", {bSamp(0), bImg(1)}, sizeof(BloomPushGpu), bloomPipe_)) return false;
+    if (!buildComputePipeline("shaders/auto_exposure_hist.comp.spv", {bSamp(0), bSsbo(1)}, sizeof(HistPushGpu), autoExposurePipe_)) return false;
+
+    auto allocExtra = [&](VkDescriptorSetLayout layout, VkDescriptorSet& dst) -> bool {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, computeDescPool_, 1U, &layout};
+        return vkAllocateDescriptorSets(device_, &ai, &dst) == VK_SUCCESS;
+    };
+    if (!allocExtra(bloomPipe_.descLayout, bloomDown1DescSet_)) return false;
+    if (!allocExtra(bloomPipe_.descLayout, bloomUpDescSet_)) return false;
+    if (!allocExtra(sgsr2UpscalePipe_.descLayout, sgsr2UpscaleAltDescSet_)) return false;
+    if (!allocExtra(taauPipe_.descLayout, taauAltDescSet_)) return false;
+
+    updateComputeDescriptorSets();
+    return true;
+}
+
+void VulkanTbdrRenderer::destroyComputePipelines() {
+    auto freeExtra = [&](VkDescriptorSet& ds) {
+        if (ds != VK_NULL_HANDLE && computeDescPool_ != VK_NULL_HANDLE) {
+            vkFreeDescriptorSets(device_, computeDescPool_, 1U, &ds);
+            ds = VK_NULL_HANDLE;
+        }
+    };
+    freeExtra(taauAltDescSet_);
+    freeExtra(sgsr2UpscaleAltDescSet_);
+    freeExtra(bloomUpDescSet_);
+    freeExtra(bloomDown1DescSet_);
+    destroyComputePipeline(autoExposurePipe_);
+    destroyComputePipeline(bloomPipe_);
+    destroyComputePipeline(taauPipe_);
+    destroyComputePipeline(sgsr2UpscalePipe_);
+    destroyComputePipeline(sgsr2ConvertPipe_);
+    destroyComputePipeline(ssrPipe_);
+    destroyComputePipeline(froxelFogPipe_);
+    destroyComputePipeline(gtaoPipe_);
+    destroyComputePipeline(hiZPipe_);
+    destroyComputePipeline(skyLutPipe_);
+    destroyComputePipeline(gpuCullPipe_);
+    destroyComputePipeline(skinningPipe_);
+}
+
+void VulkanTbdrRenderer::updateComputeDescriptorSets() {
+    auto writeBuf = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type, const VkDescriptorBufferInfo* bi) {
+        return VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, binding, 0U, 1U, type, nullptr, bi, nullptr};
+    };
+    auto writeImg = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type, const VkDescriptorImageInfo* ii) {
+        return VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, binding, 0U, 1U, type, ii, nullptr, nullptr};
+    };
+
+    VkDescriptorBufferInfo skinIn{pedSrcSkinnedBuffer_.buffer, 0U, pedSrcSkinnedBuffer_.size};
+    VkDescriptorBufferInfo skinBones{pedBoneBuffers_[0].buffer, 0U, pedBoneBuffers_[0].size};
+    VkDescriptorBufferInfo skinOut{pedSkinnedOutBuffer_.buffer, 0U, pedSkinnedOutBuffer_.size};
+    std::array<VkWriteDescriptorSet, 3> skinW{
+        writeBuf(skinningPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinIn),
+        writeBuf(skinningPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinBones),
+        writeBuf(skinningPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinOut)
+    };
+    vkUpdateDescriptorSets(device_, 3U, skinW.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo cullUbo{computeParamsUbo_.buffer, 0U * kComputeSlotStride, sizeof(CullUniformsGpu)};
+    VkDescriptorBufferInfo cullClusters{cullClusterBuffer_.buffer, 0U, cullClusterBuffer_.size};
+    VkDescriptorBufferInfo cullInd{cullIndirectBuffer_.buffer, 0U, cullIndirectBuffer_.size};
+    VkDescriptorBufferInfo cullCnt{cullCountBuffer_.buffer, 0U, cullCountBuffer_.size};
+    std::array<VkWriteDescriptorSet, 4> cullW{
+        writeBuf(gpuCullPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &cullUbo),
+        writeBuf(gpuCullPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &cullClusters),
+        writeBuf(gpuCullPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &cullInd),
+        writeBuf(gpuCullPipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &cullCnt)
+    };
+    vkUpdateDescriptorSets(device_, 4U, cullW.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo skyUbo{computeParamsUbo_.buffer, 1U * kComputeSlotStride, sizeof(SkyLutUniformsGpu)};
+    VkDescriptorImageInfo skyImg{VK_NULL_HANDLE, skyLutTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 2> skyW{
+        writeBuf(skyLutPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &skyUbo),
+        writeImg(skyLutPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &skyImg)
+    };
+    vkUpdateDescriptorSets(device_, 2U, skyW.data(), 0U, nullptr);
+
+    VkDescriptorImageInfo depthRo{nearestClampSampler_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo hiZOut{VK_NULL_HANDLE, hiZTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 2> hizW{
+        writeImg(hiZPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthRo),
+        writeImg(hiZPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hiZOut)
+    };
+    vkUpdateDescriptorSets(device_, 2U, hizW.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo gtaoUbo{computeParamsUbo_.buffer, 2U * kComputeSlotStride, sizeof(GtaoUniformsGpu)};
+    VkDescriptorImageInfo gbuf1Ro{nearestClampSampler_, gbuf1_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo gtaoOut{VK_NULL_HANDLE, gtaoTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 4> gtaoW{
+        writeBuf(gtaoPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &gtaoUbo),
+        writeImg(gtaoPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthRo),
+        writeImg(gtaoPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gbuf1Ro),
+        writeImg(gtaoPipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gtaoOut)
+    };
+    vkUpdateDescriptorSets(device_, 4U, gtaoW.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo froxUbo{computeParamsUbo_.buffer, 3U * kComputeSlotStride, sizeof(FroxelUniformsGpu)};
+    VkDescriptorBufferInfo lightBi{lightBuffer_.buffer, 0U, sizeof(LightUniformBufferGpu)};
+    VkDescriptorImageInfo froxOut{VK_NULL_HANDLE, froxelFogTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 3> froxW{
+        writeBuf(froxelFogPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &froxUbo),
+        writeBuf(froxelFogPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &lightBi),
+        writeImg(froxelFogPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &froxOut)
+    };
+    vkUpdateDescriptorSets(device_, 3U, froxW.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo ssrUbo{computeParamsUbo_.buffer, 4U * kComputeSlotStride, sizeof(SsrUniformsGpu)};
+    VkDescriptorImageInfo hdrRo{linearClampSampler_, hdrScene_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo hiZRo{nearestClampSampler_, hiZTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ssrOut{VK_NULL_HANDLE, ssrOutTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 5> ssrW{
+        writeBuf(ssrPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &ssrUbo),
+        writeImg(ssrPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdrRo),
+        writeImg(ssrPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hiZRo),
+        writeImg(ssrPipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gbuf1Ro),
+        writeImg(ssrPipe_.descSet, 4U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ssrOut)
+    };
+    vkUpdateDescriptorSets(device_, 5U, ssrW.data(), 0U, nullptr);
+
+    // Wire optional live VK_KHR_ray_query descriptor set to HiZ, Gbuf1, SSR fallback & RT out
+    if (rayQueryCtx_.isReady()) {
+        rayQueryCtx_.updateDescriptorSet(device_, linearClampSampler_, nearestClampSampler_,
+                                         hiZTex_.view, gbuf1_.view, ssrOutTex_.view, rtReflectionTex_.view);
+    }
+
+    VkDescriptorBufferInfo sgsrUbo{computeParamsUbo_.buffer, 5U * kComputeSlotStride, sizeof(Sgsr2UniformsGpu)};
+    VkDescriptorImageInfo velRo{nearestClampSampler_, velocityTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo mdaOut{VK_NULL_HANDLE, sgsrMdaTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ycocgOut{VK_NULL_HANDLE, sgsrYcocgTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    std::array<VkWriteDescriptorSet, 6> scW{
+        writeBuf(sgsr2ConvertPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &sgsrUbo),
+        writeImg(sgsr2ConvertPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdrRo),
+        writeImg(sgsr2ConvertPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthRo),
+        writeImg(sgsr2ConvertPipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &velRo),
+        writeImg(sgsr2ConvertPipe_.descSet, 4U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mdaOut),
+        writeImg(sgsr2ConvertPipe_.descSet, 5U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ycocgOut)
+    };
+    vkUpdateDescriptorSets(device_, 6U, scW.data(), 0U, nullptr);
+
+    VkDescriptorImageInfo mdaRo{linearClampSampler_, sgsrMdaTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ycocgRo{nearestClampSampler_, sgsrYcocgTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo histARo{linearClampSampler_, historyA_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo histBRo{linearClampSampler_, historyB_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo histAOut{VK_NULL_HANDLE, historyA_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo histBOut{VK_NULL_HANDLE, historyB_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo upOut{VK_NULL_HANDLE, upscaledColor_.view, VK_IMAGE_LAYOUT_GENERAL};
+
+    std::array<VkWriteDescriptorSet, 6> suW0{
+        writeBuf(sgsr2UpscalePipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &sgsrUbo),
+        writeImg(sgsr2UpscalePipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &histARo),
+        writeImg(sgsr2UpscalePipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mdaRo),
+        writeImg(sgsr2UpscalePipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ycocgRo),
+        writeImg(sgsr2UpscalePipe_.descSet, 4U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &upOut),
+        writeImg(sgsr2UpscalePipe_.descSet, 5U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &histBOut)
+    };
+    vkUpdateDescriptorSets(device_, 6U, suW0.data(), 0U, nullptr);
+
+    std::array<VkWriteDescriptorSet, 6> suW1{
+        writeBuf(sgsr2UpscaleAltDescSet_, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &sgsrUbo),
+        writeImg(sgsr2UpscaleAltDescSet_, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &histBRo),
+        writeImg(sgsr2UpscaleAltDescSet_, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mdaRo),
+        writeImg(sgsr2UpscaleAltDescSet_, 3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ycocgRo),
+        writeImg(sgsr2UpscaleAltDescSet_, 4U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &upOut),
+        writeImg(sgsr2UpscaleAltDescSet_, 5U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &histAOut)
+    };
+    vkUpdateDescriptorSets(device_, 6U, suW1.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo taauUbo{computeParamsUbo_.buffer, 6U * kComputeSlotStride, sizeof(TaauUniformsGpu)};
+    std::array<VkWriteDescriptorSet, 5> taW0{
+        writeBuf(taauPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &taauUbo),
+        writeImg(taauPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdrRo),
+        writeImg(taauPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &histARo),
+        writeImg(taauPipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &velRo),
+        writeImg(taauPipe_.descSet, 4U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &histBOut)
+    };
+    vkUpdateDescriptorSets(device_, 5U, taW0.data(), 0U, nullptr);
+
+    std::array<VkWriteDescriptorSet, 5> taW1{
+        writeBuf(taauAltDescSet_, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &taauUbo),
+        writeImg(taauAltDescSet_, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdrRo),
+        writeImg(taauAltDescSet_, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &histBRo),
+        writeImg(taauAltDescSet_, 3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &velRo),
+        writeImg(taauAltDescSet_, 4U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &histAOut)
+    };
+    vkUpdateDescriptorSets(device_, 5U, taW1.data(), 0U, nullptr);
+
+    VkDescriptorImageInfo upRo{linearClampSampler_, upscaledColor_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo bm0Out{VK_NULL_HANDLE, bloomMip0_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo bm0Ro{linearClampSampler_, bloomMip0_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo bm1Out{VK_NULL_HANDLE, bloomMip1_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo bm1Ro{linearClampSampler_, bloomMip1_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo bmUpOut{VK_NULL_HANDLE, bloomUpTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+
+    std::array<VkWriteDescriptorSet, 6> blW{
+        writeImg(bloomPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &upRo),
+        writeImg(bloomPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bm0Out),
+        writeImg(bloomDown1DescSet_, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bm0Ro),
+        writeImg(bloomDown1DescSet_, 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bm1Out),
+        writeImg(bloomUpDescSet_, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bm1Ro),
+        writeImg(bloomUpDescSet_, 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &bmUpOut)
+    };
+    vkUpdateDescriptorSets(device_, 6U, blW.data(), 0U, nullptr);
+
+    VkDescriptorBufferInfo histBi{histogramBuffer_.buffer, 0U, histogramBuffer_.size};
+    std::array<VkWriteDescriptorSet, 2> aeW{
+        writeImg(autoExposurePipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &upRo),
+        writeBuf(autoExposurePipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &histBi)
+    };
+    vkUpdateDescriptorSets(device_, 2U, aeW.data(), 0U, nullptr);
+}
+
+void VulkanTbdrRenderer::updateSubpassInputDescriptors() {
+    const std::array<VkImageView, 4> views{gbuf0_.view, gbuf1_.view, gbuf2_.view, depth_.view};
+    const std::array<VkImageLayout, 4> layouts{
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    };
+    std::array<VkDescriptorImageInfo, 4> imgInfos{};
+    std::array<VkWriteDescriptorSet, 4> writes{};
+    for (uint32_t i = 0; i < 4U; ++i) {
+        imgInfos[i] = {VK_NULL_HANDLE, views[i], layouts[i]};
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, inputDescSet_, i, 0U, 1U, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, &imgInfos[i], nullptr, nullptr};
+    }
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0U, nullptr);
+}
+
+void VulkanTbdrRenderer::updatePostDescriptorSet(bool useSgsr2, bool useHistoryB, bool useRayQueryReflections) {
+    VkImageView sceneView = useSgsr2 ? upscaledColor_.view : (useHistoryB ? historyB_.view : historyA_.view);
+    VkImageView reflView = useRayQueryReflections ? rtReflectionTex_.view : ssrOutTex_.view;
+    std::array<VkDescriptorImageInfo, 6> infos{{
+        {linearClampSampler_, sceneView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {linearClampSampler_, bloomUpTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {nearestClampSampler_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {linearClampSampler_, gtaoTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {linearClampSampler_, reflView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {linearClampSampler_, froxelFogTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+    }};
+    std::array<VkWriteDescriptorSet, 6> writes{};
+    for (uint32_t i = 0; i < 6U; ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, postDescSet_, i, 0U, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &infos[i], nullptr, nullptr};
+    }
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0U, nullptr);
+}
+
+bool VulkanTbdrRenderer::createRenderPasses() {
+    std::array<VkAttachmentDescription, 6> atts{};
+    atts[0].format = hdrScene_.format;
+    atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    const std::array<VkFormat, 3> gFmts{gbuf0_.format, gbuf1_.format, gbuf2_.format};
+    for (uint32_t i = 0; i < 3U; ++i) {
+        atts[1U + i].format = gFmts[i];
+        atts[1U + i].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[1U + i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        atts[1U + i].storeOp = (i == 1U) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[1U + i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[1U + i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[1U + i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[1U + i].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    atts[4].format = velocityTex_.format;
+    atts[4].samples = VK_SAMPLE_COUNT_1_BIT;
+    atts[4].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[4].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    atts[4].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[4].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[4].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts[4].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    atts[5].format = depth_.format;
+    atts[5].samples = VK_SAMPLE_COUNT_1_BIT;
+    atts[5].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    atts[5].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    atts[5].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    atts[5].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    atts[5].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    atts[5].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+    std::array<VkAttachmentReference, 4> gbufColorRefs{{
+        {1U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {2U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {3U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {4U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}
+    }};
+    VkAttachmentReference depthRef{5U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    std::array<VkAttachmentReference, 4> inputRefs{{
+        {1U, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {2U, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {3U, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {5U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}
+    }};
+    VkAttachmentReference hdrOutRef{0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+
+    std::array<VkSubpassDescription, 2> subpasses{};
+    subpasses[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpasses[0].colorAttachmentCount = static_cast<uint32_t>(gbufColorRefs.size());
+    subpasses[0].pColorAttachments = gbufColorRefs.data();
+    subpasses[0].pDepthStencilAttachment = &depthRef;
+
+    subpasses[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpasses[1].inputAttachmentCount = static_cast<uint32_t>(inputRefs.size());
+    subpasses[1].pInputAttachments = inputRefs.data();
+    subpasses[1].colorAttachmentCount = 1U;
+    subpasses[1].pColorAttachments = &hdrOutRef;
+
+    std::array<VkSubpassDependency, 3> deps{};
+    deps[0] = {VK_SUBPASS_EXTERNAL, 0U,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0U};
+    deps[1] = {0U, 1U,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+               VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT};
+    deps[2] = {1U, VK_SUBPASS_EXTERNAL,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+               VK_ACCESS_SHADER_READ_BIT, 0U};
+
+    VkRenderPassCreateInfo rpci{
+        VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0U,
+        static_cast<uint32_t>(atts.size()), atts.data(),
+        static_cast<uint32_t>(subpasses.size()), subpasses.data(),
+        static_cast<uint32_t>(deps.size()), deps.data()
+    };
+    if (vkCreateRenderPass(device_, &rpci, nullptr, &tbdrRenderPass_) != VK_SUCCESS) return false;
+
+    VkAttachmentDescription swapAtt{};
+    swapAtt.format = swapchainFormat_;
+    swapAtt.samples = VK_SAMPLE_COUNT_1_BIT;
+    swapAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    swapAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    swapAtt.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    swapAtt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    swapAtt.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    swapAtt.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    VkAttachmentReference swapRef{0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription postSub{};
+    postSub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    postSub.colorAttachmentCount = 1U;
+    postSub.pColorAttachments = &swapRef;
+
+    VkSubpassDependency postDep{
+        VK_SUBPASS_EXTERNAL, 0U,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        0U
+    };
+    VkRenderPassCreateInfo postRpci{
+        VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0U,
+        1U, &swapAtt, 1U, &postSub, 1U, &postDep
+    };
+    return vkCreateRenderPass(device_, &postRpci, nullptr, &postRenderPass_) == VK_SUCCESS;
+}
+
+bool VulkanTbdrRenderer::createFramebuffers() {
+    std::array<VkImageView, 6> tbdrViews{
+        hdrScene_.view, gbuf0_.view, gbuf1_.view, gbuf2_.view, velocityTex_.view, depth_.view
+    };
+    VkFramebufferCreateInfo tbdrFbCi{
+        VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0U, tbdrRenderPass_,
+        static_cast<uint32_t>(tbdrViews.size()), tbdrViews.data(),
+        swapchainExtent_.width, swapchainExtent_.height, 1U
+    };
+    if (vkCreateFramebuffer(device_, &tbdrFbCi, nullptr, &tbdrFramebuffer_) != VK_SUCCESS) return false;
+
+    swapchainFramebuffers_.resize(swapchainImageViews_.size());
+    for (size_t i = 0; i < swapchainImageViews_.size(); ++i) {
+        VkFramebufferCreateInfo fbci{
+            VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0U, postRenderPass_,
+            1U, &swapchainImageViews_[i], swapchainExtent_.width, swapchainExtent_.height, 1U
+        };
+        if (vkCreateFramebuffer(device_, &fbci, nullptr, &swapchainFramebuffers_[i]) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+bool VulkanTbdrRenderer::createGraphicsPipelines() {
+    VkShaderModule gVert = VK_NULL_HANDLE, dVert = VK_NULL_HANDLE, gFrag = VK_NULL_HANDLE;
+    VkShaderModule lVert = VK_NULL_HANDLE, lFrag = VK_NULL_HANDLE;
+    VkShaderModule pVert = VK_NULL_HANDLE, pFrag = VK_NULL_HANDLE;
+
+    auto cleanup = [&]() {
+        if (gVert) vkDestroyShaderModule(device_, gVert, nullptr);
+        if (dVert) vkDestroyShaderModule(device_, dVert, nullptr);
+        if (gFrag) vkDestroyShaderModule(device_, gFrag, nullptr);
+        if (lVert) vkDestroyShaderModule(device_, lVert, nullptr);
+        if (lFrag) vkDestroyShaderModule(device_, lFrag, nullptr);
+        if (pVert) vkDestroyShaderModule(device_, pVert, nullptr);
+        if (pFrag) vkDestroyShaderModule(device_, pFrag, nullptr);
+    };
+
+    if (!loadSpirvShaderModule("shaders/gbuffer_city.vert.spv", gVert) ||
+        !loadSpirvShaderModule("shaders/dynamic_entity.vert.spv", dVert) ||
+        !loadSpirvShaderModule("shaders/gbuffer_city.frag.spv", gFrag) ||
+        !loadSpirvShaderModule("shaders/deferred_lighting.vert.spv", lVert) ||
+        !loadSpirvShaderModule("shaders/deferred_lighting.frag.spv", lFrag) ||
+        !loadSpirvShaderModule("shaders/post_agx_hdr.vert.spv", pVert) ||
+        !loadSpirvShaderModule("shaders/post_agx_hdr.frag.spv", pFrag)) {
+        cleanup();
+        return false;
+    }
+
+    VkPipelineLayoutCreateInfo gPlci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0U, 1U, &frameDescSetLayout_, 0U, nullptr};
+    if (vkCreatePipelineLayout(device_, &gPlci, nullptr, &gbufferPipelineLayout_) != VK_SUCCESS) { cleanup(); return false; }
+
+    std::array<VkDescriptorSetLayout, 2> lSetLayouts{frameDescSetLayout_, inputDescSetLayout_};
+    VkPipelineLayoutCreateInfo lPlci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0U, 2U, lSetLayouts.data(), 0U, nullptr};
+    if (vkCreatePipelineLayout(device_, &lPlci, nullptr, &lightingPipelineLayout_) != VK_SUCCESS) { cleanup(); return false; }
+
+    VkPushConstantRange postPcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(PostPushGpu)};
+    VkPipelineLayoutCreateInfo pPlci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0U, 1U, &postDescSetLayout_, 1U, &postPcr};
+    if (vkCreatePipelineLayout(device_, &pPlci, nullptr, &postPipelineLayout_) != VK_SUCCESS) { cleanup(); return false; }
+
+    VkVertexInputBindingDescription vBind{0U, sizeof(world::CityVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    std::array<VkVertexInputAttributeDescription, 5> vAttrs{{
+        {0U, 0U, VK_FORMAT_R32G32B32_SFLOAT, offsetof(world::CityVertex, pos)},
+        {1U, 0U, VK_FORMAT_R32G32B32_SFLOAT, offsetof(world::CityVertex, normal)},
+        {2U, 0U, VK_FORMAT_R32G32_SFLOAT, offsetof(world::CityVertex, uv)},
+        {3U, 0U, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(world::CityVertex, baseColor)},
+        {4U, 0U, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(world::CityVertex, materialParams)}
+    }};
+    VkPipelineVertexInputStateCreateInfo gVi{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0U,
+        1U, &vBind, static_cast<uint32_t>(vAttrs.size()), vAttrs.data()
+    };
+    VkPipelineInputAssemblyStateCreateInfo iaCi{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0U, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    VkPipelineViewportStateCreateInfo vpCi{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0U, 1U, nullptr, 1U, nullptr};
+    std::array<VkDynamicState, 2> dynStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynCi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0U, 2U, dynStates.data()};
+
+    VkPipelineRasterizationStateCreateInfo gRast{};
+    gRast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    gRast.polygonMode = VK_POLYGON_MODE_FILL;
+    gRast.cullMode = VK_CULL_MODE_BACK_BIT;
+    gRast.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    gRast.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo msCi{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0U, VK_SAMPLE_COUNT_1_BIT, VK_FALSE, 1.0f, nullptr, VK_FALSE, VK_FALSE};
+    VkPipelineDepthStencilStateCreateInfo gDepth{
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0U,
+        VK_TRUE, VK_TRUE, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_FALSE, VK_FALSE, {}, {}, 0.0f, 1.0f
+    };
+
+    std::array<VkPipelineColorBlendAttachmentState, 4> gBlendAtts{};
+    for (auto& a : gBlendAtts) a.colorWriteMask = 0x0FU;
+    VkPipelineColorBlendStateCreateInfo gBlend{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U,
+        VK_FALSE, VK_LOGIC_OP_COPY, static_cast<uint32_t>(gBlendAtts.size()), gBlendAtts.data(), {0, 0, 0, 0}
+    };
+
+    std::array<VkPipelineShaderStageCreateInfo, 2> gStages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, gVert, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, gFrag, "main", nullptr}
+    }};
+    VkGraphicsPipelineCreateInfo gPci{};
+    gPci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gPci.stageCount = 2U; gPci.pStages = gStages.data();
+    gPci.pVertexInputState = &gVi; gPci.pInputAssemblyState = &iaCi;
+    gPci.pViewportState = &vpCi; gPci.pRasterizationState = &gRast;
+    gPci.pMultisampleState = &msCi; gPci.pDepthStencilState = &gDepth;
+    gPci.pColorBlendState = &gBlend; gPci.pDynamicState = &dynCi;
+    gPci.layout = gbufferPipelineLayout_; gPci.renderPass = tbdrRenderPass_; gPci.subpass = 0U;
+    if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &gbufferPipeline_) != VK_SUCCESS) { cleanup(); return false; }
+
+    std::array<VkPipelineShaderStageCreateInfo, 2> dStages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, dVert, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, gFrag, "main", nullptr}
+    }};
+    gPci.pStages = dStages.data();
+    if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &dynamicEntityPipeline_) != VK_SUCCESS) { cleanup(); return false; }
+
+    VkPipelineVertexInputStateCreateInfo fsVi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0U, 0U, nullptr, 0U, nullptr};
+    VkPipelineRasterizationStateCreateInfo fsRast{};
+    fsRast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    fsRast.polygonMode = VK_POLYGON_MODE_FILL;
+    fsRast.cullMode = VK_CULL_MODE_NONE;
+    fsRast.lineWidth = 1.0f;
+    VkPipelineDepthStencilStateCreateInfo fsDepth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0U, VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_FALSE, VK_FALSE, {}, {}, 0.0f, 1.0f};
+    VkPipelineColorBlendAttachmentState fsBlendAtt{};
+    fsBlendAtt.colorWriteMask = 0x0FU;
+    VkPipelineColorBlendStateCreateInfo fsBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U, VK_FALSE, VK_LOGIC_OP_COPY, 1U, &fsBlendAtt, {0, 0, 0, 0}};
+
+    std::array<VkPipelineShaderStageCreateInfo, 2> lStages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, lVert, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, lFrag, "main", nullptr}
+    }};
+    VkGraphicsPipelineCreateInfo lPci{};
+    lPci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    lPci.stageCount = 2U; lPci.pStages = lStages.data();
+    lPci.pVertexInputState = &fsVi; lPci.pInputAssemblyState = &iaCi;
+    lPci.pViewportState = &vpCi; lPci.pRasterizationState = &fsRast;
+    lPci.pMultisampleState = &msCi; lPci.pDepthStencilState = &fsDepth;
+    lPci.pColorBlendState = &fsBlend; lPci.pDynamicState = &dynCi;
+    lPci.layout = lightingPipelineLayout_; lPci.renderPass = tbdrRenderPass_; lPci.subpass = 1U;
+    if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &lPci, nullptr, &lightingPipeline_) != VK_SUCCESS) { cleanup(); return false; }
+
+    std::array<VkPipelineShaderStageCreateInfo, 2> pStages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, pVert, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, pFrag, "main", nullptr}
+    }};
+    VkGraphicsPipelineCreateInfo pPci = lPci;
+    pPci.pStages = pStages.data();
+    pPci.layout = postPipelineLayout_;
+    pPci.renderPass = postRenderPass_;
+    pPci.subpass = 0U;
+    const bool ok = (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &pPci, nullptr, &postPipeline_) == VK_SUCCESS);
+    cleanup();
+    return ok;
+}
+
+} // namespace ryokuen::graphics

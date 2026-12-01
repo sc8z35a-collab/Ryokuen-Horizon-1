@@ -20,13 +20,16 @@ target_compile_options(tinygltf_v3 PRIVATE -fstack-protector-strong)
 # Platform-independent engine core (shared by Android APK and Host ASan/UBSan test gate)
 add_library(ryokuen_core STATIC
     world/city_generator.cpp
+    world/world_streamer.cpp
     world/first_person_controller.cpp
     world/vehicle_physics.cpp
     world/crowd_traffic_ai.cpp
     world/dynamic_entities.cpp
+    gameplay/mission_director.cpp
     graphics/vulkan_probe.cpp
     graphics/csm_calculator.cpp
     graphics/render_graph.cpp
+    graphics/vk_memory_pool.cpp
     assets/asset_loader.cpp
     audio/spatial_audio_engine.cpp
 )
@@ -42,12 +45,15 @@ target_compile_options(ryokuen_core PRIVATE
 if(ANDROID)
     add_library(ryokuen_engine SHARED
         graphics/vulkan_renderer.cpp
+        graphics/vk_render_graph_passes.cpp
+        graphics/vk_raytracing.cpp
         platform/android_bridge.cpp
     )
 
     target_link_libraries(ryokuen_engine PRIVATE
         ryokuen_core
         android
+        nativewindow
         aaudio
         log
         vulkan

@@ -1,0 +1,627 @@
+#include "vk_raytracing.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+namespace ryokuen::graphics {
+
+namespace {
+
+struct RayReflectionParamsGpu {
+    float invViewProj[16];
+    float cameraPosMaxDist[4];
+    float sunDirWetness[4];
+    uint32_t resAndFlags[4];
+};
+
+uint32_t divUpRt(uint32_t v, uint32_t g) noexcept {
+    return (v + g - 1U) / g;
+}
+
+} // namespace
+
+uint32_t VulkanRayQueryContext::findMemoryType(VkPhysicalDevice physDevice,
+                                               uint32_t typeFilter,
+                                               VkMemoryPropertyFlags properties) const {
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(physDevice, &memProps);
+    for (uint32_t i = 0U; i < memProps.memoryTypeCount; ++i) {
+        if ((typeFilter & (1U << i)) != 0U &&
+            (memProps.memoryTypes[i].propertyFlags & properties) == properties) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+bool VulkanRayQueryContext::createRtBuffer(VkPhysicalDevice physDevice,
+                                           VkDevice device,
+                                           VkDeviceSize size,
+                                           VkBufferUsageFlags usage,
+                                           VkMemoryPropertyFlags properties,
+                                           bool keepMapped,
+                                           RtBufferSlice& out) {
+    destroyRtBuffer(device, out);
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = std::max<VkDeviceSize>(size, 64ULL);
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device, &bci, nullptr, &out.buffer) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device, out.buffer, &req);
+    const uint32_t memIdx = findMemoryType(physDevice, req.memoryTypeBits, properties);
+    if (memIdx == UINT32_MAX) {
+        destroyRtBuffer(device, out);
+        return false;
+    }
+
+    VkMemoryAllocateFlagsInfo flagsInfo{};
+    flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = memIdx;
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0U) {
+        mai.pNext = &flagsInfo;
+    }
+
+    if (vkAllocateMemory(device, &mai, nullptr, &out.memory) != VK_SUCCESS) {
+        destroyRtBuffer(device, out);
+        return false;
+    }
+    if (vkBindBufferMemory(device, out.buffer, out.memory, 0U) != VK_SUCCESS) {
+        destroyRtBuffer(device, out);
+        return false;
+    }
+
+    if (keepMapped) {
+        if (vkMapMemory(device, out.memory, 0U, bci.size, 0U, &out.mapped) != VK_SUCCESS) {
+            destroyRtBuffer(device, out);
+            return false;
+        }
+    }
+
+    if ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0U && pfnGetBufferDeviceAddress_ != nullptr) {
+        VkBufferDeviceAddressInfo bdai{};
+        bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        bdai.buffer = out.buffer;
+        out.deviceAddress = pfnGetBufferDeviceAddress_(device, &bdai);
+    }
+
+    out.size = bci.size;
+    return true;
+}
+
+void VulkanRayQueryContext::destroyRtBuffer(VkDevice device, RtBufferSlice& buf) noexcept {
+    if (device != VK_NULL_HANDLE) {
+        if (buf.mapped != nullptr && buf.memory != VK_NULL_HANDLE) {
+            vkUnmapMemory(device, buf.memory);
+        }
+        if (buf.buffer != VK_NULL_HANDLE) {
+            vkDestroyBuffer(device, buf.buffer, nullptr);
+        }
+        if (buf.memory != VK_NULL_HANDLE) {
+            vkFreeMemory(device, buf.memory, nullptr);
+        }
+    }
+    buf = {};
+}
+
+bool VulkanRayQueryContext::buildStaticBlas(VkPhysicalDevice physDevice,
+                                            VkDevice device,
+                                            VkQueue queue,
+                                            VkCommandPool cmdPool,
+                                            VkBuffer vertexBuffer,
+                                            uint32_t vertexCount,
+                                            uint32_t vertexStride,
+                                            VkBuffer indexBuffer,
+                                            uint32_t indexCount,
+                                            VkAccelerationStructureKHR& outAs,
+                                            RtBufferSlice& outAsBuf,
+                                            VkDeviceAddress& outAsAddr) {
+    if (vertexBuffer == VK_NULL_HANDLE || indexBuffer == VK_NULL_HANDLE ||
+        vertexCount == 0U || indexCount < 3U) {
+        return false;
+    }
+
+    VkBufferDeviceAddressInfo vAddrInfo{};
+    vAddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    vAddrInfo.buffer = vertexBuffer;
+    const VkDeviceAddress vAddr = pfnGetBufferDeviceAddress_(device, &vAddrInfo);
+
+    VkBufferDeviceAddressInfo iAddrInfo{};
+    iAddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    iAddrInfo.buffer = indexBuffer;
+    const VkDeviceAddress iAddr = pfnGetBufferDeviceAddress_(device, &iAddrInfo);
+
+    if (vAddr == 0ULL || iAddr == 0ULL) {
+        return false;
+    }
+
+    VkAccelerationStructureGeometryTrianglesDataKHR triData{};
+    triData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    triData.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    triData.vertexData.deviceAddress = vAddr;
+    triData.vertexStride = vertexStride;
+    triData.maxVertex = vertexCount - 1U;
+    triData.indexType = VK_INDEX_TYPE_UINT32;
+    triData.indexData.deviceAddress = iAddr;
+
+    VkAccelerationStructureGeometryKHR geom{};
+    geom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    geom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    geom.geometry.triangles = triData;
+
+    const uint32_t primCount = indexCount / 3U;
+    VkAccelerationStructureBuildGeometryInfoKHR buildInfo{};
+    buildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.geometryCount = 1U;
+    buildInfo.pGeometries = &geom;
+
+    VkAccelerationStructureBuildSizesInfoKHR sizeInfo{};
+    sizeInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    pfnGetAsBuildSizes_(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                        &buildInfo, &primCount, &sizeInfo);
+
+    if (!createRtBuffer(physDevice, device, sizeInfo.accelerationStructureSize,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, outAsBuf)) {
+        return false;
+    }
+
+    VkAccelerationStructureCreateInfoKHR asCi{};
+    asCi.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+    asCi.buffer = outAsBuf.buffer;
+    asCi.size = sizeInfo.accelerationStructureSize;
+    asCi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if (pfnCreateAs_(device, &asCi, nullptr, &outAs) != VK_SUCCESS) {
+        return false;
+    }
+
+    RtBufferSlice scratch{};
+    if (!createRtBuffer(physDevice, device, std::max<VkDeviceSize>(sizeInfo.buildScratchSize, 256ULL),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, scratch)) {
+        return false;
+    }
+
+    buildInfo.dstAccelerationStructure = outAs;
+    buildInfo.scratchData.deviceAddress = scratch.deviceAddress;
+
+    VkAccelerationStructureBuildRangeInfoKHR rangeInfo{};
+    rangeInfo.primitiveCount = primCount;
+    const VkAccelerationStructureBuildRangeInfoKHR* pRangeInfo = &rangeInfo;
+
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = cmdPool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1U;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device, &cbai, &cmd) != VK_SUCCESS) {
+        destroyRtBuffer(device, scratch);
+        return false;
+    }
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    pfnCmdBuildAs_(cmd, 1U, &buildInfo, &pRangeInfo);
+    vkEndCommandBuffer(cmd);
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1U;
+    si.pCommandBuffers = &cmd;
+    const bool submitted = (vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+    if (submitted) {
+        vkQueueWaitIdle(queue);
+    }
+    vkFreeCommandBuffers(device, cmdPool, 1U, &cmd);
+    destroyRtBuffer(device, scratch);
+    if (!submitted) {
+        return false;
+    }
+
+    VkAccelerationStructureDeviceAddressInfoKHR asAddrInfo{};
+    asAddrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+    asAddrInfo.accelerationStructure = outAs;
+    outAsAddr = pfnGetAsDeviceAddress_(device, &asAddrInfo);
+    return outAsAddr != 0ULL;
+}
+
+bool VulkanRayQueryContext::initialize(VkPhysicalDevice physDevice,
+                                       VkDevice device,
+                                       VkQueue graphicsQueue,
+                                       VkCommandPool commandPool,
+                                       VkPipelineCache pipelineCache,
+                                       std::span<const std::byte> rtShaderSpv,
+                                       VkBuffer cityVertexBuffer,
+                                       uint32_t cityVertexCount,
+                                       uint32_t cityVertexStride,
+                                       VkBuffer cityIndexBuffer,
+                                       uint32_t cityIndexCount,
+                                       VkBuffer vehicleVertexBuffer,
+                                       uint32_t vehicleVertexCount,
+                                       VkBuffer vehicleIndexBuffer,
+                                       uint32_t vehicleIndexCount) {
+    shutdown(device);
+    if (device == VK_NULL_HANDLE || rtShaderSpv.empty() || (rtShaderSpv.size() % 4U) != 0U) {
+        return false;
+    }
+
+    pfnGetBufferDeviceAddress_ = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+        vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddress"));
+    pfnCreateAs_ = reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(
+        vkGetDeviceProcAddr(device, "vkCreateAccelerationStructureKHR"));
+    pfnDestroyAs_ = reinterpret_cast<PFN_vkDestroyAccelerationStructureKHR>(
+        vkGetDeviceProcAddr(device, "vkDestroyAccelerationStructureKHR"));
+    pfnGetAsBuildSizes_ = reinterpret_cast<PFN_vkGetAccelerationStructureBuildSizesKHR>(
+        vkGetDeviceProcAddr(device, "vkGetAccelerationStructureBuildSizesKHR"));
+    pfnGetAsDeviceAddress_ = reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(
+        vkGetDeviceProcAddr(device, "vkGetAccelerationStructureDeviceAddressKHR"));
+    pfnCmdBuildAs_ = reinterpret_cast<PFN_vkCmdBuildAccelerationStructuresKHR>(
+        vkGetDeviceProcAddr(device, "vkCmdBuildAccelerationStructuresKHR"));
+
+    if (!pfnGetBufferDeviceAddress_ || !pfnCreateAs_ || !pfnDestroyAs_ ||
+        !pfnGetAsBuildSizes_ || !pfnGetAsDeviceAddress_ || !pfnCmdBuildAs_) {
+        return false;
+    }
+
+    if (!buildStaticBlas(physDevice, device, graphicsQueue, commandPool,
+                         cityVertexBuffer, cityVertexCount, cityVertexStride,
+                         cityIndexBuffer, cityIndexCount,
+                         cityBlas_, cityBlasBuf_, cityBlasAddr_)) {
+        shutdown(device);
+        return false;
+    }
+
+    // Vehicle BLAS is optional if vehicle geometry is absent; failures do not abort city RT
+    if (vehicleVertexCount > 0U && vehicleIndexCount >= 3U) {
+        (void)buildStaticBlas(physDevice, device, graphicsQueue, commandPool,
+                              vehicleVertexBuffer, vehicleVertexCount, cityVertexStride,
+                              vehicleIndexBuffer, vehicleIndexCount,
+                              vehicleBlas_, vehicleBlasBuf_, vehicleBlasAddr_);
+    }
+
+    // Allocate persistent host-visible TLAS instances buffer (1 city + 24 dynamic 35m bubble)
+    const VkDeviceSize instBytes = sizeof(VkAccelerationStructureInstanceKHR) * kMaxTotalTlasInstances;
+    if (!createRtBuffer(physDevice, device, instBytes,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        true, tlasInstancesBuf_)) {
+        shutdown(device);
+        return false;
+    }
+
+    VkAccelerationStructureGeometryInstancesDataKHR instData{};
+    instData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    instData.arrayOfPointers = VK_FALSE;
+    instData.data.deviceAddress = tlasInstancesBuf_.deviceAddress;
+
+    VkAccelerationStructureGeometryKHR tlasGeom{};
+    tlasGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    tlasGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    tlasGeom.geometry.instances = instData;
+
+    VkAccelerationStructureBuildGeometryInfoKHR tlasBuildInfo{};
+    tlasBuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    tlasBuildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    tlasBuildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    tlasBuildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    tlasBuildInfo.geometryCount = 1U;
+    tlasBuildInfo.pGeometries = &tlasGeom;
+
+    const uint32_t maxPrim = kMaxTotalTlasInstances;
+    VkAccelerationStructureBuildSizesInfoKHR tlasSizes{};
+    tlasSizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+    pfnGetAsBuildSizes_(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                        &tlasBuildInfo, &maxPrim, &tlasSizes);
+
+    if (!createRtBuffer(physDevice, device, tlasSizes.accelerationStructureSize,
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, tlasBuf_) ||
+        !createRtBuffer(physDevice, device, std::max<VkDeviceSize>(tlasSizes.buildScratchSize, 256ULL),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, tlasScratchBuf_) ||
+        !createRtBuffer(physDevice, device, sizeof(RayReflectionParamsGpu),
+                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        true, rtParamsUbo_)) {
+        shutdown(device);
+        return false;
+    }
+
+    VkAccelerationStructureCreateInfoKHR tlasCi{};
+    tlasCi.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+    tlasCi.buffer = tlasBuf_.buffer;
+    tlasCi.size = tlasSizes.accelerationStructureSize;
+    tlasCi.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    if (pfnCreateAs_(device, &tlasCi, nullptr, &tlas_) != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    // Build compute pipeline for shaders/rt_reflections_rq.comp.spv
+    const std::vector<VkDescriptorSetLayoutBinding> bindings{
+        {0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4U, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo dslCi{};
+    dslCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslCi.bindingCount = static_cast<uint32_t>(bindings.size());
+    dslCi.pBindings = bindings.data();
+    if (vkCreateDescriptorSetLayout(device, &dslCi, nullptr, &descLayout_) != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    const std::vector<VkDescriptorPoolSize> poolSizes{
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3U},
+        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1U},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U},
+    };
+    VkDescriptorPoolCreateInfo dpCi{};
+    dpCi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpCi.maxSets = 1U;
+    dpCi.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+    dpCi.pPoolSizes = poolSizes.data();
+    if (vkCreateDescriptorPool(device, &dpCi, nullptr, &descPool_) != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    VkDescriptorSetAllocateInfo dsAi{};
+    dsAi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsAi.descriptorPool = descPool_;
+    dsAi.descriptorSetCount = 1U;
+    dsAi.pSetLayouts = &descLayout_;
+    if (vkAllocateDescriptorSets(device, &dsAi, &descSet_) != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    VkPipelineLayoutCreateInfo plCi{};
+    plCi.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plCi.setLayoutCount = 1U;
+    plCi.pSetLayouts = &descLayout_;
+    if (vkCreatePipelineLayout(device, &plCi, nullptr, &pipelineLayout_) != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    VkShaderModuleCreateInfo smCi{};
+    smCi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smCi.codeSize = rtShaderSpv.size();
+    smCi.pCode = reinterpret_cast<const uint32_t*>(rtShaderSpv.data());
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(device, &smCi, nullptr, &mod) != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    VkComputePipelineCreateInfo cpCi{};
+    cpCi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpCi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpCi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpCi.stage.module = mod;
+    cpCi.stage.pName = "main";
+    cpCi.layout = pipelineLayout_;
+    const VkResult pr = vkCreateComputePipelines(device, pipelineCache, 1U, &cpCi, nullptr, &pipeline_);
+    vkDestroyShaderModule(device, mod, nullptr);
+    if (pr != VK_SUCCESS) {
+        shutdown(device);
+        return false;
+    }
+
+    ready_ = true;
+    return true;
+}
+
+void VulkanRayQueryContext::updateDescriptorSet(VkDevice device,
+                                                VkSampler linearSampler,
+                                                VkSampler nearestSampler,
+                                                VkImageView hiZView,
+                                                VkImageView gbuf1View,
+                                                VkImageView ssrFallbackView,
+                                                VkImageView rtReflectionOutView) {
+    if (!ready_ || descSet_ == VK_NULL_HANDLE) {
+        return;
+    }
+
+    VkDescriptorBufferInfo uboInfo{rtParamsUbo_.buffer, 0U, sizeof(RayReflectionParamsGpu)};
+    VkDescriptorImageInfo hiZInfo{nearestSampler, hiZView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo gbuf1Info{nearestSampler, gbuf1View, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ssrInfo{linearSampler, ssrFallbackView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo outInfo{VK_NULL_HANDLE, rtReflectionOutView, VK_IMAGE_LAYOUT_GENERAL};
+
+    VkWriteDescriptorSetAccelerationStructureKHR asWrite{};
+    asWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+    asWrite.accelerationStructureCount = 1U;
+    asWrite.pAccelerationStructures = &tlas_;
+
+    VkWriteDescriptorSet writes[6]{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 0U, 0U, 1U,
+                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 1U, 0U, 1U,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hiZInfo, nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 2U, 0U, 1U,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gbuf1Info, nullptr, nullptr};
+    writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 3U, 0U, 1U,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ssrInfo, nullptr, nullptr};
+    writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, descSet_, 4U, 0U, 1U,
+                 VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, nullptr, nullptr, nullptr};
+    writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 5U, 0U, 1U,
+                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr};
+    vkUpdateDescriptorSets(device, 6U, writes, 0U, nullptr);
+}
+
+void VulkanRayQueryContext::recordBuildTlasAndDispatch(VkCommandBuffer cmd,
+                                                       const math::Mat4& invViewProj,
+                                                       const math::Vec3& cameraPos,
+                                                       const math::Vec3& sunDir,
+                                                       float rainWetness,
+                                                       uint32_t halfWidth,
+                                                       uint32_t halfHeight,
+                                                       uint32_t frameIndex,
+                                                       bool enableRayQuery,
+                                                       const world::DynamicEntitySceneSync& dynamicScene) {
+    if (!ready_ || !tlasInstancesBuf_.mapped || !rtParamsUbo_.mapped) {
+        return;
+    }
+
+    // 1. Populate TLAS instances: slot 0 = static city BLAS + <=24 dynamic 35m bubble entities
+    auto* dstInstances = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(tlasInstancesBuf_.mapped);
+    uint32_t count = 0U;
+
+    VkAccelerationStructureInstanceKHR cityInst{};
+    cityInst.transform.matrix[0][0] = 1.0f;
+    cityInst.transform.matrix[1][1] = 1.0f;
+    cityInst.transform.matrix[2][2] = 1.0f;
+    cityInst.instanceCustomIndex = 0U;
+    cityInst.mask = 0xFFU;
+    cityInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    cityInst.accelerationStructureReference = cityBlasAddr_;
+    dstInstances[count++] = cityInst;
+
+    if (vehicleBlasAddr_ != 0ULL) {
+        const auto bubble = selectRayQueryBubbleInstances(
+            cameraPos, kBubbleRadiusMeters, kMaxDynamicBubbleInstances,
+            dynamicScene.vehicleInstances(), dynamicScene.pedestrianInstances());
+        for (const auto& entry : bubble.dynamicInstances) {
+            if (count >= kMaxTotalTlasInstances) break;
+            VkAccelerationStructureInstanceKHR dynInst{};
+            std::memcpy(&dynInst.transform.matrix[0][0], entry.rowMajor3x4, sizeof(entry.rowMajor3x4));
+            dynInst.instanceCustomIndex = 1U + entry.entityType;
+            dynInst.mask = 0xFFU;
+            dynInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            dynInst.accelerationStructureReference = vehicleBlasAddr_;
+            dstInstances[count++] = dynInst;
+        }
+    }
+    lastInstanceCount_ = count;
+
+    // 2. Build/refit 35m TLAS on GPU with explicit Host->AS_Build and AS_Build->Compute barriers
+    VkMemoryBarrier hostToAs{};
+    hostToAs.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    hostToAs.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+    hostToAs.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                         0U, 1U, &hostToAs, 0U, nullptr, 0U, nullptr);
+
+    VkAccelerationStructureGeometryInstancesDataKHR instData{};
+    instData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    instData.arrayOfPointers = VK_FALSE;
+    instData.data.deviceAddress = tlasInstancesBuf_.deviceAddress;
+
+    VkAccelerationStructureGeometryKHR tlasGeom{};
+    tlasGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    tlasGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    tlasGeom.geometry.instances = instData;
+
+    VkAccelerationStructureBuildGeometryInfoKHR tlasBuild{};
+    tlasBuild.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    tlasBuild.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    tlasBuild.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    tlasBuild.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    tlasBuild.dstAccelerationStructure = tlas_;
+    tlasBuild.geometryCount = 1U;
+    tlasBuild.pGeometries = &tlasGeom;
+    tlasBuild.scratchData.deviceAddress = tlasScratchBuf_.deviceAddress;
+
+    VkAccelerationStructureBuildRangeInfoKHR rangeInfo{};
+    rangeInfo.primitiveCount = count;
+    const VkAccelerationStructureBuildRangeInfoKHR* pRangeInfo = &rangeInfo;
+    pfnCmdBuildAs_(cmd, 1U, &tlasBuild, &pRangeInfo);
+
+    VkMemoryBarrier asToCompute{};
+    asToCompute.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    asToCompute.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    asToCompute.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0U, 1U, &asToCompute, 0U, nullptr, 0U, nullptr);
+
+    // 3. Upload UBO and dispatch shaders/rt_reflections_rq.comp (8x8 workgroups)
+    RayReflectionParamsGpu ubo{};
+    std::memcpy(ubo.invViewProj, invViewProj.m.data(), sizeof(ubo.invViewProj));
+    ubo.cameraPosMaxDist[0] = cameraPos.x;
+    ubo.cameraPosMaxDist[1] = cameraPos.y;
+    ubo.cameraPosMaxDist[2] = cameraPos.z;
+    ubo.cameraPosMaxDist[3] = kBubbleRadiusMeters;
+    ubo.sunDirWetness[0] = sunDir.x;
+    ubo.sunDirWetness[1] = sunDir.y;
+    ubo.sunDirWetness[2] = sunDir.z;
+    ubo.sunDirWetness[3] = rainWetness;
+    ubo.resAndFlags[0] = halfWidth;
+    ubo.resAndFlags[1] = halfHeight;
+    ubo.resAndFlags[2] = enableRayQuery ? 1U : 0U;
+    ubo.resAndFlags[3] = frameIndex;
+    std::memcpy(rtParamsUbo_.mapped, &ubo, sizeof(ubo));
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0U, 1U, &descSet_, 0U, nullptr);
+    vkCmdDispatch(cmd, divUpRt(halfWidth, 8U), divUpRt(halfHeight, 8U), 1U);
+}
+
+void VulkanRayQueryContext::shutdown(VkDevice device) noexcept {
+    if (device != VK_NULL_HANDLE) {
+        if (pipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device, pipeline_, nullptr);
+        }
+        if (pipelineLayout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, pipelineLayout_, nullptr);
+        }
+        if (descPool_ != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(device, descPool_, nullptr);
+        }
+        if (descLayout_ != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, descLayout_, nullptr);
+        }
+        if (pfnDestroyAs_ != nullptr) {
+            if (tlas_ != VK_NULL_HANDLE) pfnDestroyAs_(device, tlas_, nullptr);
+            if (vehicleBlas_ != VK_NULL_HANDLE) pfnDestroyAs_(device, vehicleBlas_, nullptr);
+            if (cityBlas_ != VK_NULL_HANDLE) pfnDestroyAs_(device, cityBlas_, nullptr);
+        }
+        destroyRtBuffer(device, rtParamsUbo_);
+        destroyRtBuffer(device, tlasInstancesBuf_);
+        destroyRtBuffer(device, tlasScratchBuf_);
+        destroyRtBuffer(device, tlasBuf_);
+        destroyRtBuffer(device, vehicleBlasBuf_);
+        destroyRtBuffer(device, cityBlasBuf_);
+    }
+    pipeline_ = VK_NULL_HANDLE;
+    pipelineLayout_ = VK_NULL_HANDLE;
+    descPool_ = VK_NULL_HANDLE;
+    descLayout_ = VK_NULL_HANDLE;
+    descSet_ = VK_NULL_HANDLE;
+    tlas_ = VK_NULL_HANDLE;
+    vehicleBlas_ = VK_NULL_HANDLE;
+    cityBlas_ = VK_NULL_HANDLE;
+    cityBlasAddr_ = 0ULL;
+    vehicleBlasAddr_ = 0ULL;
+    lastInstanceCount_ = 0U;
+    ready_ = false;
+}
+
+} // namespace ryokuen::graphics

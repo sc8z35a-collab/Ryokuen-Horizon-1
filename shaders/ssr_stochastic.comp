@@ -83,29 +83,28 @@ void main() {
 
     // Ray march in world space projected to screen space with adaptive step growth
     const int kMaxSteps = 28;
-    float stepSize = 0.45;
-    float t = 0.25 + xi.x * 0.35;
-    vec3 hitColor = vec3(0.0);
-    float confidence = 0.0;
+    highp float stepSize = 0.45;
+    highp float t = 0.25 + xi.x * 0.35;
+    mediump vec3 hitColor = vec3(0.0);
+    mediump float confidence = 0.0;
 
     for (int i = 0; i < kMaxSteps; ++i) {
-        vec3 sampleWorld = worldPos + R * t;
-        vec4 clip = uSsr.viewProj * vec4(sampleWorld, 1.0);
+        highp vec3 sampleWorld = worldPos + R * t;
+        highp vec4 clip = uSsr.viewProj * vec4(sampleWorld, 1.0);
         if (clip.w <= 0.01) break;
-        vec3 sampleNdc = clip.xyz / clip.w;
-        vec2 sampleUv = sampleNdc.xy * 0.5 + 0.5;
+        highp vec3 sampleNdc = clip.xyz / clip.w;
+        highp vec2 sampleUv = sampleNdc.xy * 0.5 + 0.5;
         if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
             break;
         }
 
-        float sceneDepth = textureLod(uHiZDepth, sampleUv, 0.0).r;
-        // Reverse-Z hit: ray depth passes behind scene depth (sampleNdc.z <= sceneDepth)
-        float diff = sceneDepth - sampleNdc.z;
+        highp float sceneDepth = textureLod(uHiZDepth, sampleUv, 0.0).r;
+        highp float diff = sceneDepth - sampleNdc.z;
         if (sceneDepth > 1e-6 && diff > 0.0 && diff < uSsr.resRoughness.w) {
             hitColor = textureLod(uSceneColor, sampleUv, roughness * 3.0).rgb;
-            vec2 edgeDist = min(sampleUv, 1.0 - sampleUv);
-            float edgeFade = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
-            float roughFade = 1.0 - smoothstep(uSsr.resRoughness.z * 0.65, uSsr.resRoughness.z, roughness);
+            mediump vec2 edgeDist = vec2(min(sampleUv, 1.0 - sampleUv));
+            mediump float edgeFade = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
+            mediump float roughFade = 1.0 - smoothstep(uSsr.resRoughness.z * 0.65, uSsr.resRoughness.z, roughness);
             confidence = edgeFade * roughFade;
             break;
         }

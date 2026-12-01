@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "RyokuenHorizon"
 include(":app")
+include(":asset_packs:ryokuen_textures")

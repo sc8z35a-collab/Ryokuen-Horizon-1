@@ -9,14 +9,18 @@
 #include "core/save_format.hpp"
 #include "core/telemetry.hpp"
 #include "core/thermal_governor.hpp"
+#include "gameplay/mission_director.hpp"
 #include "graphics/csm_calculator.hpp"
 #include "graphics/render_graph.hpp"
+#include "graphics/vk_memory_pool.hpp"
+#include "graphics/vk_raytracing_plan.hpp"
 #include "graphics/vulkan_probe.hpp"
 #include "world/city_generator.hpp"
 #include "world/crowd_traffic_ai.hpp"
 #include "world/dynamic_entities.hpp"
 #include "world/first_person_controller.hpp"
 #include "world/vehicle_physics.hpp"
+#include "world/world_streamer.hpp"
 
 #include <array>
 #include <cmath>
@@ -512,6 +516,263 @@ void testCityAndVulkanProbe() {
     RYK_CHECK(dNoAs.meetsMinimumBaseline && !dNoAs.enableOptionalRayQueryReflections);
 }
 
+void testPhysicalVkMemoryAliasPlanAndZeroOverlap() {
+    using namespace ryokuen::graphics;
+    // Exact 2772x1280 10-transient compute target layout matching vk_render_graph_passes.cpp
+    const uint64_t fullRgba16f = 2772ULL * 1280ULL * 8ULL;
+    const uint64_t fullR32 = 2772ULL * 1280ULL * 4ULL;
+    const uint64_t halfRgba16f = 1386ULL * 640ULL * 8ULL;
+    const uint64_t halfR32 = 1386ULL * 640ULL * 4ULL;
+    const uint64_t halfR8 = 1386ULL * 640ULL * 1ULL;
+    const uint64_t quarterRgba16f = 693ULL * 320ULL * 8ULL;
+
+    const std::vector<PhysicalAliasRequest> reqs{
+        {0U, 0U, halfR32,        65536ULL, 0U, 1U}, // HiZ
+        {1U, 0U, halfR8,         65536ULL, 1U, 8U}, // GTAO
+        {2U, 0U, halfRgba16f,    65536ULL, 1U, 8U}, // SSR
+        {3U, 0U, halfRgba16f,    65536ULL, 1U, 8U}, // RT
+        {4U, 0U, fullRgba16f,    65536ULL, 2U, 3U}, // SGSR MDA
+        {5U, 0U, fullR32,        65536ULL, 2U, 3U}, // SGSR YCoCg
+        {6U, 0U, fullRgba16f,    65536ULL, 3U, 8U}, // Upscaled
+        {7U, 0U, halfRgba16f,    65536ULL, 4U, 5U}, // BloomMip0
+        {8U, 0U, quarterRgba16f, 65536ULL, 5U, 6U}, // BloomMip1
+        {9U, 0U, halfRgba16f,    65536ULL, 6U, 8U}, // BloomUp
+    };
+    const PhysicalAliasPlan plan = computePhysicalAliasPlan(reqs);
+    RYK_CHECK(plan.valid);
+    RYK_CHECK(plan.heaps.size() == 1U);
+    RYK_CHECK(plan.bindings.size() == reqs.size());
+    RYK_CHECK(plan.aliasedBytes < plan.unaliasedBytes);
+
+    // Exhaustive O(N^2) verification: zero overlapping byte ranges for concurrent lifetimes & 64KB alignment
+    for (size_t i = 0; i < plan.bindings.size(); ++i) {
+        const auto& a = plan.bindings[i];
+        RYK_CHECK((a.offsetBytes % 65536ULL) == 0ULL);
+        for (size_t j = i + 1U; j < plan.bindings.size(); ++j) {
+            const auto& b = plan.bindings[j];
+            if (a.heapIndex != b.heapIndex) continue;
+            const bool timeOverlap = !(a.lastOrder < b.firstOrder || b.lastOrder < a.firstOrder);
+            if (timeOverlap) {
+                const bool byteOverlap = !(a.offsetBytes + a.sizeBytes <= b.offsetBytes ||
+                                           b.offsetBytes + b.sizeBytes <= a.offsetBytes);
+                RYK_CHECK(!byteOverlap);
+            }
+        }
+    }
+
+    // Fail-closed on invalid lifetime / zero-size request
+    const std::vector<PhysicalAliasRequest> badReqs{{0U, 0U, 0ULL, 65536ULL, 2U, 1U}};
+    RYK_CHECK(!computePhysicalAliasPlan(badReqs).valid);
+
+    std::printf("[PhysicalAliasPool 2772x1280] Heaps=%zu Unaliased=%llu KB -> Aliased=%llu KB (Saved %.1f%%)\n",
+                plan.heaps.size(),
+                static_cast<unsigned long long>(plan.unaliasedBytes / 1024ULL),
+                static_cast<unsigned long long>(plan.aliasedBytes / 1024ULL),
+                100.0 * (1.0 - static_cast<double>(plan.aliasedBytes) / static_cast<double>(plan.unaliasedBytes)));
+}
+
+void testRayQuery35mBubbleSelectorAndPreRotation() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    std::vector<DynamicInstanceGpu> vehs;
+    std::vector<DynamicInstanceGpu> peds;
+    for (uint32_t i = 0; i < 40U; ++i) {
+        DynamicInstanceGpu inst{};
+        inst.currModel[0] = 1.0f; inst.currModel[5] = 1.0f; inst.currModel[10] = 1.0f; inst.currModel[15] = 1.0f;
+        inst.currModel[12] = static_cast<float>(i) * 2.0f; // x = 0, 2, 4, ..., 78m
+        inst.currModel[13] = 0.5f;
+        inst.currModel[14] = -3.0f;
+        if (i < 10U) vehs.push_back(inst);
+        else peds.push_back(inst);
+    }
+
+    const auto sel = selectRayQueryBubbleInstances({0.0f, 1.75f, 0.0f}, 35.0f, 16U, vehs, peds);
+    RYK_CHECK(sel.totalEvaluated == 40U);
+    RYK_CHECK(sel.dynamicInstances.size() == 16U);
+    RYK_CHECK(sel.culledOutsideBubble == 24U);
+    for (size_t i = 0; i < sel.dynamicInstances.size(); ++i) {
+        RYK_CHECK(sel.dynamicInstances[i].distanceMeters <= 35.0f);
+        if (i > 0U) {
+            RYK_CHECK(sel.dynamicInstances[i].distanceMeters >= sel.dynamicInstances[i - 1U].distanceMeters);
+        }
+    }
+    // Check row-major 3x4 translation placement
+    RYK_CHECK(std::fabs(sel.dynamicInstances[0].rowMajor3x4[3] - 0.0f) < 1e-4f);
+    RYK_CHECK(std::fabs(sel.dynamicInstances[0].rowMajor3x4[7] - 0.5f) < 1e-4f);
+    RYK_CHECK(std::fabs(sel.dynamicInstances[0].rowMajor3x4[11] - (-3.0f)) < 1e-4f);
+
+    // Vulkan Pre-Rotation clip matrices (Q56:A)
+    RYK_CHECK(!isQuarterTurnTransform(0x01U));
+    RYK_CHECK(isQuarterTurnTransform(0x02U));
+    RYK_CHECK(!isQuarterTurnTransform(0x04U));
+    RYK_CHECK(isQuarterTurnTransform(0x08U));
+
+    const Vec4 v90 = multiply(preRotationClipMatrix(0x02U), Vec4{1.0f, 0.0f, 0.5f, 1.0f});
+    RYK_CHECK(std::fabs(v90.x - 0.0f) < 1e-5f && std::fabs(v90.y - 1.0f) < 1e-5f && std::fabs(v90.z - 0.5f) < 1e-5f);
+    const Vec4 v180 = multiply(preRotationClipMatrix(0x04U), Vec4{1.0f, -0.5f, 0.25f, 1.0f});
+    RYK_CHECK(std::fabs(v180.x - (-1.0f)) < 1e-5f && std::fabs(v180.y - 0.5f) < 1e-5f);
+    const Vec4 v270 = multiply(preRotationClipMatrix(0x08U), Vec4{0.0f, 1.0f, 0.5f, 1.0f});
+    RYK_CHECK(std::fabs(v270.x - 1.0f) < 1e-5f && std::fabs(v270.y - 0.0f) < 1e-5f);
+}
+
+void testWorldStreamerFiveDistrictsHlodAndChunkSecurity() {
+    using namespace ryokuen::world;
+
+    // Verify all 5 distinct districts are mapped across the 5x5 (2.25 km^2) grid
+    std::array<bool, 5> seenDistricts{};
+    for (int32_t cz = WorldStreamer::kGridMin; cz <= WorldStreamer::kGridMax; ++cz) {
+        for (int32_t cx = WorldStreamer::kGridMin; cx <= WorldStreamer::kGridMax; ++cx) {
+            const auto d = WorldStreamer::districtForCell({cx, cz});
+            seenDistricts[static_cast<size_t>(d)] = true;
+        }
+    }
+    for (bool s : seenDistricts) {
+        RYK_CHECK(s);
+    }
+
+    // Verified chunk roundtrip + fail-closed SHA-256 tamper & DoS clamp defense (Q59:A)
+    auto chunk = WorldStreamer::serializeVerifiedCellChunk({0, 0}, 20290417U);
+    StreamedCellData cell{};
+    RYK_CHECK(WorldStreamer::validateAndDeserializeChunk(chunk, cell));
+    RYK_CHECK(cell.verified && cell.mesh.vertices.size() > 100U && cell.mesh.indices.size() > 150U);
+
+    // 1-bit payload tamper must fail SHA-256 verification fail-closed
+    auto tampered = chunk;
+    tampered.back() ^= std::byte{0x01U};
+    StreamedCellData badCell{};
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(tampered, badCell));
+
+    // Corrupt magic must fail-closed
+    auto badMagic = chunk;
+    badMagic[0] = std::byte{0x00U};
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(badMagic, badCell));
+
+    // Truncated chunk must fail-closed
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(std::span<const std::byte>(chunk.data(), 32U), badCell));
+
+    // 1,000 continuous cell crossings across all 5 districts (ASan/UBSan leak & bound stress test)
+    WorldStreamer streamer(20290417U);
+    streamer.update({0.0f, 1.75f, 0.0f}, 9U);
+    RYK_CHECK(streamer.activeCellCount() == 9U);
+    RYK_CHECK(streamer.distantHlodProxies().size() == 16U); // 9 active + 16 HLOD = 25 cells (2.25 km^2)
+
+    std::array<bool, 8> seenOctants{};
+    for (int step = 0; step < 1000; ++step) {
+        const float angle = static_cast<float>(step) * 0.13f;
+        const float px = std::cos(angle) * 650.0f;
+        const float pz = std::sin(angle) * 650.0f;
+        streamer.update({px, 1.75f, pz}, 2U);
+        RYK_CHECK(streamer.activeCellCount() <= 9U);
+        RYK_CHECK(streamer.rejectedChunkCount() == 0U);
+        for (const auto& proxy : streamer.distantHlodProxies()) {
+            RYK_CHECK(proxy.activeOctantDir < 8U);
+            seenOctants[proxy.activeOctantDir] = true;
+        }
+    }
+    for (bool o : seenOctants) {
+        RYK_CHECK(o);
+    }
+
+    // Emergency memory anomaly purge drops resident bytes to zero
+    streamer.evictAll();
+    RYK_CHECK(streamer.activeCellCount() == 0U && streamer.totalResidentBytes() == 0ULL);
+}
+
+void testMissionDirectorFiveActsAndSaveV2AntiRollback() {
+    using namespace ryokuen::gameplay;
+    using namespace ryokuen::core;
+
+    MissionDirector dir{};
+    RYK_CHECK(dir.activeAct() == 1U && !dir.isCampaignComplete());
+
+    // Out-of-order Act 5 scan during Act 1 must NOT decrypt Act 5 node prematurely
+    const auto act5Pos = dir.nodes()[5].worldPos;
+    dir.triggerScanPulse(act5Pos);
+    bool unlockedEarly = false;
+    for (int i = 0; i < 60; ++i) {
+        if (dir.update(0.033f, act5Pos)) unlockedEarly = true;
+    }
+    RYK_CHECK(!unlockedEarly && dir.activeAct() == 1U);
+
+    // Complete all 6 civic relay nodes sequentially across Acts 1..5
+    for (uint32_t idx = 0U; idx < MissionDirector::kTotalCivicNodes; ++idx) {
+        const auto targetPos = dir.nodes()[idx].worldPos;
+        dir.triggerScanPulse(targetPos);
+        bool decrypted = false;
+        for (int i = 0; i < 60; ++i) {
+            if (dir.update(0.033f, targetPos)) decrypted = true;
+        }
+        RYK_CHECK(decrypted);
+    }
+    RYK_CHECK(dir.isCampaignComplete());
+    RYK_CHECK(dir.activeAct() == 5U);
+    RYK_CHECK(dir.scannedNodeMask() == 0x3FU);
+
+    // Save Schema v1 -> v2 automatic forward migration test (Q60:A)
+    SaveStatePayload legacy{};
+    legacy.activeChapter = 3U;
+    legacy.playerX = -12.5f;
+    legacy.playerZ = 44.0f;
+    legacy.preferredFps = 60U;
+    legacy.missionFlags = 0x03U;
+    const auto v1Blob = SaveSerializer::serializeLegacyV1(legacy);
+    RYK_CHECK(v1Blob.size() == SaveSerializer::kV1SerializedSize);
+
+    SaveStatePayload migrated{};
+    RYK_CHECK(SaveSerializer::deserialize(v1Blob, migrated));
+    RYK_CHECK(migrated.schemaVersion == 2U);
+    RYK_CHECK(migrated.saveGeneration == 1ULL);
+    RYK_CHECK(migrated.activeChapter == 3U && migrated.preferredFps == 60U);
+
+    // Save Schema v2 monotonic anti-rollback verification (Q60:A)
+    SaveStatePayload v2{};
+    v2.activeChapter = dir.activeAct();
+    v2.missionFlags = dir.missionFlags();
+    v2.scannedNodeMask = dir.scannedNodeMask();
+    v2.totalScansCompleted = dir.totalScansCompleted();
+    v2.saveGeneration = 7ULL;
+    const auto v2Blob = SaveSerializer::serialize(v2);
+    RYK_CHECK(v2Blob.size() == SaveSerializer::kV2SerializedSize);
+
+    SaveStatePayload restored{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v2Blob, 7ULL, restored));
+    RYK_CHECK(restored.saveGeneration == 7ULL && restored.scannedNodeMask == 0x3FU);
+    // Reject rolled-back save whose generation (7) < minimum expected floor (8)
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v2Blob, 8ULL, restored));
+
+    // Verify MissionDirector restore from v2 save preserves completed campaign state
+    MissionDirector restoredDir{};
+    restoredDir.restoreFromSave(restored.activeChapter, restored.missionFlags,
+                                restored.scannedNodeMask, restored.totalScansCompleted);
+    RYK_CHECK(restoredDir.isCampaignComplete() && restoredDir.scannedNodeMask() == 0x3FU);
+}
+
+void testPlayAssetDeliveryTextureCompressionPacksFromDisk() {
+    using namespace ryokuen::assets;
+    auto readFile = [](const std::string& path, std::vector<std::byte>& out) -> bool {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) return false;
+        const auto sz = ifs.tellg();
+        if (sz <= 0) return false;
+        out.resize(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(out.data()), sz);
+        return ifs.good();
+    };
+
+    std::vector<std::byte> astcBytes;
+    RYK_CHECK(readFile("asset_packs/ryokuen_textures/src/main/assets/textures#tcf_astc/asphalt_wet.ktx2", astcBytes));
+    Ktx2HeaderInfo astcInfo{};
+    RYK_CHECK(parseKtx2Header(astcBytes, astcInfo) && astcInfo.isAstcLdr && astcInfo.pixelWidth == 16U);
+
+    std::vector<std::byte> etc2Bytes;
+    RYK_CHECK(readFile("asset_packs/ryokuen_textures/src/main/assets/textures/asphalt_wet.ktx2", etc2Bytes));
+    Ktx2HeaderInfo etc2Info{};
+    RYK_CHECK(parseKtx2Header(etc2Bytes, etc2Info) && !etc2Info.isAstcLdr && etc2Info.vkFormat == 147U);
+}
+
 } // namespace
 
 int main() {
@@ -531,7 +792,12 @@ int main() {
     testDynamicEntitiesSkinningRigAndMotionVectors();
     testUnifiedAssetManifestGlbAndKtx2FromDisk();
     testCityAndVulkanProbe();
+    testPhysicalVkMemoryAliasPlanAndZeroOverlap();
+    testRayQuery35mBubbleSelectorAndPreRotation();
+    testWorldStreamerFiveDistrictsHlodAndChunkSecurity();
+    testMissionDirectorFiveActsAndSaveV2AntiRollback();
+    testPlayAssetDeliveryTextureCompressionPacksFromDisk();
 
-    std::printf("[Ryokuen Phase 3 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 4 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
