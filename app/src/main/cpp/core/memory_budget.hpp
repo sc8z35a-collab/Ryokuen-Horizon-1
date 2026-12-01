@@ -1,0 +1,101 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+
+namespace ryokuen::core {
+
+enum class MemoryCategory : uint8_t {
+    Geometry = 0,
+    Textures = 1,
+    RenderTargets = 2,
+    StreamingCache = 3,
+    GameplayEcs = 4,
+    Count = 5
+};
+
+enum class TrimLevel : uint8_t {
+    None = 0,
+    Moderate = 1,   // TRIM_MEMORY_RUNNING_MODERATE / UI_HIDDEN
+    Low = 2,        // TRIM_MEMORY_RUNNING_LOW / BACKGROUND
+    Critical = 3    // TRIM_MEMORY_RUNNING_CRITICAL / COMPLETE
+};
+
+struct TrimAction {
+    bool evictStreamingCache{false};
+    bool dropNonVisibleCells{false};
+    int32_t textureMipBiasDelta{0};
+    float renderScaleCap{1.0f};
+};
+
+// Enforces hard RAM/VRAM caps for Android 17 App Memory Limits & HyperOS LMK resilience.
+class MemoryBudgetManager {
+public:
+    // Default Phase 1 hard cap: 768 MiB; dynamically bounded by <=45% of device RAM.
+    explicit MemoryBudgetManager(uint64_t totalDeviceRamBytes, uint64_t appHardCapBytes = 768ULL * 1024ULL * 1024ULL) noexcept {
+        const uint64_t ratioCap = (totalDeviceRamBytes * 45ULL) / 100ULL;
+        hardCapBytes_ = (ratioCap > 0ULL) ? std::min(appHardCapBytes, ratioCap) : appHardCapBytes;
+        usageBytes_.fill(0ULL);
+    }
+
+    [[nodiscard]] uint64_t hardCapBytes() const noexcept { return hardCapBytes_; }
+
+    [[nodiscard]] uint64_t totalUsedBytes() const noexcept {
+        uint64_t sum = 0ULL;
+        for (uint64_t v : usageBytes_) {
+            sum += v;
+        }
+        return sum;
+    }
+
+    [[nodiscard]] uint64_t categoryBytes(MemoryCategory cat) const noexcept {
+        return usageBytes_[static_cast<size_t>(cat)];
+    }
+
+    bool tryAllocate(MemoryCategory cat, uint64_t bytes) noexcept {
+        const uint64_t used = totalUsedBytes();
+        if (bytes > hardCapBytes_ || used > (hardCapBytes_ - bytes)) {
+            return false;
+        }
+        usageBytes_[static_cast<size_t>(cat)] += bytes;
+        return true;
+    }
+
+    void release(MemoryCategory cat, uint64_t bytes) noexcept {
+        auto& slot = usageBytes_[static_cast<size_t>(cat)];
+        slot = (bytes >= slot) ? 0ULL : (slot - bytes);
+    }
+
+    [[nodiscard]] float utilizationRatio() const noexcept {
+        if (hardCapBytes_ == 0ULL) return 1.0f;
+        return static_cast<float>(static_cast<double>(totalUsedBytes()) / static_cast<double>(hardCapBytes_));
+    }
+
+    [[nodiscard]] TrimAction evaluateTrim(TrimLevel level) const noexcept {
+        TrimAction act{};
+        const float util = utilizationRatio();
+        if (level == TrimLevel::Critical || util >= 0.92f) {
+            act.evictStreamingCache = true;
+            act.dropNonVisibleCells = true;
+            act.textureMipBiasDelta = 2;
+            act.renderScaleCap = 0.72f;
+        } else if (level == TrimLevel::Low || util >= 0.80f) {
+            act.evictStreamingCache = true;
+            act.dropNonVisibleCells = true;
+            act.textureMipBiasDelta = 1;
+            act.renderScaleCap = 0.85f;
+        } else if (level == TrimLevel::Moderate || util >= 0.68f) {
+            act.evictStreamingCache = true;
+            act.textureMipBiasDelta = 0;
+            act.renderScaleCap = 0.92f;
+        }
+        return act;
+    }
+
+private:
+    uint64_t hardCapBytes_{0ULL};
+    std::array<uint64_t, static_cast<size_t>(MemoryCategory::Count)> usageBytes_{};
+};
+
+} // namespace ryokuen::core

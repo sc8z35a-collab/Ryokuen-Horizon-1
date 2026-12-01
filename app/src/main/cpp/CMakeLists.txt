@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(ryokuen_engine LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Core platform-independent engine library (shared by Android APK and Host ASan/UBSan tests)
+add_library(ryokuen_core STATIC
+    world/city_generator.cpp
+    world/first_person_controller.cpp
+    graphics/vulkan_probe.cpp
+)
+
+target_include_directories(ryokuen_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ryokuen_core PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
+    -fno-rtti
+    -fstack-protector-strong
+)
+
+if(ANDROID)
+    add_library(ryokuen_engine SHARED
+        graphics/vulkan_renderer.cpp
+        platform/android_bridge.cpp
+    )
+
+    target_link_libraries(ryokuen_engine PRIVATE
+        ryokuen_core
+        android
+        log
+        vulkan
+    )
+
+    # Hardening + 16 KB page size ELF / GNU_RELRO alignment (Google Play requirement)
+    target_compile_definitions(ryokuen_engine PRIVATE
+        VK_USE_PLATFORM_ANDROID_KHR
+        _FORTIFY_SOURCE=2
+    )
+    target_compile_options(ryokuen_engine PRIVATE
+        -Wall -Wextra -Wpedantic
+        -fstack-protector-strong
+        -fvisibility=hidden
+    )
+    target_link_options(ryokuen_engine PRIVATE
+        -Wl,-z,relro
+        -Wl,-z,now
+        -Wl,-z,noexecstack
+        -Wl,-z,max-page-size=16384
+    )
+endif()

@@ -1,0 +1,82 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0802",
+  "version": 2,
+  "metadata": {
+    "timestamp": "2026-12-01T13:30:00Z",
+    "component": {
+      "type": "application",
+      "name": "Ryokuen-Horizon",
+      "version": "0.1.0-phase1",
+      "description": "First-person open-world 3D game engine & vertical slice targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline). Zero third-party runtime libraries."
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "android-ndk-r30-lts",
+      "version": "30.0.16248370",
+      "scope": "excluded",
+      "description": "Android Native Development Kit r30 LTS (build-time toolchain; 16KB page size ELF/RELRO alignment)",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }],
+      "externalReferences": [{ "type": "website", "url": "https://developer.android.com/ndk/downloads" }]
+    },
+    {
+      "type": "library",
+      "name": "com.android.tools.build:gradle",
+      "version": "8.13.2",
+      "scope": "excluded",
+      "description": "Android Gradle Plugin (build-time only; Android 16 API 36 & 16KB uncompressed zip alignment)",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }],
+      "externalReferences": [{ "type": "website", "url": "https://developer.android.com/build/releases/agp-8-13-0-release-notes" }]
+    },
+    {
+      "type": "application",
+      "name": "gradle",
+      "version": "8.13",
+      "scope": "excluded",
+      "description": "Gradle build system wrapper (build-time only)",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    },
+    {
+      "type": "library",
+      "name": "vulkan-headers-ndk",
+      "version": "1.3-ndk-r30",
+      "scope": "required",
+      "description": "Khronos Vulkan C API headers provided by Android NDK r30 and linked dynamically against system libvulkan.so",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    },
+    {
+      "type": "application",
+      "name": "glslang-tools",
+      "version": "15.1.0-2~ubuntu0.24.04.2",
+      "scope": "excluded",
+      "description": "Offline build-time GLSL->SPIR-V 1.6 compiler; never linked or shipped in APK",
+      "licenses": [{ "license": { "id": "BSD-3-Clause" } }]
+    },
+    {
+      "type": "application",
+      "name": "spirv-tools",
+      "version": "2025.1~rc1-1~ubuntu0.24.04.2",
+      "scope": "excluded",
+      "description": "Offline build-time SPIR-V validator (spirv-val); never shipped in APK",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    }
+  ],
+  "vulnerabilities": [
+    {
+      "id": "CVE-2025-3010",
+      "source": {
+        "name": "GitHub/KhronosGroup/glslang",
+        "url": "https://github.com/KhronosGroup/glslang/issues/3903"
+      },
+      "description": "Historical NULL pointer dereference in glslang::TIntermediate::isConversionAllowed.",
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_reachable",
+        "detail": "glslang is strictly an offline build-time tool operating on trusted repository shaders and is excluded from the runtime APK."
+      }
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+# Build artifacts & local caches
+build/
+app/build/
+.gradle/
+.cxx/
+local.properties
+*.iml
+.idea/
+app/src/main/assets/shaders/*.spv

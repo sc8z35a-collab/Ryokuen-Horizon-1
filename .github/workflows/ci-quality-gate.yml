@@ -1,0 +1,39 @@
+name: Ryokuen Horizon Quality Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  full-5-gate-verification:
+    name: SPIR-V 1.6 + C++20 ASan/UBSan + clang-tidy + APK (16KB ELF/Zip)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Clang 18, Sanitizer runtime, and SPIR-V tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 clang-tidy-18 libclang-rt-18-dev cmake ninja-build \
+            glslang-tools spirv-tools
+
+      - name: Install Android SDK 36, Build-Tools 36.0.0, and NDK r30 LTS
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370"
+
+      - name: Run All 5 Quality Gates
+        run: ./scripts/verify_all.sh

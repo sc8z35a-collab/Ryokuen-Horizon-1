@@ -1,0 +1,73 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct ClusterBounds {
+    vec4 sphereCenterRadius; // xyz=center, w=radius
+    uint indexCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint lodMaxDistancePacked; // floatBitsToUint(maxVisibleDist)
+};
+
+struct DrawIndexedIndirectCmd {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0) uniform CullUniforms {
+    vec4 frustumPlanes[6];
+    vec4 cameraPosLodBias; // xyz=cameraPos, w=lodDistanceScale
+    uint clusterCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} uCull;
+
+layout(std430, set = 0, binding = 1) readonly buffer ClusterBuffer {
+    ClusterBounds clusters[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer IndirectCommandBuffer {
+    DrawIndexedIndirectCmd commands[];
+};
+
+layout(std430, set = 0, binding = 3) buffer DrawCountBuffer {
+    uint visibleCount;
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uCull.clusterCount) {
+        return;
+    }
+
+    ClusterBounds b = clusters[idx];
+    vec3 center = b.sphereCenterRadius.xyz;
+    float radius = b.sphereCenterRadius.w;
+
+    // Distance LOD cull scaled by thermal governor bias
+    float maxDist = uintBitsToFloat(b.lodMaxDistancePacked) * uCull.cameraPosLodBias.w;
+    vec3 toCenter = center - uCull.cameraPosLodBias.xyz;
+    if (dot(toCenter, toCenter) > (maxDist + radius) * (maxDist + radius)) {
+        return;
+    }
+
+    // 6-plane frustum culling
+    for (int p = 0; p < 6; ++p) {
+        vec4 plane = uCull.frustumPlanes[p];
+        if (dot(plane.xyz, center) + plane.w < -radius) {
+            return;
+        }
+    }
+
+    uint dst = atomicAdd(visibleCount, 1u);
+    commands[dst].indexCount = b.indexCount;
+    commands[dst].instanceCount = 1u;
+    commands[dst].firstIndex = b.firstIndex;
+    commands[dst].vertexOffset = b.vertexOffset;
+    commands[dst].firstInstance = idx;
+}

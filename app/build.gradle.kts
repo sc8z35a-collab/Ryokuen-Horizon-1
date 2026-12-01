@@ -1,0 +1,83 @@
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "com.ryokuen.horizon"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
+    ndkVersion = "30.0.16248370"
+
+    defaultConfig {
+        applicationId = "com.ryokuen.horizon"
+        // Targeting Android 16-17+ flagship baseline (POCO F7 / HyperOS 3+)
+        minSdk = 35
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1.0-phase1"
+
+        ndk {
+            // 64-bit ARMv8 only (16 KB page size & modern Vulkan 1.3 baseline)
+            abiFilters += "arm64-v8a"
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++20", "-O2")
+                arguments += listOf(
+                    "-DANDROID_STL=c++_static",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                )
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            isDebuggable = true
+            isMinifyEnabled = false
+        }
+        release {
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            ndk {
+                debugSymbolLevel = "NONE"
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Required for uncompressed 16 KB zip-aligned .so loading on Android 15/16/17+
+            useLegacyPackaging = false
+        }
+        resources {
+            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}
+
+dependencies {
+    // Zero runtime third-party Java/AndroidX dependencies in Phase 1 to minimize supply-chain attack surface.
+}
