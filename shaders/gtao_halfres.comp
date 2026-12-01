@@ -1,0 +1,118 @@
+#version 460
+
+// Half-resolution Ground-Truth Ambient Occlusion (GTAO) compute shader
+// Optimized for Adreno TBDR bandwidth with 2-slice horizon angle integration
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform GtaoParams {
+    mat4 proj;
+    mat4 invProj;
+    vec4 resolutionParams; // xy=halfSize, zw=invHalfSize
+    vec4 gtaoSettings;     // x=radiusMeters, y=falloffRange, z=power, w=frameJitter
+} uGtao;
+
+layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
+layout(set = 0, binding = 2) uniform sampler2D uNormalTex;
+layout(set = 0, binding = 3, r8) uniform writeonly image2D uAoOut;
+
+const float PI = 3.14159265359;
+
+float interleavedGradientNoise(vec2 pixel) {
+    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+    return fract(magic.z * fract(dot(pixel, magic.xy)));
+}
+
+vec3 reconstructViewPos(vec2 uv, float depth) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 v = uGtao.invProj * vec4(ndc, depth, 1.0);
+    return v.xyz / max(v.w, 1e-5);
+}
+
+vec3 octDecode(vec2 f) {
+    f = f * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uint(uGtao.resolutionParams.x) || gid.y >= uint(uGtao.resolutionParams.y)) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) * uGtao.resolutionParams.zw;
+    float centerDepth = textureLod(uDepthTex, uv, 0.0).r;
+    if (centerDepth <= 1e-6) {
+        imageStore(uAoOut, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 viewPos = reconstructViewPos(uv, centerDepth);
+    vec3 viewDir = normalize(-viewPos);
+    vec3 viewNormal = octDecode(textureLod(uNormalTex, uv, 0.0).rg);
+
+    float noise = interleavedGradientNoise(vec2(gid) + vec2(uGtao.gtaoSettings.w * 7.0));
+    float radiusMeters = max(uGtao.gtaoSettings.x, 0.35);
+    float screenRadius = clamp(radiusMeters / max(-viewPos.z, 0.25) * uGtao.resolutionParams.y * 0.45, 3.0, 48.0);
+
+    float visibility = 0.0;
+    const int kSliceCount = 2;
+    const int kStepsPerSide = 3;
+
+    for (int s = 0; s < kSliceCount; ++s) {
+        float phi = (float(s) + noise) * (PI / float(kSliceCount));
+        vec2 omega = vec2(cos(phi), sin(phi));
+        vec3 sliceDir = vec3(omega, 0.0);
+        vec3 orthoDir = sliceDir - dot(sliceDir, viewDir) * viewDir;
+        vec3 axis = normalize(cross(viewDir, orthoDir) + vec3(1e-5));
+        vec3 projNormal = viewNormal - axis * dot(viewNormal, axis);
+        float projLen = max(length(projNormal), 1e-4);
+        float cosGamma = clamp(dot(projNormal, viewDir) / projLen, -1.0, 1.0);
+        float gamma = sign(dot(orthoDir, projNormal)) * acos(cosGamma);
+
+        float maxH1 = -1.0;
+        float maxH2 = -1.0;
+
+        for (int stepIdx = 1; stepIdx <= kStepsPerSide; ++stepIdx) {
+            float frac = (float(stepIdx) - 0.5 + noise * 0.5) / float(kStepsPerSide);
+            vec2 offsetUv = omega * (frac * screenRadius) * uGtao.resolutionParams.zw;
+
+            // Positive direction
+            vec2 uv1 = clamp(uv + offsetUv, vec2(0.001), vec2(0.999));
+            float d1 = textureLod(uDepthTex, uv1, 0.0).r;
+            if (d1 > 1e-6) {
+                vec3 hVec = reconstructViewPos(uv1, d1) - viewPos;
+                float hLen = length(hVec);
+                float falloff = clamp(1.0 - (hLen * hLen) / (radiusMeters * radiusMeters), 0.0, 1.0);
+                float cosH = dot(hVec / max(hLen, 1e-4), viewDir);
+                maxH1 = max(maxH1, mix(-1.0, cosH, falloff));
+            }
+
+            // Negative direction
+            vec2 uv2 = clamp(uv - offsetUv, vec2(0.001), vec2(0.999));
+            float d2 = textureLod(uDepthTex, uv2, 0.0).r;
+            if (d2 > 1e-6) {
+                vec3 hVec = reconstructViewPos(uv2, d2) - viewPos;
+                float hLen = length(hVec);
+                float falloff = clamp(1.0 - (hLen * hLen) / (radiusMeters * radiusMeters), 0.0, 1.0);
+                float cosH = dot(hVec / max(hLen, 1e-4), viewDir);
+                maxH2 = max(maxH2, mix(-1.0, cosH, falloff));
+            }
+        }
+
+        float h1 = gamma + max(-acos(clamp(maxH1, -1.0, 1.0)) - gamma, -PI * 0.5);
+        float h2 = gamma + min(acos(clamp(maxH2, -1.0, 1.0)) - gamma, PI * 0.5);
+
+        float int1 = -cos(2.0 * h1 - gamma) + cosGamma + 2.0 * h1 * sin(gamma);
+        float int2 = -cos(2.0 * h2 - gamma) + cosGamma + 2.0 * h2 * sin(gamma);
+        visibility += projLen * 0.25 * (int1 + int2);
+    }
+
+    float ao = clamp(visibility / float(kSliceCount), 0.0, 1.0);
+    ao = pow(ao, max(uGtao.gtaoSettings.z, 0.5));
+    imageStore(uAoOut, ivec2(gid), vec4(ao, 0.0, 0.0, 0.0));
+}

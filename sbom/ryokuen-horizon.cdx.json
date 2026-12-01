@@ -1,50 +1,66 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0802",
-  "version": 2,
+  "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0803",
+  "version": 3,
   "metadata": {
-    "timestamp": "2026-12-01T13:30:00Z",
+    "timestamp": "2026-12-01T13:55:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.1.0-phase1",
-      "description": "First-person open-world 3D game engine & vertical slice targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline). Zero third-party runtime libraries."
+      "version": "0.2.0-phase2",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with 4-cascade CSM, 3D Interior Mapping, Qualcomm SGSR 2.0, MIT tinygltf v3, 4-wheel Pacejka physics, crowd AI, and AAudio 3D spatial sound."
     }
   },
   "components": [
     {
       "type": "library",
+      "name": "syoyo/tinygltf",
+      "version": "v3-commit-1a86212a13e5e863d7ce72f88c3dc2987351c492",
+      "scope": "required",
+      "description": "MIT C11 memory-only glTF 2.0/GLB loader (FS & stb_image disabled; Lean 4 verified GLB framing). Files pinned in third_party/tinygltf_v3/.",
+      "licenses": [{ "license": { "id": "MIT" } }],
+      "hashes": [
+        { "alg": "SHA-256", "content": "ffb21bc72e11371b30f53a7fe51279be0e6febd3893099758c98b15760ad10f0" }
+      ],
+      "externalReferences": [{ "type": "vcs", "url": "https://github.com/syoyo/tinygltf" }]
+    },
+    {
+      "type": "library",
+      "name": "SnapdragonGameStudios/snapdragon-gsr",
+      "version": "2.0.0-commit-d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e",
+      "scope": "required",
+      "description": "Qualcomm Snapdragon Game Super Resolution 2.0 (BSD-3-Clause) temporal upscaling compute shaders ported to Vulkan 1.3 GLSL 460.",
+      "licenses": [{ "license": { "id": "BSD-3-Clause" } }],
+      "hashes": [
+        { "alg": "SHA-256", "content": "168b415d231cd9a6a1542c0c9894ac4efb621ec19505f95c7f71751def7e6253" }
+      ],
+      "externalReferences": [{ "type": "vcs", "url": "https://github.com/SnapdragonGameStudios/snapdragon-gsr" }]
+    },
+    {
+      "type": "library",
       "name": "android-ndk-r30-lts",
       "version": "30.0.16248370",
       "scope": "excluded",
-      "description": "Android Native Development Kit r30 LTS (build-time toolchain; 16KB page size ELF/RELRO alignment)",
+      "description": "Android Native Development Kit r30 LTS (Vulkan 1.3, AAudio, ADPF Thermal NDK headers; 16KB ELF/RELRO alignment)",
       "licenses": [{ "license": { "id": "Apache-2.0" } }],
       "externalReferences": [{ "type": "website", "url": "https://developer.android.com/ndk/downloads" }]
+    },
+    {
+      "type": "library",
+      "name": "google/oboe",
+      "version": "1.11.2-commit-a36d098e379bf09ed1d36611da76706a1e6dc43c",
+      "scope": "optional",
+      "description": "Evaluated optional Android audio wrapper (Apache-2.0). Phase 2 targets minSdk 35 and links system libaaudio.so directly to avoid legacy OpenSL ES code and callback overhead.",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }],
+      "externalReferences": [{ "type": "vcs", "url": "https://github.com/google/oboe" }]
     },
     {
       "type": "library",
       "name": "com.android.tools.build:gradle",
       "version": "8.13.2",
       "scope": "excluded",
-      "description": "Android Gradle Plugin (build-time only; Android 16 API 36 & 16KB uncompressed zip alignment)",
-      "licenses": [{ "license": { "id": "Apache-2.0" } }],
-      "externalReferences": [{ "type": "website", "url": "https://developer.android.com/build/releases/agp-8-13-0-release-notes" }]
-    },
-    {
-      "type": "application",
-      "name": "gradle",
-      "version": "8.13",
-      "scope": "excluded",
-      "description": "Gradle build system wrapper (build-time only)",
-      "licenses": [{ "license": { "id": "Apache-2.0" } }]
-    },
-    {
-      "type": "library",
-      "name": "vulkan-headers-ndk",
-      "version": "1.3-ndk-r30",
-      "scope": "required",
-      "description": "Khronos Vulkan C API headers provided by Android NDK r30 and linked dynamically against system libvulkan.so",
+      "description": "Android Gradle Plugin (Android Studio coexistence; Direct SDK script is primary offline CI path)",
       "licenses": [{ "license": { "id": "Apache-2.0" } }]
     },
     {
@@ -52,7 +68,7 @@
       "name": "glslang-tools",
       "version": "15.1.0-2~ubuntu0.24.04.2",
       "scope": "excluded",
-      "description": "Offline build-time GLSL->SPIR-V 1.6 compiler; never linked or shipped in APK",
+      "description": "Offline build-time GLSL->SPIR-V 1.6 compiler; excluded from APK runtime",
       "licenses": [{ "license": { "id": "BSD-3-Clause" } }]
     },
     {
@@ -60,7 +76,7 @@
       "name": "spirv-tools",
       "version": "2025.1~rc1-1~ubuntu0.24.04.2",
       "scope": "excluded",
-      "description": "Offline build-time SPIR-V validator (spirv-val); never shipped in APK",
+      "description": "Offline build-time SPIR-V validator (spirv-val); excluded from APK runtime",
       "licenses": [{ "license": { "id": "Apache-2.0" } }]
     }
   ],
@@ -75,7 +91,7 @@
       "analysis": {
         "state": "not_affected",
         "justification": "code_not_reachable",
-        "detail": "glslang is strictly an offline build-time tool operating on trusted repository shaders and is excluded from the runtime APK."
+        "detail": "glslang is strictly an offline build-time tool operating on trusted repository shaders and is never linked into the APK runtime."
       }
     }
   ]

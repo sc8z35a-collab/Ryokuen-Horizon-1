@@ -1,0 +1,188 @@
+#include "crowd_traffic_ai.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ryokuen::world {
+
+void CrowdTrafficSimulation::initialize(uint32_t pedestrianCount, uint32_t trafficCarCount) {
+    pedestrians_.clear();
+    traffic_.clear();
+    sidewalkWaypoints_ = {
+        {-10.5f, 0.24f,  60.0f},
+        {-10.5f, 0.24f, -20.0f},
+        { 10.5f, 0.24f, -20.0f},
+        { 10.5f, 0.24f,  60.0f},
+        { 10.5f, 0.24f, -90.0f},
+        {-10.5f, 0.24f, -90.0f}
+    };
+
+    const uint32_t clampedPeds = std::min(pedestrianCount, 128U);
+    pedestrians_.reserve(clampedPeds);
+    for (uint32_t i = 0U; i < clampedPeds; ++i) {
+        PedestrianAgent a{};
+        a.id = i + 1U;
+        const float side = (i % 2U == 0U) ? -10.5f : 10.5f;
+        const float zPos = -85.0f + static_cast<float>(i) * (150.0f / static_cast<float>(std::max(clampedPeds, 1U)));
+        a.position = {side + ((i % 3U == 0U) ? -0.8f : 0.8f), 0.24f, zPos};
+        a.waypointIndex = (i % static_cast<uint32_t>(sidewalkWaypoints_.size()));
+        a.speedMultiplier = 0.85f + 0.30f * static_cast<float>(i % 5U) / 4.0f;
+        pedestrians_.push_back(a);
+    }
+
+    const uint32_t clampedCars = std::min(trafficCarCount, 32U);
+    traffic_.reserve(clampedCars);
+    for (uint32_t i = 0U; i < clampedCars; ++i) {
+        TrafficVehicleAgent c{};
+        c.id = 1000U + i;
+        c.laneIndex = i % 2U; // 0 = northbound (-Z, x=-3.6), 1 = southbound (+Z, x=+3.6)
+        c.position = {c.laneIndex == 0U ? -3.6f : 3.6f, 0.0f, -110.0f + static_cast<float>(i) * 28.0f};
+        c.headingRad = (c.laneIndex == 0U) ? 0.0f : math::kPi;
+        c.speedMs = 11.5f;
+        traffic_.push_back(c);
+    }
+}
+
+void CrowdTrafficSimulation::step(float dtSeconds,
+                                  uint32_t frameIndex,
+                                  const math::Vec3& playerPos,
+                                  float rainWetness) {
+    const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
+    lastUpdatedCount_ = 0U;
+
+    // 1. Update intersection traffic signal cycle (at Z = -20 crosswalk)
+    signalTimer_ += dt;
+    if (signalPhase_ == TrafficSignalPhase::NorthSouthGreen && signalTimer_ >= 18.0f) {
+        signalPhase_ = TrafficSignalPhase::NorthSouthYellow;
+        signalTimer_ = 0.0f;
+    } else if (signalPhase_ == TrafficSignalPhase::NorthSouthYellow && signalTimer_ >= 3.0f) {
+        signalPhase_ = TrafficSignalPhase::EastWestGreen;
+        signalTimer_ = 0.0f;
+    } else if (signalPhase_ == TrafficSignalPhase::EastWestGreen && signalTimer_ >= 14.0f) {
+        signalPhase_ = TrafficSignalPhase::EastWestYellow;
+        signalTimer_ = 0.0f;
+    } else if (signalPhase_ == TrafficSignalPhase::EastWestYellow && signalTimer_ >= 3.0f) {
+        signalPhase_ = TrafficSignalPhase::NorthSouthGreen;
+        signalTimer_ = 0.0f;
+    }
+
+    // 2. Rebuild O(1) spatial hash grid (cell size = 4m)
+    constexpr float kInvCellSize = 0.25f;
+    spatialHash_.clear();
+    for (uint32_t i = 0U; i < static_cast<uint32_t>(pedestrians_.size()); ++i) {
+        const auto& p = pedestrians_[i].position;
+        const int32_t cx = static_cast<int32_t>(std::floor(p.x * kInvCellSize));
+        const int32_t cz = static_cast<int32_t>(std::floor(p.z * kInvCellSize));
+        spatialHash_[hashCell(cx, cz)].push_back(i);
+    }
+
+    const bool isRaining = (rainWetness >= 0.35f);
+    const bool crosswalkOpen = (signalPhase_ == TrafficSignalPhase::EastWestGreen);
+
+    // 3. Update pedestrians with 3-tier distance LOD scheduling (30Hz / 10Hz / 2Hz)
+    for (uint32_t i = 0U; i < static_cast<uint32_t>(pedestrians_.size()); ++i) {
+        auto& ped = pedestrians_[i];
+        const float distToPlayer = math::length(ped.position - playerPos);
+
+        uint32_t interval = 1U;
+        if (distToPlayer < 45.0f) {
+            ped.updateTier = 0U;
+            interval = 1U;  // 30Hz near
+        } else if (distToPlayer < 105.0f) {
+            ped.updateTier = 1U;
+            interval = 3U;  // 10Hz mid
+        } else {
+            ped.updateTier = 2U;
+            interval = 15U; // 2Hz far
+        }
+
+        if (((frameIndex + i) % interval) != 0U) {
+            continue;
+        }
+        ++lastUpdatedCount_;
+
+        const float stepDt = dt * static_cast<float>(interval);
+        ped.holdingUmbrella = isRaining;
+
+        const math::Vec3 target = sidewalkWaypoints_[ped.waypointIndex];
+        math::Vec3 toTarget = target - ped.position;
+        toTarget.y = 0.0f;
+        const float targetDist = math::length(toTarget);
+        if (targetDist < 1.8f) {
+            uint32_t nextWp = (ped.waypointIndex + 1U) % static_cast<uint32_t>(sidewalkWaypoints_.size());
+            // Wait at crosswalk if crossing X across main avenue on red signal
+            const bool crossingAvenue = (ped.waypointIndex == 1U && nextWp == 2U);
+            if (!crossingAvenue || crosswalkOpen) {
+                ped.waypointIndex = nextWp;
+            }
+        }
+
+        math::Vec3 desiredDir = (targetDist > 0.1f) ? (toTarget * (1.0f / targetDist)) : math::Vec3{0.0f, 0.0f, -1.0f};
+
+        // Spatial-hash local crowd separation + player avoidance
+        math::Vec3 sepForce{0.0f, 0.0f, 0.0f};
+        const int32_t cx = static_cast<int32_t>(std::floor(ped.position.x * kInvCellSize));
+        const int32_t cz = static_cast<int32_t>(std::floor(ped.position.z * kInvCellSize));
+        for (int32_t dz = -1; dz <= 1; ++dz) {
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                auto it = spatialHash_.find(hashCell(cx + dx, cz + dz));
+                if (it == spatialHash_.end()) continue;
+                for (uint32_t otherIdx : it->second) {
+                    if (otherIdx == i) continue;
+                    math::Vec3 diff = ped.position - pedestrians_[otherIdx].position;
+                    diff.y = 0.0f;
+                    const float d = math::length(diff);
+                    if (d > 1e-4f && d < 1.4f) {
+                        sepForce = sepForce + diff * ((1.4f - d) / d);
+                    }
+                }
+            }
+        }
+
+        math::Vec3 awayFromPlayer = ped.position - playerPos;
+        awayFromPlayer.y = 0.0f;
+        const float pd = math::length(awayFromPlayer);
+        if (pd > 1e-4f && pd < 2.2f) {
+            sepForce = sepForce + awayFromPlayer * (2.5f * (2.2f - pd) / pd);
+        }
+
+        const math::Vec3 steerDir = math::normalize(desiredDir + sepForce * 0.8f);
+        // Pedestrians walk noticeably faster during rain squalls
+        const float baseSpeed = (isRaining ? 2.05f : 1.35f) * ped.speedMultiplier;
+        ped.velocity = steerDir * baseSpeed;
+        ped.position = ped.position + ped.velocity * stepDt;
+        ped.headingRad = std::atan2(steerDir.x, -steerDir.z);
+    }
+
+    // 4. Update lane traffic vehicles obeying signal + headway spacing
+    const bool nsCanGo = (signalPhase_ == TrafficSignalPhase::NorthSouthGreen);
+    for (size_t i = 0; i < traffic_.size(); ++i) {
+        auto& car = traffic_[i];
+        const float dirZ = (car.laneIndex == 0U) ? -1.0f : 1.0f;
+        const float stopLineZ = (car.laneIndex == 0U) ? -14.0f : -26.0f;
+        const float distToStop = (stopLineZ - car.position.z) * dirZ;
+        const bool mustStopForLight = (!nsCanGo && distToStop > 0.0f && distToStop < 11.0f);
+
+        bool blockedAhead = false;
+        for (size_t j = 0; j < traffic_.size(); ++j) {
+            if (i == j || traffic_[j].laneIndex != car.laneIndex) continue;
+            const float gap = (traffic_[j].position.z - car.position.z) * dirZ;
+            if (gap > 0.0f && gap < 10.5f) {
+                blockedAhead = true;
+                break;
+            }
+        }
+
+        const float targetSpeed = (mustStopForLight || blockedAhead) ? 0.0f : (13.0f - rainWetness * 3.0f);
+        car.stoppedAtSignal = mustStopForLight;
+        car.speedMs += (targetSpeed - car.speedMs) * std::min(dt * 3.5f, 1.0f);
+        car.position.z += dirZ * car.speedMs * dt;
+
+        // Loop smoothly around 300m vertical slice corridor
+        if (car.position.z < -145.0f) car.position.z = 145.0f;
+        if (car.position.z > 145.0f) car.position.z = -145.0f;
+        ++lastUpdatedCount_;
+    }
+}
+
+} // namespace ryokuen::world

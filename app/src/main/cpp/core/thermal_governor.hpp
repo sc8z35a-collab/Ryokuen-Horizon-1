@@ -9,8 +9,19 @@ namespace ryokuen::core {
 enum class ThermalTier : uint8_t {
     Nominal = 0,   // Full Ultra quality (headroom < 0.85)
     Light = 1,     // Slight proactive DRS / GI cadence reduction (0.85..0.94)
-    Moderate = 2,  // Aggressive DRS & shadow distance reduction (0.95..0.99)
-    Severe = 3     // Minimum sustainable budget to dissipate heat (>= 1.0)
+    Moderate = 2,  // Aggressive DRS, CSM range trim, & Thermal-Adaptive coastal mist (0.95..0.99)
+    Severe = 3     // Minimum sustainable budget + dense storm fog concealing far cull (>= 1.0)
+};
+
+// Narrative Thermal-Adaptive Atmosphere directive:
+// Translates thermal pressure smoothly into coastal sea-fog & squall transitions so reduced
+// draw distances remain diegetic and visually cohesive instead of abrupt pop-in.
+struct ThermalAtmosphereDirective {
+    float fogDensityFloor{0.0014f};
+    float rainIntensityFloor{0.0f};
+    float farVisibilityMeters{900.0f};
+    bool enableSgsr2Compute{true};
+    bool enableCsmShadows{true};
 };
 
 struct QualityControlState {
@@ -22,10 +33,11 @@ struct QualityControlState {
     bool allowOptionalRayQuery{true};
     float lastValidHeadroom{0.0f};
     bool thermalApiSupported{true};
+    ThermalAtmosphereDirective atmosphere{};
 };
 
 // ADPF Thermal Governor adhering strictly to Android Thermal API constraints:
-// - Polls at most once per >= 10.0 seconds on a single thread (avoids NaN rate limit).
+// - Polls at most once per >= 10.5 seconds on a single thread (avoids NaN rate limit).
 // - Uses getThermalHeadroom heuristics (0.85 / 0.95 / 1.0) with hysteresis to avoid oscillation.
 class ThermalGovernor {
 public:
@@ -34,6 +46,7 @@ public:
     explicit ThermalGovernor(uint32_t userPreferredFps = 30U) noexcept {
         preferredFps_ = (userPreferredFps == 60U) ? 60U : 30U;
         state_.targetFps = preferredFps_;
+        recomputeControls();
     }
 
     void setUserPreferredFps(uint32_t fps) noexcept {
@@ -41,7 +54,6 @@ public:
         recomputeControls();
     }
 
-    // Returns true if enough time has elapsed to safely query AThermal_getThermalHeadroom()
     [[nodiscard]] bool shouldPoll(double nowSeconds) const noexcept {
         if (!state_.thermalApiSupported) {
             return false;
@@ -52,14 +64,12 @@ public:
         return (nowSeconds - lastPollSeconds_) >= kMinPollIntervalSeconds;
     }
 
-    // Ingests a thermal headroom sample (and optional platform thermalStatus int: 0=NONE..6=SHUTDOWN)
     void ingestSample(double nowSeconds, float thermalHeadroom, int32_t platformThermalStatus = 0) noexcept {
         lastPollSeconds_ = nowSeconds;
 
         if (!hasPolledOnce_) {
             hasPolledOnce_ = true;
             if (std::isnan(thermalHeadroom) || thermalHeadroom <= 0.0f) {
-                // Per Android ADPF docs: initial 0 or NaN indicates unsupported API
                 state_.thermalApiSupported = false;
                 state_.lastValidHeadroom = 0.0f;
                 recomputeControls();
@@ -68,7 +78,6 @@ public:
         }
 
         if (std::isnan(thermalHeadroom) || thermalHeadroom < 0.0f) {
-            // Ignore transient invalid samples without corrupting state
             return;
         }
 
@@ -89,7 +98,6 @@ public:
                 desired = ThermalTier::Moderate;
             }
         } else {
-            // Below 0.85 and platformStatus == NONE: step down gradually with hysteresis margins
             if (state_.tier == ThermalTier::Severe && thermalHeadroom < 0.88f) {
                 desired = ThermalTier::Moderate;
             } else if (state_.tier == ThermalTier::Moderate && thermalHeadroom < 0.82f) {
@@ -109,25 +117,28 @@ private:
     void recomputeControls() noexcept {
         switch (state_.tier) {
             case ThermalTier::Nominal:
-                state_.drsScale = (preferredFps_ == 60U) ? 0.85f : 1.00f;
+                state_.drsScale = (preferredFps_ == 60U) ? 0.78f : 0.85f; // SGSR 2.0 sweet spot -> 1.5K output
                 state_.lodDistanceScale = 1.00f;
                 state_.maxDynamicLights = 32U;
                 state_.targetFps = preferredFps_;
                 state_.allowOptionalRayQuery = true;
+                state_.atmosphere = {0.0014f, 0.0f, 900.0f, true, true};
                 break;
             case ThermalTier::Light:
-                state_.drsScale = (preferredFps_ == 60U) ? 0.78f : 0.88f;
+                state_.drsScale = (preferredFps_ == 60U) ? 0.72f : 0.78f;
                 state_.lodDistanceScale = 0.88f;
                 state_.maxDynamicLights = 24U;
                 state_.targetFps = preferredFps_;
                 state_.allowOptionalRayQuery = false;
+                state_.atmosphere = {0.0032f, 0.20f, 620.0f, true, true};
                 break;
             case ThermalTier::Moderate:
-                state_.drsScale = 0.75f;
+                state_.drsScale = 0.70f;
                 state_.lodDistanceScale = 0.72f;
                 state_.maxDynamicLights = 16U;
                 state_.targetFps = 30U;
                 state_.allowOptionalRayQuery = false;
+                state_.atmosphere = {0.0075f, 0.55f, 360.0f, true, true};
                 break;
             case ThermalTier::Severe:
                 state_.drsScale = 0.62f;
@@ -135,6 +146,7 @@ private:
                 state_.maxDynamicLights = 8U;
                 state_.targetFps = 30U;
                 state_.allowOptionalRayQuery = false;
+                state_.atmosphere = {0.0145f, 0.85f, 210.0f, true, false};
                 break;
         }
     }

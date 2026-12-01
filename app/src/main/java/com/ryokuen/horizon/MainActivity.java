@@ -26,14 +26,14 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.ryokuen.horizon.haptics.HapticsEngine;
 import com.ryokuen.horizon.security.KeystoreSaveVault;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity.
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 2).
  * - Zero external network permissions (offline-first).
- * - Adaptive layout compatible with Android 16/17 mandatory large-screen resizability.
- * - Touch dual-zone virtual stick + Gyroscope aim + USB/Bluetooth GameController input.
- * - Native-resolution HUD overlay decoupled from internal 3D DRS scaling.
+ * - Android 16 BasicEnvelopeBuilder haptics + Android 17 background audio hardening lifecycle.
+ * - Adaptive large-screen layout + touch/gyroscope/USB-BT gamepad abstraction.
  */
 public final class MainActivity extends Activity
         implements SurfaceHolder.Callback, Choreographer.FrameCallback, SensorEventListener {
@@ -44,9 +44,10 @@ public final class MainActivity extends Activity
 
     private native long nativeCreate(AssetManager assetManager, String cacheDir, long totalRamBytes);
     private native void nativeDestroy(long handle);
+    private native void nativeSetAudioActive(long handle, boolean active);
     private native boolean nativeSetSurface(long handle, Surface surface);
     private native void nativeResize(long handle, int width, int height);
-    private native boolean nativeRenderFrame(long handle);
+    private native int nativeRenderFrame(long handle);
     private native void nativeSetInput(long handle,
                                        float moveForward, float moveRight,
                                        float lookDeltaYaw, float lookDeltaPitch,
@@ -66,10 +67,10 @@ public final class MainActivity extends Activity
     private SurfaceView surfaceView;
     private TextView hudTelemetryView;
     private KeystoreSaveVault saveVault;
+    private HapticsEngine hapticsEngine;
     private SensorManager sensorManager;
     private Sensor gyroSensor;
 
-    // Input state
     private int movePointerId = -1;
     private float moveOriginX = 0f;
     private float moveOriginY = 0f;
@@ -89,12 +90,14 @@ public final class MainActivity extends Activity
     private boolean weatherCyclePulse = false;
     private boolean fastTimeHeld = false;
     private long lastHudUpdateMs = 0L;
+    private long lastDriftHapticMs = 0L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
         saveVault = new KeystoreSaveVault(this);
+        hapticsEngine = new HapticsEngine(this);
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
             gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
@@ -131,13 +134,12 @@ public final class MainActivity extends Activity
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Top-left native-res minimal telemetry HUD
         hudTelemetryView = new TextView(this);
         hudTelemetryView.setTextColor(Color.argb(230, 195, 245, 255));
-        hudTelemetryView.setBackgroundColor(Color.argb(120, 10, 16, 24));
+        hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // Initializing Vulkan 1.3 TBDR...");
+        hudTelemetryView.setText("RYOKUEN HORIZON // Phase 2 TBDR + 4-CSM + SGSR2 Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -145,13 +147,28 @@ public final class MainActivity extends Activity
         hudLp.setMargins(24, 24, 24, 24);
         root.addView(hudTelemetryView, hudLp);
 
-        // Top-right quick action bar (Weather / Vehicle / Time / Sprint)
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.addView(createHudButton("WEATHER", v -> weatherCyclePulse = true));
-        actions.addView(createHudButton("DRIVE", v -> vehicleTogglePulse = true));
-        actions.addView(createHudButton("SPRINT", v -> sprintActive = !sprintActive));
-        actions.addView(createHudButton("TIME+", v -> fastTimeHeld = !fastTimeHeld));
+        actions.addView(createHudButton("WEATHER", v -> {
+            weatherCyclePulse = true;
+            hapticsEngine.playUiClick();
+        }));
+        actions.addView(createHudButton("DRIVE", v -> {
+            vehicleTogglePulse = true;
+            hapticsEngine.playGearShiftPulse();
+        }));
+        actions.addView(createHudButton("DRIFT/CR", v -> {
+            crouchActive = !crouchActive;
+            hapticsEngine.playUiClick();
+        }));
+        actions.addView(createHudButton("SPRINT", v -> {
+            sprintActive = !sprintActive;
+            hapticsEngine.playUiClick();
+        }));
+        actions.addView(createHudButton("TIME+", v -> {
+            fastTimeHeld = !fastTimeHeld;
+            hapticsEngine.playUiClick();
+        }));
 
         FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -169,7 +186,7 @@ public final class MainActivity extends Activity
         b.setTextSize(11f);
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.argb(145, 18, 28, 42));
-        b.setPadding(16, 8, 16, 8);
+        b.setPadding(14, 8, 14, 8);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -180,7 +197,6 @@ public final class MainActivity extends Activity
     }
 
     private void configureEdgeToEdgeImmersive() {
-        // Android 15/16+ enforces edge-to-edge by default; hide system bars cleanly via WindowInsetsController
         WindowInsetsController controller = getWindow().getInsetsController();
         if (controller != null) {
             controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
@@ -269,9 +285,11 @@ public final class MainActivity extends Activity
         if ((event.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
             if (keyCode == KeyEvent.KEYCODE_BUTTON_Y) {
                 vehicleTogglePulse = true;
+                hapticsEngine.playGearShiftPulse();
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_X) {
                 weatherCyclePulse = true;
+                hapticsEngine.playUiClick();
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
                 sprintActive = true;
@@ -296,7 +314,6 @@ public final class MainActivity extends Activity
     @Override
     public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE && event.values.length >= 2) {
-            // Subtle landscape gyroscope fine-aim assist
             gyroYawRate = -event.values[0] * 0.18f;
             gyroPitchRate = event.values[1] * 0.18f;
         }
@@ -331,9 +348,7 @@ public final class MainActivity extends Activity
 
     @Override
     public void doFrame(long frameTimeNanos) {
-        if (!running) {
-            return;
-        }
+        if (!running) return;
         if (engineHandle != 0L && surfaceReady) {
             nativeSetInput(engineHandle,
                     moveForward, moveRight,
@@ -346,13 +361,18 @@ public final class MainActivity extends Activity
             vehicleTogglePulse = false;
             weatherCyclePulse = false;
 
-            nativeRenderFrame(engineHandle);
-
+            int hapticFlags = nativeRenderFrame(engineHandle);
             long nowMs = System.currentTimeMillis();
-            if (nowMs - lastHudUpdateMs >= 500L) {
+            if ((hapticFlags & 1) != 0) {
+                hapticsEngine.playGearShiftPulse();
+            } else if ((hapticFlags & 2) != 0 && (nowMs - lastDriftHapticMs) > 220L) {
+                lastDriftHapticMs = nowMs;
+                hapticsEngine.playImpactThud(0.45f);
+            }
+
+            if (nowMs - lastHudUpdateMs >= 400L) {
                 lastHudUpdateMs = nowMs;
-                String json = nativeGetTelemetryJson(engineHandle);
-                hudTelemetryView.setText("RYOKUEN HORIZON // " + json);
+                hudTelemetryView.setText("RYOKUEN HORIZON // " + nativeGetTelemetryJson(engineHandle));
             }
         }
         Choreographer.getInstance().postFrameCallback(this);
@@ -364,6 +384,9 @@ public final class MainActivity extends Activity
         configureEdgeToEdgeImmersive();
         if (sensorManager != null && gyroSensor != null) {
             sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
+        }
+        if (engineHandle != 0L) {
+            nativeSetAudioActive(engineHandle, true);
         }
         running = true;
         Choreographer.getInstance().postFrameCallback(this);
@@ -377,6 +400,7 @@ public final class MainActivity extends Activity
             sensorManager.unregisterListener(this);
         }
         if (engineHandle != 0L) {
+            nativeSetAudioActive(engineHandle, false);
             byte[] payload = nativeSerializeSave(engineHandle);
             if (payload != null) {
                 saveVault.saveAtomic("autosave", payload);

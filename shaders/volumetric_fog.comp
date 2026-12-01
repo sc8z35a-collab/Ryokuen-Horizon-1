@@ -1,0 +1,103 @@
+#version 460
+
+// Froxel-based Volumetric Fog injection + front-to-back transmittance march (160x90x64)
+// Evaluates sunlight + up to 32 urban streetlamp/headlight/neon light shafts.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float PI = 3.14159265359;
+const int MAX_CITY_LIGHTS = 32;
+
+struct CityLight {
+    vec4 posRadius;
+    vec4 colorIntensity;
+};
+
+layout(set = 0, binding = 0) uniform FroxelUniforms {
+    mat4 invViewProj;
+    vec4 cameraPosNear;     // xyz=cameraPos, w=nearPlane
+    vec4 sunDirDensity;     // xyz=sunDir, w=baseFogDensity
+    vec4 weatherParams;     // x=rainWetness, y=heightFalloff, z=maxFogDist, w=anisotropyG
+    uvec4 gridDimsLights;   // xyz=froxelGrid(e.g.160,90,64), w=activeLightCount
+} uFroxel;
+
+layout(set = 0, binding = 1) uniform LightBuffer {
+    CityLight lights[MAX_CITY_LIGHTS];
+} uLights;
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image3D uVolumeOut;
+
+float hgPhase(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
+}
+
+void main() {
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (xy.x >= uFroxel.gridDimsLights.x || xy.y >= uFroxel.gridDimsLights.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(xy) + 0.5) / vec2(uFroxel.gridDimsLights.xy);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 farH = uFroxel.invViewProj * vec4(ndc, 0.0001, 1.0);
+    vec3 camPos = uFroxel.cameraPosNear.xyz;
+    vec3 rayDir = normalize(farH.xyz / farH.w - camPos);
+
+    vec3 sunDir = normalize(uFroxel.sunDirDensity.xyz);
+    float baseDensity = max(uFroxel.sunDirDensity.w, 0.0005);
+    float maxDist = max(uFroxel.weatherParams.z, 40.0);
+    float g = clamp(uFroxel.weatherParams.w, 0.1, 0.85);
+    float dayAmount = smoothstep(-0.08, 0.25, sunDir.y);
+
+    vec3 sunTint = mix(vec3(0.20, 0.30, 0.52),
+                       mix(vec3(1.0, 0.48, 0.22), vec3(1.0, 0.95, 0.88), smoothstep(0.0, 0.35, sunDir.y)),
+                       dayAmount);
+    float sunPhase = hgPhase(dot(rayDir, sunDir), g);
+
+    vec3 accumLight = vec3(0.0);
+    float transmittance = 1.0;
+    float prevDist = uFroxel.cameraPosNear.w;
+    uint slices = uFroxel.gridDimsLights.z;
+    uint lightCount = min(uFroxel.gridDimsLights.w, uint(MAX_CITY_LIGHTS));
+
+    for (uint z = 0u; z < slices; ++z) {
+        float tNorm = float(z + 1u) / float(slices);
+        // Exponential slice depth distribution concentrating precision near the player
+        float currDist = uFroxel.cameraPosNear.w * pow(maxDist / max(uFroxel.cameraPosNear.w, 0.05), tNorm);
+        float sliceLen = max(currDist - prevDist, 0.05);
+        vec3 samplePos = camPos + rayDir * (0.5 * (prevDist + currDist));
+        prevDist = currDist;
+
+        float heightTerm = exp(-max(samplePos.y, 0.0) * max(uFroxel.weatherParams.y, 0.01));
+        float sigmaS = baseDensity * (0.5 + 0.85 * heightTerm);
+        float sigmaT = sigmaS * 1.15;
+
+        // Ambient + directional Mie sky in-scattering
+        vec3 inScatter = sunTint * (0.14 + 0.75 * dayAmount) * sunPhase;
+
+        // Local urban light shafts (headlights, sodium underpass lights, neon beacons)
+        for (uint i = 0u; i < lightCount; ++i) {
+            vec3 lPos = uLights.lights[i].posRadius.xyz;
+            float r = max(uLights.lights[i].posRadius.w, 1.0);
+            vec3 toLight = lPos - samplePos;
+            float d2 = dot(toLight, toLight);
+            if (d2 < r * r) {
+                float d = sqrt(d2);
+                vec3 L = toLight / max(d, 1e-4);
+                float falloff = clamp(1.0 - d / r, 0.0, 1.0);
+                float phase = hgPhase(dot(rayDir, L), 0.55);
+                inScatter += uLights.lights[i].colorIntensity.rgb * (uLights.lights[i].colorIntensity.w * 0.03)
+                             * (falloff * falloff) * phase;
+            }
+        }
+
+        vec3 S = inScatter * sigmaS;
+        float sliceTrans = exp(-sigmaT * sliceLen);
+        vec3 stepInteg = (S - S * sliceTrans) / max(sigmaT, 1e-5);
+        accumLight += transmittance * stepInteg;
+        transmittance *= sliceTrans;
+
+        imageStore(uVolumeOut, ivec3(xy, z), vec4(accumLight, transmittance));
+    }
+}

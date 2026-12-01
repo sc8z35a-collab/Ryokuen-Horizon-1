@@ -1,0 +1,261 @@
+#include "asset_loader.hpp"
+
+#include "../core/checked_reader.hpp"
+#include "tiny_gltf_v3.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+
+namespace ryokuen::assets {
+
+namespace {
+
+constexpr std::array<uint8_t, 12> kKtx2Identifier{
+    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
+};
+
+// Vulkan VkFormat numeric values for ASTC LDR formats (spec-constant)
+constexpr uint32_t kVkFormatAstc4x4Unorm = 157U;
+constexpr uint32_t kVkFormatAstc4x4Srgb  = 158U;
+constexpr uint32_t kVkFormatAstc6x6Unorm = 165U;
+constexpr uint32_t kVkFormatAstc6x6Srgb  = 166U;
+constexpr uint32_t kVkFormatAstc8x8Unorm = 171U;
+constexpr uint32_t kVkFormatAstc8x8Srgb  = 172U;
+
+bool isSupportedAstcFormat(uint32_t vkFmt) noexcept {
+    return vkFmt == kVkFormatAstc4x4Unorm || vkFmt == kVkFormatAstc4x4Srgb ||
+           vkFmt == kVkFormatAstc6x6Unorm || vkFmt == kVkFormatAstc6x6Srgb ||
+           vkFmt == kVkFormatAstc8x8Unorm || vkFmt == kVkFormatAstc8x8Srgb;
+}
+
+bool readFloat3FromAccessor(const tg3_model& model, int32_t accessorIdx,
+                            std::vector<std::array<float, 3>>& out, size_t maxCount) {
+    if (accessorIdx < 0 || static_cast<uint32_t>(accessorIdx) >= model.accessors_count) {
+        return false;
+    }
+    const tg3_accessor& acc = model.accessors[accessorIdx];
+    if (acc.component_type != TG3_COMPONENT_TYPE_FLOAT || acc.type != TG3_TYPE_VEC3 ||
+        acc.count == 0ULL || acc.count > maxCount || acc.buffer_view < 0 ||
+        static_cast<uint32_t>(acc.buffer_view) >= model.buffer_views_count) {
+        return false;
+    }
+    const tg3_buffer_view& bv = model.buffer_views[acc.buffer_view];
+    if (bv.buffer < 0 || static_cast<uint32_t>(bv.buffer) >= model.buffers_count) {
+        return false;
+    }
+    const tg3_buffer& buf = model.buffers[bv.buffer];
+    const uint64_t stride = (bv.byte_stride > 0ULL) ? bv.byte_stride : 12ULL;
+    if (stride < 12ULL) return false;
+    const uint64_t baseOffset = bv.byte_offset + acc.byte_offset;
+    if (baseOffset > buf.data.count) return false;
+    const uint64_t required = (acc.count - 1ULL) * stride + 12ULL;
+    if (required > (buf.data.count - baseOffset)) return false;
+
+    out.resize(static_cast<size_t>(acc.count));
+    for (uint64_t i = 0; i < acc.count; ++i) {
+        const uint8_t* ptr = buf.data.data + baseOffset + i * stride;
+        std::memcpy(out[static_cast<size_t>(i)].data(), ptr, 12U);
+    }
+    return true;
+}
+
+} // namespace
+
+bool parseKtx2Header(std::span<const std::byte> data, Ktx2HeaderInfo& out) noexcept {
+    // KTX2 header is 80 bytes minimum before the level index table
+    if (data.size() < 80U) {
+        return false;
+    }
+    security::CheckedBufferReader reader(data);
+    std::array<std::byte, 12> id{};
+    if (!reader.readBytes(id)) return false;
+    for (size_t i = 0; i < 12U; ++i) {
+        if (std::to_integer<uint8_t>(id[i]) != kKtx2Identifier[i]) {
+            return false;
+        }
+    }
+
+    uint32_t vkFormat = 0U, typeSize = 0U, width = 0U, height = 0U, depth = 0U;
+    uint32_t layers = 0U, faces = 0U, levels = 0U, supercomp = 0U;
+    if (!reader.readPod(vkFormat) || !reader.readPod(typeSize) ||
+        !reader.readPod(width) || !reader.readPod(height) || !reader.readPod(depth) ||
+        !reader.readPod(layers) || !reader.readPod(faces) ||
+        !reader.readPod(levels) || !reader.readPod(supercomp)) {
+        return false;
+    }
+
+    // Reject degenerate or DoS-sized textures (> 8192x8192 or > 14 mip levels)
+    if (width == 0U || height == 0U || width > 8192U || height > 8192U) {
+        return false;
+    }
+    if (faces != 1U && faces != 6U) {
+        return false;
+    }
+    const uint32_t effectiveLevels = (levels == 0U) ? 1U : levels;
+    if (effectiveLevels > 14U || supercomp > 2U) {
+        return false;
+    }
+
+    // Ensure level index table (24 bytes per mip level) fits inside buffer
+    size_t levelIndexBytes = 0U;
+    if (!security::CheckedBufferReader::checkedArrayBytes(effectiveLevels, 24U, data.size() - 80U, levelIndexBytes)) {
+        return false;
+    }
+
+    out.vkFormat = vkFormat;
+    out.pixelWidth = width;
+    out.pixelHeight = height;
+    out.levelCount = effectiveLevels;
+    out.layerCount = (layers == 0U) ? 1U : layers;
+    out.faceCount = faces;
+    out.supercompressionScheme = supercomp;
+    out.isAstcLdr = isSupportedAstcFormat(vkFormat);
+    return true;
+}
+
+bool loadGltfFromMemoryStrict(std::span<const std::byte> glbOrGltfBytes,
+                              LoadedGltfMesh& out,
+                              size_t maxVertices) {
+    out = LoadedGltfMesh{};
+    constexpr size_t kMaxGltfPayloadBytes = size_t{64U} * size_t{1024U} * size_t{1024U};
+    if (glbOrGltfBytes.empty() || glbOrGltfBytes.size() > kMaxGltfPayloadBytes) {
+        out.diagnostic = "Rejected: empty or oversized glTF payload";
+        return false;
+    }
+
+    tg3_parse_options opts{};
+    tg3_parse_options_init(&opts);
+    opts.strictness = TG3_STRICT;
+    opts.validate_indices = 1;
+    opts.validate_ranges = 1;
+    opts.skip_extras_values = 1;
+    opts.memory.memory_budget = 64ULL * 1024ULL * 1024ULL;
+    opts.memory.max_single_alloc = 32ULL * 1024ULL * 1024ULL;
+
+    tg3_error_stack errors{};
+    tg3_error_stack_init(&errors);
+    tg3_model model{};
+
+    const auto* rawPtr = reinterpret_cast<const uint8_t*>(glbOrGltfBytes.data());
+    const bool isGlb = (glbOrGltfBytes.size() >= 4U &&
+                        rawPtr[0] == 'g' && rawPtr[1] == 'l' &&
+                        rawPtr[2] == 'T' && rawPtr[3] == 'F');
+
+    tg3_error_code rc = isGlb
+        ? tg3_parse_glb(&model, &errors, rawPtr, glbOrGltfBytes.size(), nullptr, 0U, &opts)
+        : tg3_parse(&model, &errors, rawPtr, glbOrGltfBytes.size(), nullptr, 0U, &opts);
+
+    if (rc != TG3_OK) {
+        out.diagnostic = (errors.count > 0U && errors.entries[0].message != nullptr)
+                             ? std::string(errors.entries[0].message)
+                             : "tinygltf v3 strict parse failed";
+        tg3_model_free(&model);
+        tg3_error_stack_free(&errors);
+        return false;
+    }
+
+    out.nodeCount = model.nodes_count;
+    out.skinCount = model.skins_count;
+
+    for (uint32_t m = 0U; m < model.meshes_count; ++m) {
+        const tg3_mesh& mesh = model.meshes[m];
+        for (uint32_t p = 0U; p < mesh.primitives_count; ++p) {
+            const tg3_primitive& prim = mesh.primitives[p];
+            int32_t posAcc = -1;
+            int32_t normAcc = -1;
+            for (uint32_t a = 0U; a < prim.attributes_count; ++a) {
+                const tg3_str& key = prim.attributes[a].key;
+                if (key.len == 8U && std::memcmp(key.data, "POSITION", 8U) == 0) {
+                    posAcc = prim.attributes[a].value;
+                } else if (key.len == 6U && std::memcmp(key.data, "NORMAL", 6U) == 0) {
+                    normAcc = prim.attributes[a].value;
+                }
+            }
+            if (posAcc < 0) continue;
+
+            std::vector<std::array<float, 3>> positions;
+            if (!readFloat3FromAccessor(model, posAcc, positions, maxVertices)) {
+                tg3_model_free(&model);
+                tg3_error_stack_free(&errors);
+                out.diagnostic = "Invalid POSITION accessor";
+                return false;
+            }
+            if (out.vertices.size() + positions.size() > maxVertices) {
+                tg3_model_free(&model);
+                tg3_error_stack_free(&errors);
+                out.diagnostic = "Vertex cap exceeded";
+                return false;
+            }
+
+            std::vector<std::array<float, 3>> normals;
+            if (normAcc >= 0) {
+                readFloat3FromAccessor(model, normAcc, normals, maxVertices);
+            }
+
+            const uint32_t baseVertex = static_cast<uint32_t>(out.vertices.size());
+            for (size_t i = 0; i < positions.size(); ++i) {
+                world::CityVertex v{};
+                v.pos[0] = positions[i][0];
+                v.pos[1] = positions[i][1];
+                v.pos[2] = positions[i][2];
+                if (i < normals.size()) {
+                    v.normal[0] = normals[i][0];
+                    v.normal[1] = normals[i][1];
+                    v.normal[2] = normals[i][2];
+                } else {
+                    v.normal[1] = 1.0f;
+                }
+                v.baseColor[0] = 0.72f; v.baseColor[1] = 0.72f;
+                v.baseColor[2] = 0.74f; v.baseColor[3] = 1.0f;
+                v.materialParams[0] = 0.1f;
+                v.materialParams[1] = 0.5f;
+                v.materialParams[2] = 0.0f;
+                v.materialParams[3] = 0.0f;
+                out.vertices.push_back(v);
+            }
+
+            // Generate sequential indices if unindexed, or read validated uint16/uint32 indices
+            if (prim.indices < 0) {
+                for (uint32_t i = 0; i < static_cast<uint32_t>(positions.size()); ++i) {
+                    out.indices.push_back(baseVertex + i);
+                }
+            } else if (static_cast<uint32_t>(prim.indices) < model.accessors_count) {
+                const tg3_accessor& iAcc = model.accessors[prim.indices];
+                if (iAcc.buffer_view >= 0 && static_cast<uint32_t>(iAcc.buffer_view) < model.buffer_views_count) {
+                    const tg3_buffer_view& ibv = model.buffer_views[iAcc.buffer_view];
+                    if (ibv.buffer >= 0 && static_cast<uint32_t>(ibv.buffer) < model.buffers_count) {
+                        const tg3_buffer& ibuf = model.buffers[ibv.buffer];
+                        const uint64_t off = ibv.byte_offset + iAcc.byte_offset;
+                        if (iAcc.component_type == TG3_COMPONENT_TYPE_UNSIGNED_SHORT &&
+                            off + iAcc.count * 2ULL <= ibuf.data.count) {
+                            for (uint64_t k = 0; k < iAcc.count; ++k) {
+                                uint16_t idx16 = 0U;
+                                std::memcpy(&idx16, ibuf.data.data + off + k * 2ULL, 2U);
+                                if (idx16 < positions.size()) {
+                                    out.indices.push_back(baseVertex + static_cast<uint32_t>(idx16));
+                                }
+                            }
+                        } else if (iAcc.component_type == TG3_COMPONENT_TYPE_UNSIGNED_INT &&
+                                   off + iAcc.count * 4ULL <= ibuf.data.count) {
+                            for (uint64_t k = 0; k < iAcc.count; ++k) {
+                                uint32_t idx32 = 0U;
+                                std::memcpy(&idx32, ibuf.data.data + off + k * 4ULL, 4U);
+                                if (idx32 < positions.size()) {
+                                    out.indices.push_back(baseVertex + idx32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tg3_model_free(&model);
+    tg3_error_stack_free(&errors);
+    out.diagnostic = "OK";
+    return !out.vertices.empty();
+}
+
+} // namespace ryokuen::assets

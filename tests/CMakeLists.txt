@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
-project(ryokuen_host_tests LANGUAGES CXX)
+project(ryokuen_host_tests LANGUAGES C CXX)
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -24,6 +26,11 @@ target_link_options(test_engine_core PRIVATE
 )
 
 target_compile_options(ryokuen_core PRIVATE
+    -g -O1
+    -fsanitize=address,undefined
+    -fno-omit-frame-pointer
+)
+target_compile_options(tinygltf_v3 PRIVATE
     -g -O1
     -fsanitize=address,undefined
     -fno-omit-frame-pointer

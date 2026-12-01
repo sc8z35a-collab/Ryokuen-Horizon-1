@@ -1,0 +1,77 @@
+#version 460
+
+// Physically-based Dual-Kawase Multi-Mip Bloom (Downsample with Karis Average / Tent Upsample)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uDstTex;
+
+layout(push_constant) uniform BloomPush {
+    uvec2 dstSize;
+    vec2  invSrcSize;
+    float threshold;
+    float knee;
+    float filterRadius;
+    uint  passMode; // 0 = first downsample (prefilter + Karis), 1 = downsample, 2 = upsample
+} uBloom;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 softThreshold(vec3 c, float thresh, float knee) {
+    float br = max(max(c.r, c.g), c.b);
+    float rq = clamp(br - thresh + knee, 0.0, 2.0 * knee);
+    rq = (rq * rq) / max(4.0 * knee, 1e-4);
+    return c * (max(rq, br - thresh) / max(br, 1e-4));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uBloom.dstSize.x || gid.y >= uBloom.dstSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(uBloom.dstSize);
+    vec2 o = uBloom.invSrcSize * max(uBloom.filterRadius, 1.0);
+
+    vec3 outCol = vec3(0.0);
+    if (uBloom.passMode <= 1u) {
+        // Dual-Kawase 5-tap downsample with Karis weighting on mip 0 to eliminate neon fireflies
+        vec3 c0 = textureLod(uSrcTex, uv, 0.0).rgb;
+        vec3 c1 = textureLod(uSrcTex, uv + vec2(-o.x, -o.y), 0.0).rgb;
+        vec3 c2 = textureLod(uSrcTex, uv + vec2( o.x, -o.y), 0.0).rgb;
+        vec3 c3 = textureLod(uSrcTex, uv + vec2(-o.x,  o.y), 0.0).rgb;
+        vec3 c4 = textureLod(uSrcTex, uv + vec2( o.x,  o.y), 0.0).rgb;
+
+        if (uBloom.passMode == 0u) {
+            c0 = softThreshold(c0, uBloom.threshold, uBloom.knee);
+            c1 = softThreshold(c1, uBloom.threshold, uBloom.knee);
+            c2 = softThreshold(c2, uBloom.threshold, uBloom.knee);
+            c3 = softThreshold(c3, uBloom.threshold, uBloom.knee);
+            c4 = softThreshold(c4, uBloom.threshold, uBloom.knee);
+            float w0 = 4.0 / (1.0 + luma(c0));
+            float w1 = 1.0 / (1.0 + luma(c1));
+            float w2 = 1.0 / (1.0 + luma(c2));
+            float w3 = 1.0 / (1.0 + luma(c3));
+            float w4 = 1.0 / (1.0 + luma(c4));
+            outCol = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+        } else {
+            outCol = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
+        }
+    } else {
+        // Dual-Kawase 8-tap tent upsample
+        vec3 sum = vec3(0.0);
+        sum += textureLod(uSrcTex, uv + vec2(-o.x * 2.0, 0.0), 0.0).rgb;
+        sum += textureLod(uSrcTex, uv + vec2( o.x * 2.0, 0.0), 0.0).rgb;
+        sum += textureLod(uSrcTex, uv + vec2(0.0, -o.y * 2.0), 0.0).rgb;
+        sum += textureLod(uSrcTex, uv + vec2(0.0,  o.y * 2.0), 0.0).rgb;
+        sum += textureLod(uSrcTex, uv + vec2(-o.x, -o.y), 0.0).rgb * 2.0;
+        sum += textureLod(uSrcTex, uv + vec2( o.x, -o.y), 0.0).rgb * 2.0;
+        sum += textureLod(uSrcTex, uv + vec2(-o.x,  o.y), 0.0).rgb * 2.0;
+        sum += textureLod(uSrcTex, uv + vec2( o.x,  o.y), 0.0).rgb * 2.0;
+        outCol = sum / 12.0;
+    }
+
+    imageStore(uDstTex, ivec2(gid), vec4(max(outCol, vec3(0.0)), 1.0));
+}

@@ -1,12 +1,18 @@
 #version 460
 
+// Standalone Post-Process: Dual-Kawase Bloom Composite + Selective ADS/Cutscene DoF + CAS + AgX + HDR10 PQ
 layout(set = 0, binding = 0) uniform sampler2D uHdrScene;
+layout(set = 0, binding = 1) uniform sampler2D uBloomTex;
+layout(set = 0, binding = 2) uniform sampler2D uDepthTex;
 
 layout(push_constant) uniform PostParams {
-    vec2 invResolution;
+    vec2  invResolution;
     float exposureScale;
-    float sharpness;      // Contrast Adaptive Sharpening (CAS) weight 0..1
-    uint hdrOutputMode;   // 0 = sRGB, 1 = HDR10 ST.2084 PQ
+    float sharpness;       // CAS weight 0..1
+    float bloomStrength;   // Physical bloom blend 0..0.35
+    float dofFocusDepth;   // Reverse-Z focus plane (0 = DoF disabled)
+    float dofAperture;     // Circle-of-confusion scale
+    uint  hdrOutputMode;   // 0 = sRGB, 1 = HDR10 ST.2084 PQ
     float maxNits;
 } uPost;
 
@@ -44,20 +50,39 @@ vec3 linearToPQ(vec3 linearNit) {
 }
 
 void main() {
-    vec3 c = texture(uHdrScene, inUv).rgb;
-    vec3 n = texture(uHdrScene, inUv + vec2(0.0, -uPost.invResolution.y)).rgb;
-    vec3 s = texture(uHdrScene, inUv + vec2(0.0, uPost.invResolution.y)).rgb;
-    vec3 e = texture(uHdrScene, inUv + vec2(uPost.invResolution.x, 0.0)).rgb;
-    vec3 w = texture(uHdrScene, inUv + vec2(-uPost.invResolution.x, 0.0)).rgb;
+    vec3 c = textureLod(uHdrScene, inUv, 0.0).rgb;
+    vec3 n = textureLod(uHdrScene, inUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb;
+    vec3 s = textureLod(uHdrScene, inUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb;
+    vec3 e = textureLod(uHdrScene, inUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb;
+    vec3 w = textureLod(uHdrScene, inUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb;
 
-    // Contrast-adaptive sharpening to recover sub-pixel detail after DRS/TAAU
+    // Contrast-adaptive sharpening (CAS)
     vec3 minRGB = min(c, min(min(n, s), min(e, w)));
     vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
     vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
     vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
     vec3 sharpened = max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
 
-    vec3 exposed = sharpened * uPost.exposureScale;
+    // Selective cinematic/ADS Depth-of-Field (active only when dofFocusDepth > 0)
+    if (uPost.dofFocusDepth > 1e-4 && uPost.dofAperture > 1e-4) {
+        float depth = textureLod(uDepthTex, inUv, 0.0).r;
+        float coc = clamp(abs(depth - uPost.dofFocusDepth) * uPost.dofAperture, 0.0, 4.0);
+        if (coc > 0.15) {
+            vec2 off = uPost.invResolution * coc;
+            vec3 blur = (sharpened
+                        + textureLod(uHdrScene, inUv + vec2( off.x,  off.y), 0.0).rgb
+                        + textureLod(uHdrScene, inUv + vec2(-off.x,  off.y), 0.0).rgb
+                        + textureLod(uHdrScene, inUv + vec2( off.x, -off.y), 0.0).rgb
+                        + textureLod(uHdrScene, inUv + vec2(-off.x, -off.y), 0.0).rgb) * 0.2;
+            sharpened = mix(sharpened, blur, clamp(coc * 0.35, 0.0, 1.0));
+        }
+    }
+
+    // Physical Dual-Kawase bloom composite
+    vec3 bloom = max(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0));
+    vec3 combined = mix(sharpened, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
+
+    vec3 exposed = combined * uPost.exposureScale;
     if (uPost.hdrOutputMode == 1u) {
         vec3 mapped = agxToneMap(exposed * 0.55) * max(uPost.maxNits, 1000.0);
         outColor = vec4(linearToPQ(mapped), 1.0);

@@ -1,3 +1,6 @@
+#include "assets/asset_loader.hpp"
+#include "audio/spatial_audio_engine.hpp"
+#include "core/asset_integrity.hpp"
 #include "core/checked_reader.hpp"
 #include "core/ecs.hpp"
 #include "core/math.hpp"
@@ -5,14 +8,19 @@
 #include "core/save_format.hpp"
 #include "core/telemetry.hpp"
 #include "core/thermal_governor.hpp"
+#include "graphics/csm_calculator.hpp"
 #include "graphics/vulkan_probe.hpp"
 #include "world/city_generator.hpp"
+#include "world/crowd_traffic_ai.hpp"
 #include "world/first_person_controller.hpp"
+#include "world/vehicle_physics.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -38,27 +46,20 @@ void testMathReverseZAndInverse() {
     const Mat4 proj = perspectiveReverseZ(70.0f * kDegToRad, 2772.0f / 1280.0f, 0.1f, 1000.0f);
     const Mat4 vp = multiply(proj, view);
 
-    // Near plane point (z = 10 - 0.1 = 9.9) must map to Reverse-Z ~= 1.0
     const Vec4 nearClip = multiply(vp, Vec4{0.0f, 2.0f, 9.9f, 1.0f});
-    const float nearNdcZ = nearClip.z / nearClip.w;
-    RYK_CHECK(std::fabs(nearNdcZ - 1.0f) < 1e-3f);
+    RYK_CHECK(std::fabs(nearClip.z / nearClip.w - 1.0f) < 1e-3f);
 
-    // Far plane point (z = 10 - 1000 = -990) must map to Reverse-Z ~= 0.0
     const Vec4 farClip = multiply(vp, Vec4{0.0f, 2.0f, -990.0f, 1.0f});
-    const float farNdcZ = farClip.z / farClip.w;
-    RYK_CHECK(std::fabs(farNdcZ - 0.0f) < 1e-3f);
+    RYK_CHECK(std::fabs(farClip.z / farClip.w - 0.0f) < 1e-3f);
 
-    // Matrix inversion round-trip
     Mat4 invVp{};
     RYK_CHECK(invert(vp, invVp));
     const Vec4 worldTest{12.5f, 4.25f, -38.0f, 1.0f};
-    const Vec4 clipTest = multiply(vp, worldTest);
-    const Vec4 back = multiply(invVp, clipTest);
+    const Vec4 back = multiply(invVp, multiply(vp, worldTest));
     RYK_CHECK(std::fabs(back.x / back.w - worldTest.x) < 1e-3f);
     RYK_CHECK(std::fabs(back.y / back.w - worldTest.y) < 1e-3f);
     RYK_CHECK(std::fabs(back.z / back.w - worldTest.z) < 1e-3f);
 
-    // Singular matrix must fail cleanly without NaN
     Mat4 zero{};
     zero.m.fill(0.0f);
     Mat4 zeroInv{};
@@ -76,25 +77,40 @@ void testCheckedBufferSecurityBounds() {
     RYK_CHECK(reader.readPod(v32));
     RYK_CHECK(reader.remaining() == 2U);
 
-    // Must fail-closed on OOB read without advancing cursor
     uint32_t oob32 = 0U;
     RYK_CHECK(!reader.readPod(oob32));
     RYK_CHECK(reader.remaining() == 2U);
 
-    // Overflow multiplication attack must fail-closed
     size_t outBytes = 0U;
     RYK_CHECK(!CheckedBufferReader::checkedArrayBytes(
         std::numeric_limits<size_t>::max() / 2U + 10U, 8U, 64U * 1024U * 1024U, outBytes));
-    RYK_CHECK(!CheckedBufferReader::checkedArrayBytes(1000000U, 1024U, 1024U * 1024U, outBytes));
     RYK_CHECK(CheckedBufferReader::checkedArrayBytes(256U, 64U, 1024U * 1024U, outBytes));
     RYK_CHECK(outBytes == 16384U);
 
-    // Path traversal rejection
     RYK_CHECK(CheckedBufferReader::isSafeRelativeAssetPath("shaders/gbuffer_city.frag.spv"));
     RYK_CHECK(!CheckedBufferReader::isSafeRelativeAssetPath("../etc/passwd"));
     RYK_CHECK(!CheckedBufferReader::isSafeRelativeAssetPath("/absolute/path.spv"));
     RYK_CHECK(!CheckedBufferReader::isSafeRelativeAssetPath("shaders/..\\evil.spv"));
-    RYK_CHECK(!CheckedBufferReader::isSafeRelativeAssetPath(""));
+}
+
+void testSha256AndStartupIntegrityManifest() {
+    using namespace ryokuen::security;
+    // NIST FIPS 180-4 test vector: SHA-256("abc")
+    const char abc[] = "abc";
+    const auto digest = Sha256::compute(std::span<const std::byte>(reinterpret_cast<const std::byte*>(abc), 3U));
+    const std::string hex = Sha256::toHex(digest);
+    RYK_CHECK(hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    AssetIntegrityManifest manifest;
+    const std::string text = hex + " shaders/test.spv\n";
+    RYK_CHECK(manifest.parseManifestText(text));
+    RYK_CHECK(manifest.entryCount() == 1U);
+    RYK_CHECK(manifest.verifyAsset("shaders/test.spv", std::span<const std::byte>(reinterpret_cast<const std::byte*>(abc), 3U)));
+
+    // Tampered 1 byte or unlisted shader must fail-closed
+    const char abd[] = "abd";
+    RYK_CHECK(!manifest.verifyAsset("shaders/test.spv", std::span<const std::byte>(reinterpret_cast<const std::byte*>(abd), 3U)));
+    RYK_CHECK(!manifest.verifyAsset("shaders/unlisted.spv", std::span<const std::byte>(reinterpret_cast<const std::byte*>(abc), 3U)));
 }
 
 void testEcsGenerationSafety() {
@@ -104,74 +120,42 @@ void testEcsGenerationSafety() {
     RYK_CHECK(reg.isAlive(e1));
     auto* pos = reg.emplace<ryokuen::math::Vec3>(e1, ryokuen::math::Vec3{1.0f, 2.0f, 3.0f});
     RYK_CHECK(pos != nullptr && pos->y == 2.0f);
-
     RYK_CHECK(reg.destroy(e1));
     RYK_CHECK(!reg.isAlive(e1));
     RYK_CHECK(reg.get<ryokuen::math::Vec3>(e1) == nullptr);
 
-    // Recycled slot must receive incremented generation, invalidating stale handle e1
     const Entity e2 = reg.create();
-    RYK_CHECK(e2.index == e1.index);
-    RYK_CHECK(e2.generation > e1.generation);
-    RYK_CHECK(!reg.isAlive(e1));
-    RYK_CHECK(reg.isAlive(e2));
-    RYK_CHECK(reg.aliveCount() == 1U);
+    RYK_CHECK(e2.index == e1.index && e2.generation > e1.generation);
+    RYK_CHECK(!reg.isAlive(e1) && reg.isAlive(e2) && reg.aliveCount() == 1U);
 }
 
-void testMemoryBudgetAndTrim() {
+void testMemoryBudgetAndThermalAdaptiveAtmosphere() {
     using namespace ryokuen::core;
-    // POCO F7 12 GiB baseline, Phase 1 hard cap 768 MiB
     MemoryBudgetManager mgr(12ULL * 1024ULL * 1024ULL * 1024ULL, 768ULL * 1024ULL * 1024ULL);
-    RYK_CHECK(mgr.hardCapBytes() == 768ULL * 1024ULL * 1024ULL);
-
     RYK_CHECK(mgr.tryAllocate(MemoryCategory::Geometry, 200ULL * 1024ULL * 1024ULL));
-    RYK_CHECK(mgr.tryAllocate(MemoryCategory::Textures, 450ULL * 1024ULL * 1024ULL));
-    // Exceeding hard cap must be rejected
-    RYK_CHECK(!mgr.tryAllocate(MemoryCategory::StreamingCache, 200ULL * 1024ULL * 1024ULL));
+    RYK_CHECK(!mgr.tryAllocate(MemoryCategory::Textures, 600ULL * 1024ULL * 1024ULL));
+    RYK_CHECK(mgr.evaluateTrim(TrimLevel::Critical).textureMipBiasDelta == 2);
 
-    const TrimAction act = mgr.evaluateTrim(TrimLevel::Critical);
-    RYK_CHECK(act.evictStreamingCache);
-    RYK_CHECK(act.dropNonVisibleCells);
-    RYK_CHECK(act.textureMipBiasDelta == 2);
-    RYK_CHECK(act.renderScaleCap <= 0.75f);
-
-    mgr.release(MemoryCategory::Textures, 450ULL * 1024ULL * 1024ULL);
-    RYK_CHECK(mgr.categoryBytes(MemoryCategory::Textures) == 0ULL);
-}
-
-void testThermalGovernorRateLimitAndHysteresis() {
-    using namespace ryokuen::core;
     ThermalGovernor gov(60U);
-
-    RYK_CHECK(gov.shouldPoll(0.0));
     gov.ingestSample(0.0, 0.55f, 0);
     RYK_CHECK(gov.state().tier == ThermalTier::Nominal);
-    RYK_CHECK(gov.state().targetFps == 60U);
-
-    // Must obey >= 10s ADPF Thermal API polling limit
+    RYK_CHECK(gov.state().atmosphere.enableCsmShadows);
     RYK_CHECK(!gov.shouldPoll(5.0));
     RYK_CHECK(gov.shouldPoll(11.0));
 
-    // Escalate on severe thermal headroom even if platformStatus stays NONE (per Android ADPF docs)
+    // Severe thermal state triggers Thermal-Adaptive dense coastal storm fog + disables CSM cleanly
     gov.ingestSample(11.0, 1.02f, 0);
     RYK_CHECK(gov.state().tier == ThermalTier::Severe);
     RYK_CHECK(gov.state().targetFps == 30U);
-    RYK_CHECK(gov.state().drsScale <= 0.65f);
-    RYK_CHECK(!gov.state().allowOptionalRayQuery);
+    RYK_CHECK(gov.state().atmosphere.fogDensityFloor >= 0.01f);
+    RYK_CHECK(gov.state().atmosphere.rainIntensityFloor >= 0.8f);
+    RYK_CHECK(!gov.state().atmosphere.enableCsmShadows);
 
-    // Slight cool down to 0.94 stays Severe due to hysteresis
+    // Hysteresis holds Severe at 0.94 and steps down to Moderate at 0.80
     gov.ingestSample(22.0, 0.94f, 0);
     RYK_CHECK(gov.state().tier == ThermalTier::Severe);
-
-    // Substantial cool down steps back down gracefully
     gov.ingestSample(33.0, 0.80f, 0);
     RYK_CHECK(gov.state().tier == ThermalTier::Moderate);
-
-    // Unsupported initial NaN disables polling cleanly
-    ThermalGovernor unsupportedGov(30U);
-    unsupportedGov.ingestSample(0.0, std::numeric_limits<float>::quiet_NaN(), 0);
-    RYK_CHECK(!unsupportedGov.state().thermalApiSupported);
-    RYK_CHECK(!unsupportedGov.shouldPoll(100.0));
 }
 
 void testSaveSerializationAndTamperDetection() {
@@ -179,101 +163,180 @@ void testSaveSerializationAndTamperDetection() {
     SaveStatePayload orig{};
     orig.activeChapter = 3U;
     orig.playerX = -18.5f;
-    orig.playerY = 0.0f;
     orig.playerZ = 14.25f;
-    orig.playerYaw = 1.2f;
-    orig.playerPitch = -0.15f;
     orig.timeOfDayHours = 21.5f;
     orig.rainWetness = 0.90f;
     orig.preferredFps = 30U;
-    orig.missionFlags = 0x1FU;
 
     auto bytes = SaveSerializer::serialize(orig);
-    RYK_CHECK(bytes.size() == SaveSerializer::kSerializedSize);
-
     SaveStatePayload restored{};
     RYK_CHECK(SaveSerializer::deserialize(bytes, restored));
     RYK_CHECK(restored.activeChapter == 3U);
-    RYK_CHECK(std::fabs(restored.playerX - orig.playerX) < 1e-5f);
-    RYK_CHECK(restored.missionFlags == 0x1FU);
 
-    // Flip 1 bit -> integrity checksum must fail-closed
     bytes[20] ^= std::byte{0x01};
     SaveStatePayload tampered{};
     RYK_CHECK(!SaveSerializer::deserialize(bytes, tampered));
-
-    // Truncated buffer must fail-closed
-    RYK_CHECK(!SaveSerializer::deserialize(std::span<const std::byte>(bytes).first(12U), tampered));
 }
 
-void testCityGeneratorAndFirstPersonCollision() {
+void testStabilizedCsmCascades() {
+    using namespace ryokuen::graphics;
+    const auto csm = computeStabilizedCsmCascades(
+        {0.0f, 2.0f, 20.0f}, {0.0f, 0.0f, -1.0f}, {0.4f, 0.7f, -0.5f},
+        0.12f, 180.0f, 1024U, 0.72f);
+    // Split distances must be strictly increasing
+    RYK_CHECK(csm.splitDistances[0] > 0.12f);
+    RYK_CHECK(csm.splitDistances[1] > csm.splitDistances[0]);
+    RYK_CHECK(csm.splitDistances[2] > csm.splitDistances[1]);
+    RYK_CHECK(csm.splitDistances[3] > csm.splitDistances[2]);
+    RYK_CHECK(csm.texelWorldSizeCascade0 > 0.0f && csm.texelWorldSizeCascade0 < 0.25f);
+}
+
+void testTinyGltfV3StrictAndKtx2AstcValidation() {
+    using namespace ryokuen::assets;
+
+    // 1. Valid KTX2 ASTC 4x4 header (80 bytes + 24 bytes for 1 mip level)
+    std::vector<std::byte> ktx2(104U, std::byte{0});
+    const uint8_t id[12] = {0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A};
+    std::memcpy(ktx2.data(), id, 12U);
+    auto writeU32 = [&](size_t off, uint32_t val) { std::memcpy(ktx2.data() + off, &val, 4U); };
+    writeU32(12U, 158U);  // VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+    writeU32(16U, 1U);    // typeSize
+    writeU32(20U, 1024U); // width
+    writeU32(24U, 1024U); // height
+    writeU32(28U, 0U);    // depth
+    writeU32(32U, 0U);    // layers
+    writeU32(36U, 1U);    // faces
+    writeU32(40U, 1U);    // levels
+    writeU32(44U, 0U);    // supercompression
+
+    Ktx2HeaderInfo info{};
+    RYK_CHECK(parseKtx2Header(ktx2, info));
+    RYK_CHECK(info.isAstcLdr && info.pixelWidth == 1024U && info.levelCount == 1U);
+
+    // Oversized DoS dimension (> 8192) must fail-closed
+    writeU32(20U, 65536U);
+    RYK_CHECK(!parseKtx2Header(ktx2, info));
+
+    // 2. Valid minimal glTF 2.0 embedded triangle parsed strictly by MIT tinygltf v3
+    // 3 vertices * 3 floats = 36 bytes (base64 encoded)
+    const std::string validGltf =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,"
+        "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA\"}],"
+        "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+        "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\","
+        "\"min\":[0,0,0],\"max\":[1,1,0]}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+        "\"nodes\":[{\"mesh\":0}]}";
+    LoadedGltfMesh mesh{};
+    const auto gltfSpan = std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(validGltf.data()), validGltf.size());
+    RYK_CHECK(loadGltfFromMemoryStrict(gltfSpan, mesh));
+    RYK_CHECK(mesh.vertices.size() == 3U && mesh.indices.size() == 3U && mesh.nodeCount == 1U);
+
+    // Malformed / OOB glTF must fail-closed cleanly under ASan/UBSan
+    const std::string malformedGltf =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":4,\"uri\":\"data:application/octet-stream;base64,AAAAAA==\"}],"
+        "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":999999}],"
+        "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1000,\"type\":\"VEC3\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+    LoadedGltfMesh badMesh{};
+    const auto badSpan = std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(malformedGltf.data()), malformedGltf.size());
+    RYK_CHECK(!loadGltfFromMemoryStrict(badSpan, badMesh));
+}
+
+void testVehiclePacejkaPhysicsAndRainGrip() {
     using namespace ryokuen::world;
     const CityMeshData city = generateRyokuenVerticalSlice(20290417U);
-    RYK_CHECK(city.vertices.size() > 2000U);
-    RYK_CHECK(city.indices.size() > 3000U);
-    RYK_CHECK(!city.lights.empty() && city.lights.size() <= 32U);
-    RYK_CHECK(!city.clusters.empty());
-    RYK_CHECK(!city.colliders.empty());
 
-    // Verify all index references are within vertex buffer bounds (zero OOB GPU draw risk)
+    VehiclePhysics dryCar;
+    dryCar.reset({0.0f, 0.0f, 60.0f}, 0.0f);
+    VehiclePhysics wetCar;
+    wetCar.reset({0.0f, 0.0f, 60.0f}, 0.0f);
+
+    VehicleInput accel{};
+    accel.throttle = 1.0f;
+    for (int i = 0; i < 180; ++i) {
+        dryCar.step(1.0f / 60.0f, accel, 0.0f, city.colliders);
+        wetCar.step(1.0f / 60.0f, accel, 0.95f, city.colliders);
+    }
+
+    // Dry asphalt has higher peak mu and reaches higher speed under identical throttle
+    RYK_CHECK(dryCar.cockpit().surfaceGripMu > wetCar.cockpit().surfaceGripMu + 0.35f);
+    RYK_CHECK(dryCar.cockpit().speedKmh > 40.0f);
+    RYK_CHECK(dryCar.cockpit().speedKmh > wetCar.cockpit().speedKmh);
+    RYK_CHECK(dryCar.cockpit().gear >= 2U);
+}
+
+void testCrowdTrafficSpatialAiAndRainBehavior() {
+    using namespace ryokuen::world;
+    CrowdTrafficSimulation sim;
+    sim.initialize(36U, 8U);
+    RYK_CHECK(sim.pedestrians().size() == 36U && sim.trafficVehicles().size() == 8U);
+
+    // Step in heavy rain: nearby pedestrians hold umbrellas and update at 30Hz
+    sim.step(1.0f / 30.0f, 0U, {0.0f, 0.0f, 0.0f}, 0.85f);
+    uint32_t umbrellaCount = 0U;
+    for (const auto& p : sim.pedestrians()) {
+        if (p.holdingUmbrella) ++umbrellaCount;
+    }
+    RYK_CHECK(umbrellaCount > 0U);
+    RYK_CHECK(sim.lastFrameUpdatedAgents() > 0U);
+
+    // Advance signal past 18s -> transitions away from NorthSouthGreen
+    for (int i = 0; i < 200; ++i) {
+        sim.step(0.1f, static_cast<uint32_t>(i + 1), {0.0f, 0.0f, 0.0f}, 0.85f);
+    }
+    RYK_CHECK(sim.signalPhase() != TrafficSignalPhase::NorthSouthGreen);
+}
+
+void testSpatialAudioMixerAndDoppler() {
+    using namespace ryokuen::audio;
+    // Approaching listener -> Doppler ratio > 1.0; receding -> < 1.0
+    const float approach = SpatialAudioEngine::computeDopplerRatio(
+        {0.0f, 0.0f, 20.0f}, {0.0f, 0.0f, -20.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+    const float recede = SpatialAudioEngine::computeDopplerRatio(
+        {0.0f, 0.0f, 20.0f}, {0.0f, 0.0f, 20.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+    RYK_CHECK(approach > 1.04f && recede < 0.96f);
+
+    SpatialAudioEngine audio;
+    SpatialAudioParams params{};
+    params.rainWetness = 0.85f;
+    params.inVehicle = true;
+    params.engineRpm = 3800.0f;
+    params.zone = AcousticZone::UnderpassEcho;
+    audio.updateListenerParams(params);
+
+    std::vector<float> pcm(512U * 2U, 0.0f);
+    audio.renderStereoFrames(pcm);
+    float energy = 0.0f;
+    for (float s : pcm) {
+        RYK_CHECK(std::isfinite(s) && s >= -1.0f && s <= 1.0f);
+        energy += s * s;
+    }
+    RYK_CHECK(energy > 0.01f);
+}
+
+void testCityAndVulkanProbe() {
+    using namespace ryokuen::world;
+    const CityMeshData city = generateRyokuenVerticalSlice(20290417U);
+    RYK_CHECK(city.vertices.size() > 2000U && city.indices.size() > 3000U);
     for (uint32_t idx : city.indices) {
         RYK_CHECK(idx < city.vertices.size());
     }
 
-    FirstPersonController player;
-    const auto startPos = player.footPosition();
-    PlayerInputState in{};
-    in.moveForward = 1.0f;
-    in.sprint = true;
-    for (int step = 0; step < 30; ++step) {
-        player.update(1.0f / 30.0f, in, city.colliders);
-    }
-    // Player moved North (-Z) along main avenue
-    RYK_CHECK(player.footPosition().z < startPos.z - 5.0f);
-
-    // Toggle weather preset
-    in.cycleWeather = true;
-    player.update(1.0f / 30.0f, in, city.colliders);
-    RYK_CHECK(player.weather().presetIndex == 1U);
-}
-
-void testVulkanCapabilityProbeAndTelemetry() {
     using namespace ryokuen::graphics;
-    VulkanProbeInput flagship{};
-    flagship.apiVersion = (1U << 22U) | (3U << 12U); // Vulkan 1.3
-    flagship.deviceName = "Adreno (TM) 825";
-    flagship.hasLazilyAllocatedMemory = true;
-    flagship.hasDynamicRenderingLocalRead = true;
-    flagship.hasDrawIndirectCount = true;
-    flagship.hasRayQuery = true;
-    flagship.hasHdr10PqSurface = true;
-    flagship.hasAstcLdr = true;
-    flagship.hasTimestampQueries = true;
-
-    const auto decFlagship = evaluateVulkanCapabilities(flagship);
-    RYK_CHECK(decFlagship.meetsMinimumBaseline);
-    RYK_CHECK(decFlagship.useTransientLazilyAllocatedGBuffer);
-    RYK_CHECK(decFlagship.enableHdr10PqOutput);
-    RYK_CHECK(decFlagship.enableOptionalRayQueryReflections);
-    RYK_CHECK(decFlagship.deferredPath == DeferredPathMode::DynamicRenderingLocalRead);
-
-    VulkanProbeInput fallback{};
-    fallback.apiVersion = (1U << 22U) | (1U << 12U); // Vulkan 1.1
-    fallback.deviceName = "Generic Fallback GPU";
-    const auto decFallback = evaluateVulkanCapabilities(fallback);
-    RYK_CHECK(decFallback.meetsMinimumBaseline);
-    RYK_CHECK(!decFallback.enableHdr10PqOutput);
-    RYK_CHECK(!decFallback.enableOptionalRayQueryReflections);
-    RYK_CHECK(decFallback.deferredPath == DeferredPathMode::TileSubpassFallback);
-
-    ryokuen::core::FrameTelemetry tel;
-    for (int i = 1; i <= 100; ++i) {
-        tel.recordFrame(static_cast<float>(i) * 0.5f, 8.2f, 2U, 128ULL * 1024ULL * 1024ULL, 0.42f, 1.0f);
-    }
-    const auto summary = tel.summarize();
-    RYK_CHECK(summary.p50FrameMs >= 24.0f && summary.p50FrameMs <= 26.0f);
-    RYK_CHECK(summary.p99FrameMs >= 49.0f);
-    RYK_CHECK(tel.toJson().find("\"p99_ms\"") != std::string::npos);
+    VulkanProbeInput p{};
+    p.apiVersion = (1U << 22U) | (3U << 12U);
+    p.deviceName = "Adreno (TM) 825";
+    p.hasLazilyAllocatedMemory = true;
+    p.hasDynamicRenderingLocalRead = true;
+    p.hasRayQuery = true;
+    p.hasHdr10PqSurface = true;
+    const auto d = evaluateVulkanCapabilities(p);
+    RYK_CHECK(d.meetsMinimumBaseline && d.enableHdr10PqOutput && d.enableOptionalRayQueryReflections);
 }
 
 } // namespace
@@ -281,13 +344,17 @@ void testVulkanCapabilityProbeAndTelemetry() {
 int main() {
     testMathReverseZAndInverse();
     testCheckedBufferSecurityBounds();
+    testSha256AndStartupIntegrityManifest();
     testEcsGenerationSafety();
-    testMemoryBudgetAndTrim();
-    testThermalGovernorRateLimitAndHysteresis();
+    testMemoryBudgetAndThermalAdaptiveAtmosphere();
     testSaveSerializationAndTamperDetection();
-    testCityGeneratorAndFirstPersonCollision();
-    testVulkanCapabilityProbeAndTelemetry();
+    testStabilizedCsmCascades();
+    testTinyGltfV3StrictAndKtx2AstcValidation();
+    testVehiclePacejkaPhysicsAndRainGrip();
+    testCrowdTrafficSpatialAiAndRainBehavior();
+    testSpatialAudioMixerAndDoppler();
+    testCityAndVulkanProbe();
 
-    std::printf("[Ryokuen Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 2 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

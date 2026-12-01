@@ -1,0 +1,63 @@
+#version 460
+
+// GPU Compute Linear Blend Skinning (glTF 2.0 4-bone joints/weights)
+// Outputs skinned world-space vertices ready for TBDR G-Buffer and CSM passes.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct SkinnedInputVertex {
+    vec4 posUvX;
+    vec4 normalUvY;
+    uvec4 joints;
+    vec4 weights;
+};
+
+struct OutputVertex {
+    vec4 posUvX;
+    vec4 normalUvY;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer InVertices {
+    SkinnedInputVertex srcVerts[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BoneMatrices {
+    mat4 bones[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutVertices {
+    OutputVertex dstVerts[];
+};
+
+layout(push_constant) uniform SkinPush {
+    uint vertexCount;
+    uint boneOffset;
+    uint dstOffset;
+    uint maxBoneCount;
+} uSkin;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uSkin.vertexCount) {
+        return;
+    }
+
+    SkinnedInputVertex v = srcVerts[idx];
+    // Bounds-clamped bone indices prevent out-of-range SSBO reads on untrusted skeletons
+    uint maxIdx = max(uSkin.maxBoneCount, 1u) - 1u;
+    uvec4 j = min(v.joints, uvec4(maxIdx));
+    vec4 w = max(v.weights, vec4(0.0));
+    float wSum = w.x + w.y + w.z + w.w;
+    w = (wSum > 1e-5) ? (w / wSum) : vec4(1.0, 0.0, 0.0, 0.0);
+
+    mat4 skinMat = bones[uSkin.boneOffset + j.x] * w.x
+                 + bones[uSkin.boneOffset + j.y] * w.y
+                 + bones[uSkin.boneOffset + j.z] * w.z
+                 + bones[uSkin.boneOffset + j.w] * w.w;
+
+    vec3 skinnedPos = (skinMat * vec4(v.posUvX.xyz, 1.0)).xyz;
+    vec3 skinnedNorm = normalize(mat3(skinMat) * v.normalUvY.xyz);
+
+    dstVerts[uSkin.dstOffset + idx].posUvX = vec4(skinnedPos, v.posUvX.w);
+    dstVerts[uSkin.dstOffset + idx].normalUvY = vec4(skinnedNorm, v.normalUvY.w);
+}

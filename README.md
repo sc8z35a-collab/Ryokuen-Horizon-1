@@ -1,27 +1,27 @@
-# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 1 Vertical Slice
+# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 2 Engine & Vertical Slice
 
-Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20 + Vulkan 1.3 TBDR 一人称オープンワールド 3D ゲームプロジェクト。
+Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 TBDR 一人称オープンワールド 3D ゲームプロジェクト。
 
 ## ドキュメント
 - ストーリー・5 地区都市構成・ルックデブ仕様：[docs/WORLD_AND_STORY_DESIGN.md](docs/WORLD_AND_STORY_DESIGN.md)
 - システムアーキテクチャ・Vulkan 1.3 TBDR グラフィック・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
 - サプライチェーン構成（CycloneDX 1.5 SBOM）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
 
-## Phase 1 実装済みコア機能
-- **TBDR 2-Subpass Deferred PBR レンダラー**：`R8G8B8A8` + `A2B10G10R10` + `B10G11R11` + `D32_SFLOAT`（Reverse-Z）をオンチップタイルメモリ（`TRANSIENT` + `LAZILY_ALLOCATED` 優先、`BY_REGION` サブパス接続）で処理。
-- **拡張 PBR・大気・HDR10**：マルチスキャタリング近似 GGX + クリアコート（車体/ガラス）+ Subsurface（植生）+ 動的雨天濡れアスファルト/水たまり波紋、物理 Rayleigh/Mie 大気散乱、32 動的都市ライト、ボリュメトリックフォグ、AgX トーンマッピング＋HDR10 ST.2084 PQ / sRGB 動的切替。
-- **緑苑市垂直スライス生成**：黒潮ふ頭〜彩路クロス境界（約 320m × 320m）の幹線道路・二層高架・高層ガラスビル・ネオン繁華街・拠点ガレージ・コンテナ・停車車両・街路樹およびコリジョンを決定論的プロシージャル生成。
-- **Android 16/17・セキュリティ・耐障害性**：`INTERNET` 権限ゼロのオフライン完結、単一固定エイリアス StrongBox/TEE AES-256-GCM 原子セーブ、ADPF Thermal API（10 秒間隔レート制限遵守＋ヒステリシス制御）、Android 17 メモリ制限対応ハードキャップ、16KB ページサイズ ELF/Zip アライメント。
+## Phase 2 実装済みコア機能
+- **TBDR 2-Subpass Deferred PBR + 4 段安定 CSM**：`R8G8B8A8` + `A2B10G10R10` + `B10G11R11` + `D32_SFLOAT`（Reverse-Z）をオンチップタイルメモリで処理し、前段の 4 段 CSM（Practical Split + Texel-Grid Snapping）から 8-tap 回転ポアソンソフトシャドウを評価。
+- **3D Interior Mapping・Qualcomm SGSR 2.0・高度グラフィックシェーダー（全 19 本 SPIR-V 1.6）**：
+  - フラグメント内 3D 室内レイキャスト（Interior Mapping）によるゼロ追加帯域の高層窓奥行き表現
+  - Qualcomm 公式 SGSR 2.0（BSD-3-Clause、SHA 固定）Vulkan 1.3 移植版＋YCoCg Variance Clipping TAAU フォールバック
+  - 1/2 解像度 GTAO、Reverse-Z Hi-Z、GGX Stochastic SSR、Sky-View 大気散乱 LUT、3D フロストゥムボリュメトリックフォグ、Dual-Kawase 物理ブルーム、256-bin ヒストグラム自動露出、GPU Compute スキニング、GPU カリング、AgX＋DoF＋CAS＋HDR10 ST.2084 PQ
+- **熱予算駆動ナラティブ天候（Thermal-Adaptive Atmosphere）**：ADPF Thermal API（10.5 秒レート制限遵守＋ヒステリシス制御）の発熱状態を海霧・スコール接近演出へ連動させ、遠景カリングを自然に統合。
+- **MIT `tinygltf` v3 + KTX2/ASTC 厳格ローダー**：SHA 固定 C11 メモリオンリー実装（`TG3_STRICT`、ファイルシステム I/O 無効）＋ASTC フォーマット・DoS サイズ上限検査。
+- **4 輪 Pacejka 車両物理・空間ハッシュ群衆 AI・AAudio 3D 音響・Android 16 ハプティクス**：
+  - 路面濡れ度 `rainWetness` 連動のタイヤ摩擦変化（乾路面 μ=1.06 → 豪雨 μ=0.58）と 6 速 AT コックピット計器
+  - O(1) 空間ハッシュ回避・信号制御・雨天傘行動・3 段階距離 LOD（30Hz / 10Hz / 2Hz）群衆＆交通 AI
+  - NDK `AAudio` 低遅延ロックフリー 3D 立体音響（ドップラー・雨音・エンジン倍音・高架下/ガレージリバーブ、`onPause` 即時停止で Android 17 Background audio hardening 準拠）＋Android 16 `BasicEnvelopeBuilder` ハプティクス
+- **セキュリティ＆ビルド品質ゲート**：`INTERNET`・危険権限ゼロ（通常権限はハプティクス用 `VIBRATE` のみ）、単一エイリアス StrongBox/TEE AES-256-GCM 原子 2 世代セーブ、起動時 SHA-256 SPIR-V 自己整合性検証（フェイルクローズ）、Debug + `llvm-strip` 済み Release APK＋シンボル分離保管、16KB ELF/GNU_RELRO/ZipAlign 検証。
 
 ## ビルド＆全 5 品質ゲート検証
 ```bash
 ./scripts/verify_all.sh
 ```
-上記コマンドにより以下が一括検証される：
-1. GLSL → SPIR-V 1.6（Vulkan 1.3）コンパイル＋`spirv-val` 厳格検証
-2. ホスト C++20 ビルド＋AddressSanitizer / UndefinedBehaviorSanitizer 単体・境界値・セキュリティテスト
-3. `clang-tidy --warnings-as-errors='*'` 静的解析
-4. ゼロ Maven 依存・オフライン再現可能な Android APK ビルド（`scripts/build_apk_direct.sh`：Build-Tools 36.0.0 `aapt2`/`d8`/`zipalign -P 16`/`apksigner` v2+v3 + NDK r30 LTS `arm64-v8a` → `build/direct-apk/RyokuenHorizon-debug.apk`）
-5. `llvm-readelf` による 16KB ELF `PT_LOAD` アライメント (`0x4000`) および `GNU_RELRO` 終端 16KB アライメント検証
-
-Android Studio / Gradle からのビルドには `./gradlew :app:assembleDebug` も同梱している（AGP 8.13.2 / Gradle 8.13）。

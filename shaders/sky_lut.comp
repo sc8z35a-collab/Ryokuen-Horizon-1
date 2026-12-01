@@ -1,0 +1,68 @@
+#version 460
+
+// Precomputed Sky-View Atmospheric Scattering LUT (Hillaire-inspired physical Rayleigh + Mie)
+// 192 x 108 compact LUT updated smoothly with solar elevation and rain/haze turbidity.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform SkyLutParams {
+    vec4 sunDirTurbidity;   // xyz=sunDir, w=turbidity (1..6)
+    vec4 weatherParams;     // x=rainWetness, y=fogDensity, z=timeSeconds, w=unused
+    uvec2 lutSize;
+    uvec2 pad0;
+} uSky;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uSkyViewLut;
+
+const float PI = 3.14159265359;
+const vec3 kBetaRayleigh = vec3(5.802e-3, 13.558e-3, 33.1e-3);
+const vec3 kBetaMie = vec3(3.996e-3);
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uSky.lutSize.x || gid.y >= uSky.lutSize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(uSky.lutSize);
+    float azimuth = uv.x * 2.0 * PI;
+    // Non-linear horizon-focused elevation mapping
+    float v = uv.y * 2.0 - 1.0;
+    float elevation = sign(v) * v * v * (PI * 0.5);
+
+    vec3 rayDir = vec3(
+        cos(elevation) * cos(azimuth),
+        sin(elevation),
+        cos(elevation) * sin(azimuth)
+    );
+    vec3 sunDir = normalize(uSky.sunDirTurbidity.xyz);
+    float turbidity = clamp(uSky.sunDirTurbidity.w, 1.0, 6.0);
+    float rain = clamp(uSky.weatherParams.x, 0.0, 1.0);
+
+    float cosTheta = dot(rayDir, sunDir);
+    float sunElev = clamp(sunDir.y, -0.25, 1.0);
+    float dayFactor = smoothstep(-0.08, 0.22, sunElev);
+    float twilight = exp(-pow((sunElev - 0.03) * 6.5, 2.0));
+
+    // Optical air mass approximation along view ray
+    float airMass = 1.0 / (max(rayDir.y, 0.02) + 0.15 * pow(max(rayDir.y * 57.2958 + 3.885, 0.5), -1.253));
+    vec3 tau = (kBetaRayleigh * airMass * 12.0) + (kBetaMie * turbidity * airMass * 6.0);
+    vec3 transmittance = exp(-tau);
+
+    float rayleighPhase = (3.0 / (16.0 * PI)) * (1.0 + cosTheta * cosTheta);
+    float g = mix(0.76, 0.52, rain);
+    float miePhase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.001), 1.5));
+
+    vec3 scatterDay = (kBetaRayleigh * rayleighPhase * 120.0 + kBetaMie * turbidity * miePhase * 42.0)
+                      * (vec3(1.0) - transmittance) * mix(vec3(1.0, 0.52, 0.22), vec3(1.0, 0.97, 0.92), smoothstep(0.0, 0.35, sunElev));
+
+    vec3 nightSky = mix(vec3(0.05, 0.075, 0.13), vec3(0.012, 0.022, 0.055), clamp(rayDir.y * 2.0, 0.0, 1.0));
+    vec3 sky = mix(nightSky, scatterDay * 1.4, dayFactor);
+    sky += vec3(0.95, 0.38, 0.16) * pow(1.0 - clamp(abs(rayDir.y), 0.0, 1.0), 4.0) * twilight * 0.85;
+
+    // Overcast storm attenuation
+    vec3 stormTint = mix(vec3(0.05, 0.06, 0.08), vec3(0.38, 0.42, 0.48), dayFactor);
+    sky = mix(sky, stormTint, rain * 0.72);
+
+    imageStore(uSkyViewLut, ivec2(gid), vec4(max(sky, vec3(0.0)), 1.0));
+}

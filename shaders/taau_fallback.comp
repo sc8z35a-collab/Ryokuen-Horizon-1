@@ -1,0 +1,84 @@
+#version 460
+
+// Generic Fallback Temporal Anti-Aliasing & Upscaling (TAAU) with YCoCg Variance Clipping
+// Used on non-Adreno GPUs or when SGSR 2.0 path is disabled.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform TaauParams {
+    uvec2 renderSize;
+    uvec2 displaySize;
+    vec2  invRenderSize;
+    vec2  invDisplaySize;
+    float blendAlpha;
+    float varianceGamma;
+    uint  resetHistory;
+    uint  pad0;
+} uTaau;
+
+layout(set = 0, binding = 1) uniform sampler2D uCurrentColor;
+layout(set = 0, binding = 2) uniform sampler2D uPrevHistory;
+layout(set = 0, binding = 3) uniform sampler2D uVelocity;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uOutHistory;
+
+vec3 rgbToYCoCg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b
+    );
+}
+
+vec3 yCoCgToRgb(vec3 y) {
+    return vec3(
+        y.x + y.y - y.z,
+        y.x + y.z,
+        y.x - y.y - y.z
+    );
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uTaau.displaySize.x || gid.y >= uTaau.displaySize.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) * uTaau.invDisplaySize;
+    vec3 currRgb = max(textureLod(uCurrentColor, uv, 0.0).rgb, vec3(0.0));
+    if (uTaau.resetHistory != 0u) {
+        imageStore(uOutHistory, ivec2(gid), vec4(currRgb, 1.0));
+        return;
+    }
+
+    // 3x3 neighborhood YCoCg mean and standard deviation for ghost-free clipping
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 sUv = clamp(uv + vec2(dx, dy) * uTaau.invRenderSize, vec2(0.0), vec2(1.0));
+            vec3 ycc = rgbToYCoCg(max(textureLod(uCurrentColor, sUv, 0.0).rgb, vec3(0.0)));
+            m1 += ycc;
+            m2 += ycc * ycc;
+        }
+    }
+    vec3 mu = m1 / 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
+    float gamma = clamp(uTaau.varianceGamma, 0.75, 2.0);
+    vec3 boxMin = mu - gamma * sigma;
+    vec3 boxMax = mu + gamma * sigma;
+
+    vec2 vel = textureLod(uVelocity, uv, 0.0).xy;
+    vec2 prevUv = uv - vel;
+    bool validPrev = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+
+    vec3 outRgb = currRgb;
+    if (validPrev) {
+        vec3 histYcc = rgbToYCoCg(max(textureLod(uPrevHistory, prevUv, 0.0).rgb, vec3(0.0)));
+        histYcc = clamp(histYcc, boxMin, boxMax);
+        vec3 currYcc = rgbToYCoCg(currRgb);
+        float alpha = clamp(uTaau.blendAlpha + clamp(length(vel) * 8.0, 0.0, 0.35), 0.05, 0.95);
+        outRgb = max(yCoCgToRgb(mix(histYcc, currYcc, alpha)), vec3(0.0));
+    }
+
+    imageStore(uOutHistory, ivec2(gid), vec4(outRgb, 1.0));
+}

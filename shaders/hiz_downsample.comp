@@ -1,0 +1,25 @@
+#version 460
+
+// Reverse-Z Hi-Z hierarchical depth mip downsample (takes maximum = closest surface for safe skipping)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDstMip;
+
+layout(push_constant) uniform HiZPush {
+    uvec2 dstSize;
+    vec2 invSrcSize;
+} uPush;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uPush.dstSize.x || gid.y >= uPush.dstSize.y) {
+        return;
+    }
+
+    vec2 baseUv = (vec2(gid) * 2.0 + 1.0) * uPush.invSrcSize;
+    vec4 g = textureGather(uSrcDepth, baseUv, 0);
+    // Reverse-Z: larger depth value is nearer to camera
+    float closest = max(max(g.x, g.y), max(g.z, g.w));
+    imageStore(uDstMip, ivec2(gid), vec4(closest, 0.0, 0.0, 0.0));
+}

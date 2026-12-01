@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Offline-first minimal privilege: NO INTERNET, NO LOCATION, NO STORAGE permissions -->
+    <!-- Offline-first minimal privilege: NO INTERNET, NO LOCATION, NO STORAGE, NO dangerous permissions.
+         Only normal hardware VIBRATE permission is declared for Android 16 BasicEnvelopeBuilder haptics. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />

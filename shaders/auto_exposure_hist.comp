@@ -1,0 +1,40 @@
+#version 460
+
+// 256-bin Log-Luminance Histogram for Physical Auto-Exposure (EV100 adaptation)
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uHdrColor;
+layout(std430, set = 0, binding = 1) buffer HistogramBuffer {
+    uint bins[256];
+};
+
+layout(push_constant) uniform HistPush {
+    uvec2 imageSize;
+    float minLogLum;
+    float invLogLumRange;
+} uHist;
+
+shared uint sLocalBins[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    sLocalBins[lid] = 0u;
+    barrier();
+
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x < uHist.imageSize.x && gid.y < uHist.imageSize.y) {
+        vec3 rgb = max(texelFetch(uHdrColor, ivec2(gid), 0).rgb, vec3(0.0));
+        float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        uint bin = 0u;
+        if (lum > 1e-4) {
+            float logLum = clamp((log2(lum) - uHist.minLogLum) * uHist.invLogLumRange, 0.0, 1.0);
+            bin = uint(logLum * 254.0 + 1.0);
+        }
+        atomicAdd(sLocalBins[bin], 1u);
+    }
+
+    barrier();
+    if (sLocalBins[lid] > 0u) {
+        atomicAdd(bins[lid], sLocalBins[lid]);
+    }
+}

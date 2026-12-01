@@ -1,10 +1,12 @@
 #pragma once
 
+#include "../core/asset_integrity.hpp"
 #include "../core/math.hpp"
 #include "../core/memory_budget.hpp"
 #include "../core/telemetry.hpp"
 #include "../core/thermal_governor.hpp"
 #include "../world/city_generator.hpp"
+#include "csm_calculator.hpp"
 #include "vulkan_probe.hpp"
 
 #include <android/asset_manager.h>
@@ -37,9 +39,16 @@ struct LightUniformBufferGpu {
     world::CityLightGpu lights[32];
 };
 
+struct CsmUniformBufferGpu {
+    float cascadeViewProj[kCsmCascadeCount][16];
+    float cascadeSplits[4];
+    float shadowSettings[4]; // x=texelSize, y=normalBias, z=enableCsm(0/1), w=contactShadowStrength
+};
+
 class VulkanTbdrRenderer {
 public:
     static constexpr uint32_t kFramesInFlight = 2U;
+    static constexpr uint32_t kCsmResolution = 1024U;
 
     VulkanTbdrRenderer() = default;
     ~VulkanTbdrRenderer();
@@ -59,6 +68,7 @@ public:
 
     bool renderFrame(const math::Mat4& view,
                      const math::Vec3& cameraPos,
+                     const math::Vec3& cameraForward,
                      float elapsedSeconds,
                      float timeOfDayHours,
                      float rainWetness,
@@ -80,11 +90,14 @@ private:
         VkFormat format{VK_FORMAT_UNDEFINED};
     };
 
+    bool loadIntegrityManifest();
     bool createInstance();
     bool selectPhysicalDevice();
     bool createLogicalDevice();
     bool createCommandAndSyncObjects();
     bool createStaticCityBuffers(const world::CityMeshData& cityData, core::MemoryBudgetManager& budget);
+    bool createCsmResources(core::MemoryBudgetManager& budget);
+    void destroyCsmResources();
     bool createDescriptorSetLayoutsAndPool();
     bool loadOrCreatePipelineCache();
     void savePipelineCache() const;
@@ -109,6 +122,7 @@ private:
     ANativeWindow* window_{nullptr};
     AAssetManager* assetManager_{nullptr};
     std::string cacheDir_;
+    security::AssetIntegrityManifest integrityManifest_{};
     VulkanCapabilityDecision caps_{};
 
     VkInstance instance_{VK_NULL_HANDLE};
@@ -131,6 +145,17 @@ private:
     TransientAttachment gbuf1_;
     TransientAttachment gbuf2_;
     TransientAttachment depth_;
+
+    // 4-Cascade Stabilized Shadow Map Array
+    VkImage csmImage_{VK_NULL_HANDLE};
+    VkDeviceMemory csmMemory_{VK_NULL_HANDLE};
+    VkImageView csmArrayView_{VK_NULL_HANDLE};
+    std::array<VkImageView, kCsmCascadeCount> csmLayerViews_{};
+    VkSampler csmSampler_{VK_NULL_HANDLE};
+    VkRenderPass csmRenderPass_{VK_NULL_HANDLE};
+    std::array<VkFramebuffer, kCsmCascadeCount> csmFramebuffers_{};
+    VkPipelineLayout csmPipelineLayout_{VK_NULL_HANDLE};
+    VkPipeline csmPipeline_{VK_NULL_HANDLE};
 
     VkRenderPass renderPass_{VK_NULL_HANDLE};
     std::vector<VkFramebuffer> framebuffers_;
@@ -160,6 +185,10 @@ private:
     std::array<VkBuffer, kFramesInFlight> frameUniformBuffers_{};
     std::array<VkDeviceMemory, kFramesInFlight> frameUniformMemories_{};
     std::array<void*, kFramesInFlight> frameUniformMapped_{};
+
+    std::array<VkBuffer, kFramesInFlight> csmUniformBuffers_{};
+    std::array<VkDeviceMemory, kFramesInFlight> csmUniformMemories_{};
+    std::array<void*, kFramesInFlight> csmUniformMapped_{};
 
     VkCommandPool commandPool_{VK_NULL_HANDLE};
     std::array<VkCommandBuffer, kFramesInFlight> commandBuffers_{};

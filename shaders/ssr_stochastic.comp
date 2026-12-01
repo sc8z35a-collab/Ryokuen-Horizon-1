@@ -1,0 +1,117 @@
+#version 460
+
+// Half-resolution Stochastic Screen-Space Reflections (SSR) with GGX importance sampling
+// Designed for wet asphalt puddles, glass curtain towers, and clearcoat car paint.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform SsrParams {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 cameraPosFrame; // xyz=cameraPos, w=frameIndex
+    vec4 resRoughness;   // xy=halfSize, z=maxRoughness, w=thickness
+} uSsr;
+
+layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
+layout(set = 0, binding = 2) uniform sampler2D uHiZDepth;
+layout(set = 0, binding = 3) uniform sampler2D uGbuf1;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uSsrOut;
+
+const float PI = 3.14159265359;
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+vec3 octDecode(vec2 f) {
+    f = f * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
+}
+
+vec3 sampleGGXHalfVector(vec2 xi, vec3 N, float roughness) {
+    float a = max(roughness * roughness, 0.002);
+    float phi = 2.0 * PI * xi.x;
+    float cosTheta = sqrt((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y));
+    float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+    vec3 H = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
+
+    vec3 up = (abs(N.y) < 0.999) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, N));
+    vec3 bitangent = cross(N, tangent);
+    return normalize(tangent * H.x + bitangent * H.y + N * H.z);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= uint(uSsr.resRoughness.x) || gid.y >= uint(uSsr.resRoughness.y)) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / uSsr.resRoughness.xy;
+    float depth = textureLod(uHiZDepth, uv, 0.0).r;
+    if (depth <= 1e-6) {
+        imageStore(uSsrOut, ivec2(gid), vec4(0.0));
+        return;
+    }
+
+    vec4 g1 = textureLod(uGbuf1, uv, 0.0);
+    float roughness = g1.b;
+    if (roughness > uSsr.resRoughness.z) {
+        imageStore(uSsrOut, ivec2(gid), vec4(0.0));
+        return;
+    }
+
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 worldH = uSsr.invViewProj * vec4(ndc, depth, 1.0);
+    vec3 worldPos = worldH.xyz / worldH.w;
+    vec3 N = octDecode(g1.rg);
+    vec3 V = normalize(uSsr.cameraPosFrame.xyz - worldPos);
+
+    vec2 xi = hash22(vec2(gid) + vec2(uSsr.cameraPosFrame.w * 13.37));
+    vec3 H = sampleGGXHalfVector(xi, N, roughness * 0.85);
+    vec3 R = reflect(-V, H);
+    if (dot(R, N) <= 0.0) {
+        imageStore(uSsrOut, ivec2(gid), vec4(0.0));
+        return;
+    }
+
+    // Ray march in world space projected to screen space with adaptive step growth
+    const int kMaxSteps = 28;
+    float stepSize = 0.45;
+    float t = 0.25 + xi.x * 0.35;
+    vec3 hitColor = vec3(0.0);
+    float confidence = 0.0;
+
+    for (int i = 0; i < kMaxSteps; ++i) {
+        vec3 sampleWorld = worldPos + R * t;
+        vec4 clip = uSsr.viewProj * vec4(sampleWorld, 1.0);
+        if (clip.w <= 0.01) break;
+        vec3 sampleNdc = clip.xyz / clip.w;
+        vec2 sampleUv = sampleNdc.xy * 0.5 + 0.5;
+        if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
+            break;
+        }
+
+        float sceneDepth = textureLod(uHiZDepth, sampleUv, 0.0).r;
+        // Reverse-Z hit: ray depth passes behind scene depth (sampleNdc.z <= sceneDepth)
+        float diff = sceneDepth - sampleNdc.z;
+        if (sceneDepth > 1e-6 && diff > 0.0 && diff < uSsr.resRoughness.w) {
+            hitColor = textureLod(uSceneColor, sampleUv, roughness * 3.0).rgb;
+            vec2 edgeDist = min(sampleUv, 1.0 - sampleUv);
+            float edgeFade = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
+            float roughFade = 1.0 - smoothstep(uSsr.resRoughness.z * 0.65, uSsr.resRoughness.z, roughness);
+            confidence = edgeFade * roughFade;
+            break;
+        }
+        t += stepSize;
+        stepSize *= 1.14;
+    }
+
+    imageStore(uSsrOut, ivec2(gid), vec4(hitColor, confidence));
+}

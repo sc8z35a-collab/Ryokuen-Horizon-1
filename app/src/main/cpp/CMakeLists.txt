@@ -1,17 +1,35 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(ryokuen_engine LANGUAGES CXX)
+project(ryokuen_engine LANGUAGES C CXX)
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Core platform-independent engine library (shared by Android APK and Host ASan/UBSan tests)
+get_filename_component(RYOKUEN_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+set(TINYGLTF_V3_DIR "${RYOKUEN_REPO_ROOT}/third_party/tinygltf_v3")
+
+# Pinned MIT tinygltf v3 C11 memory-only runtime (FS & stb_image disabled by default for minimal attack surface)
+add_library(tinygltf_v3 STATIC
+    "${TINYGLTF_V3_DIR}/tiny_gltf_v3.c"
+)
+target_include_directories(tinygltf_v3 PUBLIC "${TINYGLTF_V3_DIR}")
+target_compile_options(tinygltf_v3 PRIVATE -fstack-protector-strong)
+
+# Platform-independent engine core (shared by Android APK and Host ASan/UBSan test gate)
 add_library(ryokuen_core STATIC
     world/city_generator.cpp
     world/first_person_controller.cpp
+    world/vehicle_physics.cpp
+    world/crowd_traffic_ai.cpp
     graphics/vulkan_probe.cpp
+    graphics/csm_calculator.cpp
+    assets/asset_loader.cpp
+    audio/spatial_audio_engine.cpp
 )
 
+target_link_libraries(ryokuen_core PUBLIC tinygltf_v3)
 target_include_directories(ryokuen_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(ryokuen_core PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
@@ -28,11 +46,12 @@ if(ANDROID)
     target_link_libraries(ryokuen_engine PRIVATE
         ryokuen_core
         android
+        aaudio
         log
         vulkan
     )
 
-    # Hardening + 16 KB page size ELF / GNU_RELRO alignment (Google Play requirement)
+    # Compiler hardening + 16 KB page-size ELF & GNU_RELRO alignment (Google Play requirement)
     target_compile_definitions(ryokuen_engine PRIVATE
         VK_USE_PLATFORM_ANDROID_KHR
         _FORTIFY_SOURCE=2
@@ -47,5 +66,6 @@ if(ANDROID)
         -Wl,-z,now
         -Wl,-z,noexecstack
         -Wl,-z,max-page-size=16384
+        -Wl,-z,common-page-size=16384
     )
 endif()
