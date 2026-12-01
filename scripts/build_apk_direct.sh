@@ -57,19 +57,20 @@ sed 's/<manifest /<manifest package="com.ryokuen.horizon" /' \
     --manifest "${MERGED_MANIFEST}" \
     --min-sdk-version 35 \
     --target-sdk-version 36 \
-    --version-code 2 \
-    --version-name "0.2.0-phase2" \
+    --version-code 3 \
+    --version-name "0.3.0-phase3" \
     -A "${ROOT_DIR}/app/src/main/assets" \
     --auto-add-overlay \
     -o "${APK_BASE}" \
     "${RES_DIR}/res.zip"
 
-echo "[Direct APK 4/6] Compiling Java 17 host shell (MainActivity + KeystoreSaveVault + HapticsEngine) & dexing..."
+echo "[Direct APK 4/6] Compiling Java 17 host shell (MainActivity + KeystoreSaveVault + HapticsEngine + AnomalyProfilerBridge) & dexing..."
 javac --release 17 -Xlint:all -Werror \
     -cp "${PLATFORM_JAR}" \
     -d "${JAVA_CLASSES_DIR}" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/security/KeystoreSaveVault.java" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/haptics/HapticsEngine.java" \
+    "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/telemetry/AnomalyProfilerBridge.java" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/MainActivity.java"
 
 find "${JAVA_CLASSES_DIR}" -name '*.class' -print0 | xargs -0 \

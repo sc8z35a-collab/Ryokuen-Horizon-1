@@ -1,15 +1,15 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0803",
-  "version": 3,
+  "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
+  "version": 4,
   "metadata": {
-    "timestamp": "2026-12-01T13:55:00Z",
+    "timestamp": "2026-12-01T14:28:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.2.0-phase2",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with 4-cascade CSM, 3D Interior Mapping, Qualcomm SGSR 2.0, MIT tinygltf v3, 4-wheel Pacejka physics, crowd AI, and AAudio 3D spatial sound."
+      "version": "0.3.0-phase3",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with declarative Vulkan Render Graph DAG (21 SPIR-V 1.6 shaders), R16G16F motion vectors, live SGSR 2.0 / TAAU, instanced vehicles, 16-bone GPU-skinned crowd, selective VK_KHR_ray_query reflections, Android 17 TRIGGER_TYPE_ANOMALY self-healing governor, audio-reactive GPU coupling, and unified SHA-256 asset verification."
     }
   },
   "components": [

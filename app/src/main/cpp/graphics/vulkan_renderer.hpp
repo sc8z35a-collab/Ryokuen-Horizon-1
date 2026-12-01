@@ -1,12 +1,17 @@
 #pragma once
 
+#include "../assets/asset_loader.hpp"
+#include "../audio/spatial_audio_engine.hpp"
 #include "../core/asset_integrity.hpp"
 #include "../core/math.hpp"
 #include "../core/memory_budget.hpp"
+#include "../core/render_graph_governor.hpp"
 #include "../core/telemetry.hpp"
 #include "../core/thermal_governor.hpp"
 #include "../world/city_generator.hpp"
+#include "../world/dynamic_entities.hpp"
 #include "csm_calculator.hpp"
+#include "render_graph.hpp"
 #include "vulkan_probe.hpp"
 
 #include <android/asset_manager.h>
@@ -14,6 +19,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -29,8 +35,9 @@ struct FrameUniformBufferGpu {
     float weatherParams[4];
     float screenParams[4];
     float jitterParams[4];
+    float audioReactiveParams[4]; // x=rainImpact, y=lowFreqRumble, z=engineHarmonic, w=thermalFogFloor
     uint32_t activeLightCount;
-    uint32_t qualityFlags;
+    uint32_t qualityFlags;        // bit 0x100 = Phase 3 RenderGraph linear HDR post path
     uint32_t frameIndex;
     uint32_t pad0;
 };
@@ -45,10 +52,36 @@ struct CsmUniformBufferGpu {
     float shadowSettings[4]; // x=texelSize, y=normalBias, z=enableCsm(0/1), w=contactShadowStrength
 };
 
+struct GpuImageResource {
+    VkImage image{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    VkImageView view{VK_NULL_HANDLE};
+    VkFormat format{VK_FORMAT_UNDEFINED};
+    VkExtent3D extent{1U, 1U, 1U};
+    VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
+    VkImageLayout currentLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    bool is3D{false};
+};
+
+struct GpuBufferResource {
+    VkBuffer buffer{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    void* mapped{nullptr};
+    VkDeviceSize size{0U};
+};
+
+struct ComputePassPipeline {
+    VkDescriptorSetLayout descLayout{VK_NULL_HANDLE};
+    VkPipelineLayout pipelineLayout{VK_NULL_HANDLE};
+    VkPipeline pipeline{VK_NULL_HANDLE};
+    VkDescriptorSet descSet{VK_NULL_HANDLE};
+};
+
 class VulkanTbdrRenderer {
 public:
     static constexpr uint32_t kFramesInFlight = 2U;
     static constexpr uint32_t kCsmResolution = 1024U;
+    static constexpr uint32_t kTimestampSlotsPerFrame = 2U;
 
     VulkanTbdrRenderer() = default;
     ~VulkanTbdrRenderer();
@@ -60,6 +93,7 @@ public:
                     AAssetManager* assetManager,
                     const std::string& cacheDir,
                     const world::CityMeshData& cityData,
+                    const world::DynamicRigAssets& dynamicRigs,
                     core::MemoryBudgetManager& budget);
 
     void shutdown();
@@ -75,55 +109,84 @@ public:
                      float fogDensity,
                      float exposureEv,
                      const core::QualityControlState& thermalState,
+                     const core::RenderGraphSchedule& rgSchedule,
+                     const audio::AudioReactiveSnapshot& audioReactive,
+                     const world::DynamicEntitySceneSync& dynamicScene,
                      core::FrameTelemetry& telemetry,
                      uint64_t usedRamBytes);
 
     [[nodiscard]] bool isInitialized() const noexcept { return initialized_; }
     [[nodiscard]] bool isDeviceLost() const noexcept { return deviceLost_; }
+    [[nodiscard]] float lastMeasuredGpuMs() const noexcept { return lastMeasuredGpuMs_; }
     [[nodiscard]] const VulkanCapabilityDecision& capabilities() const noexcept { return caps_; }
+    [[nodiscard]] const CompiledRenderGraph& compiledRenderGraph() const noexcept { return compiledGraph_; }
+    [[nodiscard]] uint32_t verifiedAssetCount() const noexcept { return static_cast<uint32_t>(integrityManifest_.entryCount()); }
 
 private:
-    struct TransientAttachment {
-        VkImage image{VK_NULL_HANDLE};
-        VkDeviceMemory memory{VK_NULL_HANDLE};
-        VkImageView view{VK_NULL_HANDLE};
-        VkFormat format{VK_FORMAT_UNDEFINED};
-    };
-
     bool loadIntegrityManifest();
+    bool loadVerifiedAssetBytes(const char* assetPath, std::vector<std::byte>& outBytes) const;
+    bool verifyAndAuditBundledAssets();
+
     bool createInstance();
     bool selectPhysicalDevice();
     bool createLogicalDevice();
     bool createCommandAndSyncObjects();
-    bool createStaticCityBuffers(const world::CityMeshData& cityData, core::MemoryBudgetManager& budget);
+    bool createStaticCityBuffers(const world::CityMeshData& cityData,
+                                 const world::DynamicRigAssets& dynamicRigs,
+                                 core::MemoryBudgetManager& budget);
     bool createCsmResources(core::MemoryBudgetManager& budget);
     void destroyCsmResources();
+    bool createSamplers();
     bool createDescriptorSetLayoutsAndPool();
     bool loadOrCreatePipelineCache();
     void savePipelineCache() const;
 
     bool createSwapchainResources();
     void destroySwapchainResources();
-    bool createTransientAttachment(VkFormat format, VkImageUsageFlags usage,
-                                   VkImageAspectFlags aspect, TransientAttachment& out);
-    void destroyTransientAttachment(TransientAttachment& att);
+    bool createRenderGraphImages();
+    void destroyRenderGraphImages();
+    bool createComputePipelines();
+    void destroyComputePipelines();
+    void updateComputeDescriptorSets();
 
-    bool createRenderPass();
+    bool createImageResource(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
+                             VkImageAspectFlags aspect, bool lazyPreferred, bool is3D,
+                             GpuImageResource& out);
+    void destroyImageResource(GpuImageResource& img);
+
+    bool createBufferResource(VkDeviceSize size, VkBufferUsageFlags usage,
+                              VkMemoryPropertyFlags properties, bool keepMapped,
+                              GpuBufferResource& out);
+    void destroyBufferResource(GpuBufferResource& buf);
+
+    bool createRenderPasses();
     bool createFramebuffers();
-    bool createPipelines();
+    bool createGraphicsPipelines();
     void updateSubpassInputDescriptors();
+    void updatePostDescriptorSet(bool useSgsr2, bool useHistoryB);
 
-    bool createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
-                      VkMemoryPropertyFlags properties,
-                      VkBuffer& outBuffer, VkDeviceMemory& outMemory);
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const;
     bool loadSpirvShaderModule(const char* assetPath, VkShaderModule& outModule) const;
+    bool buildComputePipeline(const char* spvPath,
+                              const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+                              uint32_t pushConstantBytes,
+                              ComputePassPipeline& out);
+    void destroyComputePipeline(ComputePassPipeline& cp);
+
+    void transitionImage(VkCommandBuffer cmd,
+                         GpuImageResource& img,
+                         VkImageLayout newLayout,
+                         VkPipelineStageFlags srcStage,
+                         VkPipelineStageFlags dstStage,
+                         VkAccessFlags srcAccess,
+                         VkAccessFlags dstAccess) const;
 
     ANativeWindow* window_{nullptr};
     AAssetManager* assetManager_{nullptr};
     std::string cacheDir_;
     security::AssetIntegrityManifest integrityManifest_{};
     VulkanCapabilityDecision caps_{};
+    CompiledRenderGraph compiledGraph_{};
 
     VkInstance instance_{VK_NULL_HANDLE};
     VkSurfaceKHR surface_{VK_NULL_HANDLE};
@@ -132,6 +195,7 @@ private:
     VkQueue graphicsQueue_{VK_NULL_HANDLE};
     uint32_t graphicsQueueFamily_{0U};
     float timestampPeriodNs_{0.0f};
+    bool validationLayerActive_{false};
 
     VkSwapchainKHR swapchain_{VK_NULL_HANDLE};
     VkFormat swapchainFormat_{VK_FORMAT_UNDEFINED};
@@ -140,11 +204,31 @@ private:
     std::vector<VkImage> swapchainImages_;
     std::vector<VkImageView> swapchainImageViews_;
 
-    // On-chip TBDR G-Buffer (transient, lazily allocated when supported)
-    TransientAttachment gbuf0_;
-    TransientAttachment gbuf1_;
-    TransientAttachment gbuf2_;
-    TransientAttachment depth_;
+    VkSampler linearClampSampler_{VK_NULL_HANDLE};
+    VkSampler nearestClampSampler_{VK_NULL_HANDLE};
+
+    // TBDR G-Buffer + Motion Vector + Reverse-Z Depth + Linear HDR Scene
+    GpuImageResource gbuf0_;
+    GpuImageResource gbuf1_;
+    GpuImageResource gbuf2_;
+    GpuImageResource velocityTex_;
+    GpuImageResource depth_;
+    GpuImageResource hdrScene_;
+
+    // Phase 3 Render Graph Compute Targets (Hi-Z, GTAO, Sky LUT, Froxel Fog, SSR, SGSR2/TAAU, Bloom)
+    GpuImageResource hiZTex_;
+    GpuImageResource gtaoTex_;
+    GpuImageResource skyLutTex_;
+    GpuImageResource froxelFogTex_;
+    GpuImageResource ssrOutTex_;
+    GpuImageResource sgsrMdaTex_;
+    GpuImageResource sgsrYcocgTex_;
+    GpuImageResource historyA_;
+    GpuImageResource historyB_;
+    GpuImageResource upscaledColor_;
+    GpuImageResource bloomMip0_;
+    GpuImageResource bloomMip1_;
+    GpuImageResource bloomUpTex_;
 
     // 4-Cascade Stabilized Shadow Map Array
     VkImage csmImage_{VK_NULL_HANDLE};
@@ -157,38 +241,77 @@ private:
     VkPipelineLayout csmPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline csmPipeline_{VK_NULL_HANDLE};
 
-    VkRenderPass renderPass_{VK_NULL_HANDLE};
-    std::vector<VkFramebuffer> framebuffers_;
+    // Main TBDR 2-Subpass RenderPass (writes linear RGBA16F hdrScene_) + Final PostAgx Swapchain Pass
+    VkRenderPass tbdrRenderPass_{VK_NULL_HANDLE};
+    VkFramebuffer tbdrFramebuffer_{VK_NULL_HANDLE};
+    VkRenderPass postRenderPass_{VK_NULL_HANDLE};
+    std::vector<VkFramebuffer> swapchainFramebuffers_;
 
     VkDescriptorSetLayout frameDescSetLayout_{VK_NULL_HANDLE};
     VkDescriptorSetLayout inputDescSetLayout_{VK_NULL_HANDLE};
+    VkDescriptorSetLayout postDescSetLayout_{VK_NULL_HANDLE};
     VkDescriptorPool descriptorPool_{VK_NULL_HANDLE};
+    VkDescriptorPool computeDescPool_{VK_NULL_HANDLE};
     std::array<VkDescriptorSet, kFramesInFlight> frameDescSets_{};
     VkDescriptorSet inputDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet postDescSet_{VK_NULL_HANDLE};
 
     VkPipelineCache pipelineCache_{VK_NULL_HANDLE};
     VkPipelineLayout gbufferPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline gbufferPipeline_{VK_NULL_HANDLE};
+    VkPipeline dynamicEntityPipeline_{VK_NULL_HANDLE};
     VkPipelineLayout lightingPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline lightingPipeline_{VK_NULL_HANDLE};
+    VkPipelineLayout postPipelineLayout_{VK_NULL_HANDLE};
+    VkPipeline postPipeline_{VK_NULL_HANDLE};
 
-    VkBuffer vertexBuffer_{VK_NULL_HANDLE};
-    VkDeviceMemory vertexMemory_{VK_NULL_HANDLE};
-    VkBuffer indexBuffer_{VK_NULL_HANDLE};
-    VkDeviceMemory indexMemory_{VK_NULL_HANDLE};
+    // All 11 active non-RT Compute Pipelines wired into Phase 3 Render Graph
+    ComputePassPipeline skinningPipe_{};
+    ComputePassPipeline gpuCullPipe_{};
+    ComputePassPipeline skyLutPipe_{};
+    ComputePassPipeline hiZPipe_{};
+    ComputePassPipeline gtaoPipe_{};
+    ComputePassPipeline froxelFogPipe_{};
+    ComputePassPipeline ssrPipe_{};
+    ComputePassPipeline sgsr2ConvertPipe_{};
+    ComputePassPipeline sgsr2UpscalePipe_{};
+    ComputePassPipeline taauPipe_{};
+    ComputePassPipeline bloomPipe_{};
+    ComputePassPipeline autoExposurePipe_{};
+    VkDescriptorSet bloomDown1DescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet bloomUpDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet sgsr2UpscaleAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet taauAltDescSet_{VK_NULL_HANDLE};
+
+    // Geometry, Lighting, Dynamic Entities & Compute Buffers
+    GpuBufferResource vertexBuffer_{};
+    GpuBufferResource indexBuffer_{};
     uint32_t cityIndexCount_{0U};
 
-    VkBuffer lightBuffer_{VK_NULL_HANDLE};
-    VkDeviceMemory lightMemory_{VK_NULL_HANDLE};
+    GpuBufferResource vehicleVertexBuffer_{};
+    GpuBufferResource vehicleIndexBuffer_{};
+    uint32_t vehicleIndexCount_{0U};
+
+    GpuBufferResource pedSrcSkinnedBuffer_{};
+    GpuBufferResource pedBaseVertexBuffer_{};
+    GpuBufferResource pedSkinnedOutBuffer_{};
+    GpuBufferResource pedIndexBuffer_{};
+    uint32_t pedVertexCount_{0U};
+    uint32_t pedIndexCount_{0U};
+
+    GpuBufferResource lightBuffer_{};
     uint32_t cityLightCount_{0U};
 
-    std::array<VkBuffer, kFramesInFlight> frameUniformBuffers_{};
-    std::array<VkDeviceMemory, kFramesInFlight> frameUniformMemories_{};
-    std::array<void*, kFramesInFlight> frameUniformMapped_{};
+    GpuBufferResource cullClusterBuffer_{};
+    GpuBufferResource cullIndirectBuffer_{};
+    GpuBufferResource cullCountBuffer_{};
+    GpuBufferResource histogramBuffer_{};
 
-    std::array<VkBuffer, kFramesInFlight> csmUniformBuffers_{};
-    std::array<VkDeviceMemory, kFramesInFlight> csmUniformMemories_{};
-    std::array<void*, kFramesInFlight> csmUniformMapped_{};
+    std::array<GpuBufferResource, kFramesInFlight> frameUniformBuffers_{};
+    std::array<GpuBufferResource, kFramesInFlight> csmUniformBuffers_{};
+    std::array<GpuBufferResource, kFramesInFlight> dynamicInstanceBuffers_{};
+    std::array<GpuBufferResource, kFramesInFlight> pedBoneBuffers_{};
+    GpuBufferResource computeParamsUbo_{};
 
     VkCommandPool commandPool_{VK_NULL_HANDLE};
     std::array<VkCommandBuffer, kFramesInFlight> commandBuffers_{};
@@ -204,6 +327,7 @@ private:
     float lastMeasuredGpuMs_{0.0f};
     bool initialized_{false};
     bool deviceLost_{false};
+    bool bundledAssetsVerified_{false};
 };
 
 } // namespace ryokuen::graphics

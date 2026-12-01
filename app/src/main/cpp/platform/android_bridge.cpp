@@ -1,12 +1,14 @@
 #include "../audio/spatial_audio_engine.hpp"
 #include "../core/ecs.hpp"
 #include "../core/memory_budget.hpp"
+#include "../core/render_graph_governor.hpp"
 #include "../core/save_format.hpp"
 #include "../core/telemetry.hpp"
 #include "../core/thermal_governor.hpp"
 #include "../graphics/vulkan_renderer.hpp"
 #include "../world/city_generator.hpp"
 #include "../world/crowd_traffic_ai.hpp"
+#include "../world/dynamic_entities.hpp"
 #include "../world/first_person_controller.hpp"
 #include "../world/vehicle_physics.hpp"
 
@@ -31,9 +33,12 @@ struct EngineInstance {
     std::mutex mutex;
     std::unique_ptr<ryokuen::core::MemoryBudgetManager> memoryBudget;
     ryokuen::core::ThermalGovernor thermalGovernor{30U};
+    ryokuen::core::RenderGraphGovernor rgGovernor{};
     ryokuen::core::FrameTelemetry telemetry{};
     ryokuen::ecs::Registry ecsRegistry{};
     ryokuen::world::CityMeshData cityData{};
+    ryokuen::world::DynamicRigAssets dynamicRigs{};
+    ryokuen::world::DynamicEntitySceneSync dynamicScene{};
     ryokuen::world::FirstPersonController player{};
     ryokuen::world::VehiclePhysics vehicle{};
     ryokuen::world::CrowdTrafficSimulation crowdAi{};
@@ -52,6 +57,7 @@ struct EngineInstance {
     uint32_t activeChapter{1U};
     uint32_t missionFlags{0U};
     uint32_t lastVehicleGear{1U};
+    float lastFrameCpuMs{16.6f};
     float smoothedFogDensity{0.0042f};
     float smoothedRainWetness{0.82f};
 
@@ -110,6 +116,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeCreate(JNIEnv* env, jobject /*thiz*/
     engine->thermalManager = AThermal_acquireManager();
 
     engine->cityData = ryokuen::world::generateRyokuenVerticalSlice(20290417U);
+    engine->dynamicRigs = ryokuen::world::generateDynamicRigAssets();
     engine->memoryBudget->tryAllocate(ryokuen::core::MemoryCategory::GameplayEcs,
                                       engine->cityData.approximateByteSize());
     engine->crowdAi.initialize(36U, 8U);
@@ -161,6 +168,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeSetSurface(JNIEnv* env, jobject /*th
                                                 engine->assetManager,
                                                 engine->cacheDir,
                                                 engine->cityData,
+                                                engine->dynamicRigs,
                                                 *engine->memoryBudget);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
@@ -209,6 +217,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
 
     const auto now = std::chrono::steady_clock::now();
     const float dt = std::clamp(std::chrono::duration<float>(now - engine->lastFrameTime).count(), 0.001f, 0.1f);
+    engine->lastFrameCpuMs = dt * 1000.0f;
     const double elapsedSec = std::chrono::duration<double>(now - engine->startTime).count();
     engine->lastFrameTime = now;
 
@@ -264,10 +273,11 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         listenerVel = engine->vehicle.velocity();
     }
 
-    // Step 3-tier distance-LOD crowd & traffic AI
+    // Step 3-tier distance-LOD crowd & traffic AI + build per-object motion vector SSBOs & 16-bone palettes
     engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness);
+    engine->dynamicScene.buildFrameData(engine->vehicle, engine->crowdAi, static_cast<float>(elapsedSec));
 
-    // Update lock-free 3D Spatial Audio listener parameters
+    // Update lock-free 3D Spatial Audio listener parameters & read acoustic transients back for GPU
     ryokuen::audio::SpatialAudioParams audioParams{};
     audioParams.listenerPos = camPos;
     audioParams.listenerForward = camFwd;
@@ -277,6 +287,20 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     audioParams.engineRpm = engine->vehicle.cockpit().engineRpm;
     audioParams.zone = classifyAcousticZone(camPos);
     engine->spatialAudio.updateListenerParams(audioParams);
+    const auto audioReactive = engine->spatialAudio.latestReactiveSnapshot();
+
+    // Closed-loop Self-Healing Render Graph schedule (GPU timestamps + ADPF Thermal + Android 17 anomaly)
+    const auto rgSchedule = engine->rgGovernor.evaluate(
+        engine->renderer.lastMeasuredGpuMs(),
+        engine->lastFrameCpuMs,
+        tState,
+        engine->renderer.capabilities().enableOptionalRayQueryReflections,
+        true);
+    if (rgSchedule.requestMipPurge) {
+        engine->memoryBudget->release(
+            ryokuen::core::MemoryCategory::StreamingCache,
+            engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
+    }
 
     const bool ok = engine->renderer.renderFrame(
         viewMat,
@@ -288,6 +312,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         engine->smoothedFogDensity,
         w.exposureEv,
         tState,
+        rgSchedule,
+        audioReactive,
+        engine->dynamicScene,
         engine->telemetry,
         engine->memoryBudget->totalUsedBytes());
 
@@ -298,11 +325,23 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
                                     engine->assetManager,
                                     engine->cacheDir,
                                     engine->cityData,
+                                    engine->dynamicRigs,
                                     *engine->memoryBudget);
     }
 
     ++engine->frameCounter;
     return hapticFlags;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ryokuen_horizon_MainActivity_nativeOnMemoryAnomaly(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    auto* engine = fromHandle(handle);
+    if (!engine) return;
+    std::scoped_lock lock(engine->mutex);
+    engine->rgGovernor.notifyMemoryAnomaly();
+    engine->memoryBudget->release(
+        ryokuen::core::MemoryCategory::StreamingCache,
+        engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
 }
 
 JNIEXPORT void JNICALL
@@ -333,11 +372,13 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
     const auto cockpit = engine->vehicle.cockpit();
     char buf[512]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s %.0fkm/h G%u %.0frpm mu=%.2f | AI=%u",
+                  "%s | %s %.0fkm/h G%u mu=%.2f | RG-Q%u AI=%u SHA=%u",
                   base.c_str(),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
-                  cockpit.speedKmh, cockpit.gear, cockpit.engineRpm, cockpit.surfaceGripMu,
-                  engine->crowdAi.lastFrameUpdatedAgents());
+                  cockpit.speedKmh, cockpit.gear, cockpit.surfaceGripMu,
+                  engine->rgGovernor.qualityStep(),
+                  engine->crowdAi.lastFrameUpdatedAgents(),
+                  engine->renderer.verifiedAssetCount());
     return env->NewStringUTF(buf);
 }
 

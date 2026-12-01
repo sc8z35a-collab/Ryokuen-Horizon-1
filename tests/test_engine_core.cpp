@@ -5,13 +5,16 @@
 #include "core/ecs.hpp"
 #include "core/math.hpp"
 #include "core/memory_budget.hpp"
+#include "core/render_graph_governor.hpp"
 #include "core/save_format.hpp"
 #include "core/telemetry.hpp"
 #include "core/thermal_governor.hpp"
 #include "graphics/csm_calculator.hpp"
+#include "graphics/render_graph.hpp"
 #include "graphics/vulkan_probe.hpp"
 #include "world/city_generator.hpp"
 #include "world/crowd_traffic_ai.hpp"
+#include "world/dynamic_entities.hpp"
 #include "world/first_person_controller.hpp"
 #include "world/vehicle_physics.hpp"
 
@@ -21,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -317,6 +321,168 @@ void testSpatialAudioMixerAndDoppler() {
         energy += s * s;
     }
     RYK_CHECK(energy > 0.01f);
+    // Verify lock-free Audio-Reactive World Coupling metrics (Q54:A / Idea 3)
+    const auto snap = audio.latestReactiveSnapshot();
+    RYK_CHECK(snap.rainImpactEnergy > 0.05f && snap.rainImpactEnergy <= 1.0f);
+    RYK_CHECK(snap.lowFreqRumbleEnergy >= 0.35f && snap.lowFreqRumbleEnergy <= 1.0f);
+    RYK_CHECK(snap.engineHarmonicEnergy > 0.05f && snap.engineHarmonicEnergy <= 1.0f);
+}
+
+void testRenderGraphDagCycleBarriersAndAliasing() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+
+    // 1. Full Phase 3 14-pass Render Graph (SGSR 2.0 + Selective Ray Query enabled)
+    RenderGraphSchedule ultra{};
+    ultra.enableSelectiveRayQuery = true;
+    ultra.useSgsr2Upscaler = true;
+    const CompiledRenderGraph g = buildRyokuenPhase3RenderGraph(2772U, 1280U, ultra);
+    RYK_CHECK(g.valid);
+    RYK_CHECK(g.executionOrder.size() == 17U);
+    RYK_CHECK(g.prePassBarriers.size() == g.executionOrder.size());
+    RYK_CHECK(g.unaliasedTransientBytes > 0ULL && g.aliasedTransientBytes > 0ULL);
+    // Transient aliasing must strictly reduce peak memory vs unaliased sum
+    RYK_CHECK(g.aliasedTransientBytes < g.unaliasedTransientBytes);
+    std::printf("[RenderGraph DAG 2772x1280] Passes=%zu Unaliased=%llu KB -> Aliased=%llu KB (Saved %.1f%%)\n",
+                g.executionOrder.size(),
+                static_cast<unsigned long long>(g.unaliasedTransientBytes / 1024ULL),
+                static_cast<unsigned long long>(g.aliasedTransientBytes / 1024ULL),
+                100.0 * (1.0 - static_cast<double>(g.aliasedTransientBytes) / static_cast<double>(g.unaliasedTransientBytes)));
+
+    // Exhaustively verify zero memory overlap among lifetime-overlapping transient alias slots
+    for (size_t i = 0; i < g.aliasSlots.size(); ++i) {
+        for (size_t j = i + 1U; j < g.aliasSlots.size(); ++j) {
+            const auto& a = g.aliasSlots[i];
+            const auto& b = g.aliasSlots[j];
+            if (a.poolIndex != b.poolIndex) continue;
+            const bool timeOverlap = !(a.lastOrder < b.firstOrder || b.lastOrder < a.firstOrder);
+            if (timeOverlap) {
+                const bool memOverlap = !(a.offsetBytes + a.sizeBytes <= b.offsetBytes ||
+                                          b.offsetBytes + b.sizeBytes <= a.offsetBytes);
+                RYK_CHECK(!memOverlap);
+            }
+        }
+    }
+
+    // Verify PostAgxHdrPresent executes strictly LAST
+    RYK_CHECK(g.passes[g.executionOrder.back()].name == "Graphics_PostAgxHdrPresent");
+
+    // 2. TAAU fallback graph compiles cleanly
+    RenderGraphSchedule taauSched{};
+    taauSched.useSgsr2Upscaler = false;
+    taauSched.enableSelectiveRayQuery = false;
+    const CompiledRenderGraph gTaau = buildRyokuenPhase3RenderGraph(1920U, 1080U, taauSched);
+    RYK_CHECK(gTaau.valid && gTaau.executionOrder.size() == 15U);
+
+    // 3. Fail-closed cycle detection test (A writes X & reads Y; B writes Y & reads X)
+    RenderGraphBuilder cyclic;
+    const auto resX = cyclic.declareImage("X", 64U, 64U, 1U, 4U, false, true);
+    const auto resY = cyclic.declareImage("Y", 64U, 64U, 1U, 4U, false, true);
+    cyclic.addPass("PassA", RgPassType::Compute, true, {{resY, RgUsage::SampledRead}}, {{resX, RgUsage::StorageWrite}});
+    cyclic.addPass("PassB", RgPassType::Compute, true, {{resX, RgUsage::SampledRead}}, {{resY, RgUsage::StorageWrite}});
+    const CompiledRenderGraph bad = cyclic.compile();
+    RYK_CHECK(!bad.valid && bad.executionOrder.empty());
+}
+
+void testSelfHealingRenderGraphGovernorAndAnomaly() {
+    using namespace ryokuen::core;
+    ThermalGovernor thermal(30U);
+    RenderGraphGovernor rgGov;
+
+    // Nominal + under budget -> Ultra (step 0) with selective Ray Query when HW supports it
+    auto s0 = rgGov.evaluate(20.0f, 20.0f, thermal.state(), true, true);
+    RYK_CHECK(s0.qualityStep == 0U && s0.enableSelectiveRayQuery && s0.froxelUpdateDivisor == 1U);
+
+    // Two consecutive GPU spikes (> 92% of 33.33ms = 30.66ms) -> immediate self-healing step down to step 1
+    (void)rgGov.evaluate(32.5f, 32.5f, thermal.state(), true, true);
+    auto s1 = rgGov.evaluate(33.0f, 33.0f, thermal.state(), true, true);
+    RYK_CHECK(s1.qualityStep == 1U && !s1.enableSelectiveRayQuery && s1.froxelUpdateDivisor == 2U);
+
+    // Android 17 TRIGGER_TYPE_ANOMALY -> immediate mip purge + volumetric fog disable + step >= 2
+    rgGov.notifyMemoryAnomaly();
+    auto sAnom = rgGov.evaluate(22.0f, 22.0f, thermal.state(), true, true);
+    RYK_CHECK(sAnom.requestMipPurge && !sAnom.enableVolumetricFog && sAnom.qualityStep >= 2U);
+    RYK_CHECK(rgGov.anomalyCount() == 1U);
+}
+
+void testDynamicEntitiesSkinningRigAndMotionVectors() {
+    using namespace ryokuen::world;
+    const DynamicRigAssets rigs = generateDynamicRigAssets();
+    RYK_CHECK(!rigs.vehicleVertices.empty() && !rigs.vehicleIndices.empty());
+    RYK_CHECK(!rigs.pedestrianSkinnedVertices.empty() &&
+              rigs.pedestrianSkinnedVertices.size() == rigs.pedestrianBaseTemplateVertices.size());
+    for (uint32_t idx : rigs.vehicleIndices) {
+        RYK_CHECK(idx < rigs.vehicleVertices.size());
+    }
+    for (uint32_t idx : rigs.pedestrianIndices) {
+        RYK_CHECK(idx < rigs.pedestrianSkinnedVertices.size());
+    }
+    for (const auto& sv : rigs.pedestrianSkinnedVertices) {
+        RYK_CHECK(sv.joints[0] < kBonesPerPedestrian && sv.joints[1] < kBonesPerPedestrian);
+    }
+
+    VehiclePhysics car;
+    car.reset({-19.5f, 0.0f, 20.0f}, 0.0f);
+    CrowdTrafficSimulation crowd;
+    crowd.initialize(36U, 8U);
+    crowd.step(1.0f / 30.0f, 0U, {0.0f, 0.0f, 0.0f}, 0.85f);
+
+    DynamicEntitySceneSync sync;
+    sync.buildFrameData(car, crowd, 1.0f);
+    RYK_CHECK(sync.vehicleInstances().size() == 9U);
+    RYK_CHECK(sync.pedestrianInstances().size() == 36U);
+    RYK_CHECK(sync.pedestrianBoneMatrices().size() == 36U * kBonesPerPedestrian);
+
+    // Move car and verify currModel differs from prevModel on frame 2 (live per-object motion vector)
+    VehicleInput accel{};
+    accel.throttle = 1.0f;
+    for (int i = 0; i < 15; ++i) {
+        car.step(1.0f / 60.0f, accel, 0.2f, {});
+    }
+    sync.buildFrameData(car, crowd, 1.25f);
+    const auto& v0 = sync.vehicleInstances()[0];
+    RYK_CHECK(std::fabs(v0.currModel[14] - v0.prevModel[14]) > 0.05f);
+}
+
+void testUnifiedAssetManifestGlbAndKtx2FromDisk() {
+    using namespace ryokuen::security;
+    using namespace ryokuen::assets;
+
+    auto readFile = [](const std::string& path, std::vector<std::byte>& out) -> bool {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) return false;
+        const auto sz = ifs.tellg();
+        if (sz <= 0) return false;
+        out.resize(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
+    };
+
+    std::vector<std::byte> manifestBytes;
+    const bool foundManifest = readFile("app/src/main/assets/integrity.sha256", manifestBytes);
+    RYK_CHECK(foundManifest);
+    if (!foundManifest) return;
+
+    AssetIntegrityManifest manifest;
+    const std::string manifestText(reinterpret_cast<const char*>(manifestBytes.data()), manifestBytes.size());
+    RYK_CHECK(manifest.parseManifestText(manifestText));
+    RYK_CHECK(manifest.entryCount() >= 23U); // 21 SPIR-V + 1 GLB + 1 KTX2
+
+    std::vector<std::byte> glbBytes;
+    RYK_CHECK(readFile("app/src/main/assets/models/ryokuen_beacon.glb", glbBytes));
+    RYK_CHECK(manifest.verifyAsset("models/ryokuen_beacon.glb", glbBytes));
+    LoadedGltfMesh glbMesh{};
+    RYK_CHECK(loadGltfFromMemoryStrict(glbBytes, glbMesh) && glbMesh.vertices.size() == 5U && glbMesh.indices.size() == 18U);
+
+    std::vector<std::byte> ktx2Bytes;
+    RYK_CHECK(readFile("app/src/main/assets/textures/asphalt_wet_astc4x4.ktx2", ktx2Bytes));
+    RYK_CHECK(manifest.verifyAsset("textures/asphalt_wet_astc4x4.ktx2", ktx2Bytes));
+    Ktx2HeaderInfo ktxInfo{};
+    RYK_CHECK(parseKtx2Header(ktx2Bytes, ktxInfo) && ktxInfo.isAstcLdr && ktxInfo.pixelWidth == 16U);
+
+    // Tampered GLB byte must fail SHA-256 verification fail-closed
+    glbBytes.back() ^= std::byte{0xFFU};
+    RYK_CHECK(!manifest.verifyAsset("models/ryokuen_beacon.glb", glbBytes));
 }
 
 void testCityAndVulkanProbe() {
@@ -334,9 +500,16 @@ void testCityAndVulkanProbe() {
     p.hasLazilyAllocatedMemory = true;
     p.hasDynamicRenderingLocalRead = true;
     p.hasRayQuery = true;
+    p.hasAccelerationStructure = true;
+    p.hasBufferDeviceAddress = true;
     p.hasHdr10PqSurface = true;
     const auto d = evaluateVulkanCapabilities(p);
     RYK_CHECK(d.meetsMinimumBaseline && d.enableHdr10PqOutput && d.enableOptionalRayQueryReflections);
+
+    // Without acceleration structure, ray query must fail-safe to false
+    p.hasAccelerationStructure = false;
+    const auto dNoAs = evaluateVulkanCapabilities(p);
+    RYK_CHECK(dNoAs.meetsMinimumBaseline && !dNoAs.enableOptionalRayQueryReflections);
 }
 
 } // namespace
@@ -353,8 +526,12 @@ int main() {
     testVehiclePacejkaPhysicsAndRainGrip();
     testCrowdTrafficSpatialAiAndRainBehavior();
     testSpatialAudioMixerAndDoppler();
+    testRenderGraphDagCycleBarriersAndAliasing();
+    testSelfHealingRenderGraphGovernorAndAnomaly();
+    testDynamicEntitiesSkinningRigAndMotionVectors();
+    testUnifiedAssetManifestGlbAndKtx2FromDisk();
     testCityAndVulkanProbe();
 
-    std::printf("[Ryokuen Phase 2 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 3 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

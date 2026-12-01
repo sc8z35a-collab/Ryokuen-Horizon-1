@@ -28,11 +28,12 @@ import android.widget.TextView;
 
 import com.ryokuen.horizon.haptics.HapticsEngine;
 import com.ryokuen.horizon.security.KeystoreSaveVault;
+import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 2).
- * - Zero external network permissions (offline-first).
- * - Android 16 BasicEnvelopeBuilder haptics + Android 17 background audio hardening lifecycle.
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 3).
+ * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
+ * - Android 16 BasicEnvelopeBuilder haptics + Android 17 background audio & anomaly profiling hooks.
  * - Adaptive large-screen layout + touch/gyroscope/USB-BT gamepad abstraction.
  */
 public final class MainActivity extends Activity
@@ -55,6 +56,7 @@ public final class MainActivity extends Activity
                                        boolean sprint, boolean crouch,
                                        boolean toggleVehicle, boolean cycleWeather,
                                        boolean advanceTimeFast);
+    private native void nativeOnMemoryAnomaly(long handle);
     private native void nativeOnTrimMemory(long handle, int trimLevel);
     private native String nativeGetTelemetryJson(long handle);
     private native byte[] nativeSerializeSave(long handle);
@@ -68,6 +70,7 @@ public final class MainActivity extends Activity
     private TextView hudTelemetryView;
     private KeystoreSaveVault saveVault;
     private HapticsEngine hapticsEngine;
+    private AnomalyProfilerBridge anomalyProfilerBridge;
     private SensorManager sensorManager;
     private Sensor gyroSensor;
 
@@ -98,6 +101,7 @@ public final class MainActivity extends Activity
 
         saveVault = new KeystoreSaveVault(this);
         hapticsEngine = new HapticsEngine(this);
+        anomalyProfilerBridge = new AnomalyProfilerBridge();
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
             gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
@@ -114,6 +118,11 @@ public final class MainActivity extends Activity
         }
 
         engineHandle = nativeCreate(getAssets(), getCacheDir().getAbsolutePath(), totalRamBytes);
+        anomalyProfilerBridge.registerIfSupported(this, () -> {
+            if (engineHandle != 0L) {
+                nativeOnMemoryAnomaly(engineHandle);
+            }
+        });
         byte[] saved = saveVault.loadWithFallback("autosave");
         if (saved != null && engineHandle != 0L) {
             nativeRestoreSave(engineHandle, saved);
@@ -139,7 +148,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // Phase 2 TBDR + 4-CSM + SGSR2 Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // Phase 3 RenderGraph + SGSR2 + Dynamic Entities Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,

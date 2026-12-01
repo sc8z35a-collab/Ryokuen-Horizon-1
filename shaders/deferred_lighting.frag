@@ -16,8 +16,9 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cameraPosTime;      // xyz=cameraPos, w=elapsedSeconds
     vec4 sunDirIntensity;    // xyz=sunDir, w=sunIlluminance
     vec4 weatherParams;      // x=timeOfDay(0..24), y=rainWetness(0..1), z=fogDensity, w=exposureEv
-    vec4 screenParams;       // x=width, y=height, z=drsScale, w=hdrOutputMode(0=sRGB,1=PQ_HDR10)
+    vec4 screenParams;        // x=width, y=height, z=drsScale, w=hdrOutputMode(0=sRGB,1=PQ_HDR10)
     vec4 jitterParams;
+    vec4 audioReactiveParams; // x=rainImpact, y=lowFreqRumble, z=engineHarmonic, w=thermalFogFloor
     uint activeLightCount;
     uint qualityFlags;
     uint frameIndex;
@@ -349,9 +350,17 @@ void main() {
         linearRadiance = mix(linearRadiance, fogColor, fogAmount);
     }
 
-    // 6. Screen-space falling rain streaks illuminated by ambient atmosphere
-    float rainGlow = evaluateRainStreaks(inUv, time, rainWetness);
+    // 6. Screen-space falling rain streaks modulated by lock-free audio rain-impact energy
+    float audioRainGain = 1.0 + clamp(uFrame.audioReactiveParams.x, 0.0, 1.0) * 0.45;
+    float rainGlow = evaluateRainStreaks(inUv, time, rainWetness) * audioRainGain;
     linearRadiance += vec3(0.68, 0.78, 0.92) * rainGlow;
+
+    // When Phase 3 Render Graph HDR Post pipeline is active (bit 0x100u), emit linear HDR radiance
+    // into RGBA16F for Hi-Z/GTAO/SSR/SGSR2/Bloom/AutoExposure/PostAgX processing.
+    if ((uFrame.qualityFlags & 0x100u) != 0u) {
+        outColor = vec4(max(linearRadiance, vec3(0.0)), 1.0);
+        return;
+    }
 
     float exposure = exp2(-exposureEv + 1.0);
     vec3 exposed = linearRadiance * exposure;

@@ -1,9 +1,15 @@
 #version 460
 
-// Standalone Post-Process: Dual-Kawase Bloom Composite + Selective ADS/Cutscene DoF + CAS + AgX + HDR10 PQ
+// Phase 3 Render-Graph Final Post-Process Composite:
+// Upscaled HDR Scene (SGSR2/TAAU) + Half-Res GTAO + Reflections (SSR/RayQuery)
+// + 3D Froxel Volumetric Fog + Dual-Kawase Bloom + Selective DoF + CAS + AgX + HDR10 PQ / sRGB.
+
 layout(set = 0, binding = 0) uniform sampler2D uHdrScene;
 layout(set = 0, binding = 1) uniform sampler2D uBloomTex;
 layout(set = 0, binding = 2) uniform sampler2D uDepthTex;
+layout(set = 0, binding = 3) uniform sampler2D uGtaoTex;
+layout(set = 0, binding = 4) uniform sampler2D uReflectionTex;
+layout(set = 0, binding = 5) uniform sampler3D uFroxelFogTex;
 
 layout(push_constant) uniform PostParams {
     vec2  invResolution;
@@ -14,6 +20,9 @@ layout(push_constant) uniform PostParams {
     float dofAperture;     // Circle-of-confusion scale
     uint  hdrOutputMode;   // 0 = sRGB, 1 = HDR10 ST.2084 PQ
     float maxNits;
+    float gtaoStrength;    // 0..1
+    float reflectionBlend; // 0..1
+    float fogBlend;        // 0..1
 } uPost;
 
 layout(location = 0) in vec2 inUv;
@@ -61,26 +70,42 @@ void main() {
     vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
     vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
     vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
-    vec3 sharpened = max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
+    vec3 scene = max((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0));
+
+    float depth = textureLod(uDepthTex, inUv, 0.0).r;
+    if (depth > 1e-6) {
+        // Apply half-resolution GTAO crevice darkening
+        float ao = textureLod(uGtaoTex, inUv, 0.0).r;
+        scene *= mix(1.0, clamp(ao, 0.25, 1.0), clamp(uPost.gtaoStrength, 0.0, 1.0));
+
+        // Composite half-resolution Stochastic SSR / Selective Ray Query reflections
+        vec4 refl = textureLod(uReflectionTex, inUv, 0.0);
+        scene = mix(scene, max(scene, refl.rgb), clamp(refl.a * uPost.reflectionBlend, 0.0, 0.85));
+
+        // Composite 3D Froxel Volumetric Fog light shafts (Reverse-Z linear slice approximation)
+        float sliceZ = clamp(1.0 - pow(clamp(depth, 0.0, 1.0), 0.35), 0.02, 0.98);
+        vec4 froxel = textureLod(uFroxelFogTex, vec3(inUv, sliceZ), 0.0);
+        vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
+        scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
+    }
 
     // Selective cinematic/ADS Depth-of-Field (active only when dofFocusDepth > 0)
     if (uPost.dofFocusDepth > 1e-4 && uPost.dofAperture > 1e-4) {
-        float depth = textureLod(uDepthTex, inUv, 0.0).r;
         float coc = clamp(abs(depth - uPost.dofFocusDepth) * uPost.dofAperture, 0.0, 4.0);
         if (coc > 0.15) {
             vec2 off = uPost.invResolution * coc;
-            vec3 blur = (sharpened
+            vec3 blur = (scene
                         + textureLod(uHdrScene, inUv + vec2( off.x,  off.y), 0.0).rgb
                         + textureLod(uHdrScene, inUv + vec2(-off.x,  off.y), 0.0).rgb
                         + textureLod(uHdrScene, inUv + vec2( off.x, -off.y), 0.0).rgb
                         + textureLod(uHdrScene, inUv + vec2(-off.x, -off.y), 0.0).rgb) * 0.2;
-            sharpened = mix(sharpened, blur, clamp(coc * 0.35, 0.0, 1.0));
+            scene = mix(scene, blur, clamp(coc * 0.35, 0.0, 1.0));
         }
     }
 
     // Physical Dual-Kawase bloom composite
     vec3 bloom = max(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0));
-    vec3 combined = mix(sharpened, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
+    vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
 
     vec3 exposed = combined * uPost.exposureScale;
     if (uPost.hdrOutputMode == 1u) {

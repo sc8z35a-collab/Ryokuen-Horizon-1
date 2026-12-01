@@ -29,8 +29,10 @@ if command -v clang-tidy >/dev/null 2>&1; then
         app/src/main/cpp/world/first_person_controller.cpp \
         app/src/main/cpp/world/vehicle_physics.cpp \
         app/src/main/cpp/world/crowd_traffic_ai.cpp \
+        app/src/main/cpp/world/dynamic_entities.cpp \
         app/src/main/cpp/graphics/vulkan_probe.cpp \
         app/src/main/cpp/graphics/csm_calculator.cpp \
+        app/src/main/cpp/graphics/render_graph.cpp \
         app/src/main/cpp/assets/asset_loader.cpp \
         app/src/main/cpp/audio/spatial_audio_engine.cpp \
         --checks='-*,bugprone-*,clang-analyzer-*,security-*,performance-*,-bugprone-easily-swappable-parameters' \
@@ -91,5 +93,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 2 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 3 QUALITY GATES PASSED"
 echo "============================================================"

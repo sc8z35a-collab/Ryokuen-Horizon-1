@@ -25,7 +25,9 @@ VulkanCapabilityDecision evaluateVulkanCapabilities(const VulkanProbeInput& inpu
     out.useTransientLazilyAllocatedGBuffer = input.hasLazilyAllocatedMemory;
     out.enableGpuDrivenIndirectDraw = (input.apiVersion >= vulkan13) && input.hasDrawIndirectCount;
     out.enableOptionalMeshShaders = (input.apiVersion >= vulkan13) && input.hasMeshShader;
-    out.enableOptionalRayQueryReflections = (input.apiVersion >= vulkan13) && input.hasRayQuery;
+    out.enableOptionalRayQueryReflections =
+        (input.apiVersion >= vulkan13) && input.hasRayQuery &&
+        input.hasAccelerationStructure && input.hasBufferDeviceAddress;
     out.enableHdr10PqOutput = input.hasHdr10PqSurface;
     out.enableAstcTextures = input.hasAstcLdr;
     out.enableGpuTimestamps = input.hasTimestampQueries;

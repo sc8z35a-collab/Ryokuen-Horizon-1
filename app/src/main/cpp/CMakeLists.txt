@@ -23,8 +23,10 @@ add_library(ryokuen_core STATIC
     world/first_person_controller.cpp
     world/vehicle_physics.cpp
     world/crowd_traffic_ai.cpp
+    world/dynamic_entities.cpp
     graphics/vulkan_probe.cpp
     graphics/csm_calculator.cpp
+    graphics/render_graph.cpp
     assets/asset_loader.cpp
     audio/spatial_audio_engine.cpp
 )

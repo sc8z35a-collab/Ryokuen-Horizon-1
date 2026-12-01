@@ -13,8 +13,8 @@ android {
         // Targeting Android 16-17+ flagship baseline (POCO F7 / HyperOS 3+)
         minSdk = 35
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0-phase1"
+        versionCode = 3
+        versionName = "0.3.0-phase3"
 
         ndk {
             // 64-bit ARMv8 only (16 KB page size & modern Vulkan 1.3 baseline)
@@ -36,6 +36,11 @@ android {
         debug {
             isDebuggable = true
             isMinifyEnabled = false
+            externalNativeBuild {
+                cmake {
+                    cppFlags += listOf("-DRYOKUEN_ENABLE_VK_VALIDATION=1")
+                }
+            }
         }
         release {
             isDebuggable = false
@@ -46,7 +51,7 @@ android {
                 "proguard-rules.pro"
             )
             ndk {
-                debugSymbolLevel = "NONE"
+                debugSymbolLevel = "SYMBOL_TABLE"
             }
         }
     }

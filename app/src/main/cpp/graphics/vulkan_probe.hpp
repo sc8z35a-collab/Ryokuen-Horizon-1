@@ -14,6 +14,8 @@ struct VulkanProbeInput {
     bool hasLazilyAllocatedMemory{false};
     bool hasDynamicRenderingLocalRead{false};
     bool hasRayQuery{false};
+    bool hasAccelerationStructure{false};
+    bool hasBufferDeviceAddress{false};
     bool hasMeshShader{false};
     bool hasDrawIndirectCount{false};
     bool hasHdr10PqSurface{false};

@@ -27,6 +27,12 @@ struct SpatialAudioParams {
     AcousticZone zone{AcousticZone::OpenStreet};
 };
 
+struct AudioReactiveSnapshot {
+    float rainImpactEnergy{0.0f};
+    float lowFreqRumbleEnergy{0.0f};
+    float engineHarmonicEnergy{0.0f};
+};
+
 // Lock-free procedural 3D spatial audio mixer (stereo ILD panning, inverse-square attenuation,
 // Doppler pitch shift, procedural rain/engine harmonics, and acoustic zone delay-line reverb).
 // Uses Android NDK AAudio low-latency callback on Android (minSdk 35+) and pauses immediately
@@ -53,6 +59,15 @@ public:
 
     [[nodiscard]] bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
 
+    // Lock-free readout of smoothed acoustic transients for GPU FrameUniforms::audioReactiveParams
+    [[nodiscard]] AudioReactiveSnapshot latestReactiveSnapshot() const noexcept {
+        return {
+            rainImpactEnergy_.load(std::memory_order_relaxed),
+            lowFreqRumbleEnergy_.load(std::memory_order_relaxed),
+            engineHarmonicEnergy_.load(std::memory_order_relaxed)
+        };
+    }
+
     // Pure helper exposed for unit testing Doppler ratio bounds
     static float computeDopplerRatio(const math::Vec3& listenerPos,
                                      const math::Vec3& listenerVel,
@@ -64,6 +79,9 @@ private:
     std::array<SpatialAudioParams, 2> paramBuffers_{};
     std::atomic<uint32_t> activeParamIndex_{0U};
     std::atomic<bool> running_{false};
+    std::atomic<float> rainImpactEnergy_{0.0f};
+    std::atomic<float> lowFreqRumbleEnergy_{0.0f};
+    std::atomic<float> engineHarmonicEnergy_{0.0f};
 
     // Audio-thread private DSP state (never touched by game thread while running)
     uint32_t noiseState_{0x9E3779B9U};

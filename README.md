@@ -1,25 +1,19 @@
-# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 2 Engine & Vertical Slice
+# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 3 Render Graph Engine & Vertical Slice
 
-Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 TBDR 一人称オープンワールド 3D ゲームプロジェクト。
+Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 宣言的 Render Graph 搭載一人称オープンワールド 3D ゲームエンジン。
 
 ## ドキュメント
 - ストーリー・5 地区都市構成・ルックデブ仕様：[docs/WORLD_AND_STORY_DESIGN.md](docs/WORLD_AND_STORY_DESIGN.md)
-- システムアーキテクチャ・Vulkan 1.3 TBDR グラフィック・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
-- サプライチェーン構成（CycloneDX 1.5 SBOM）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
+- システムアーキテクチャ・Vulkan 1.3 Render Graph・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
+- サプライチェーン構成（CycloneDX 1.5 SBOM v4）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
 
-## Phase 2 実装済みコア機能
-- **TBDR 2-Subpass Deferred PBR + 4 段安定 CSM**：`R8G8B8A8` + `A2B10G10R10` + `B10G11R11` + `D32_SFLOAT`（Reverse-Z）をオンチップタイルメモリで処理し、前段の 4 段 CSM（Practical Split + Texel-Grid Snapping）から 8-tap 回転ポアソンソフトシャドウを評価。
-- **3D Interior Mapping・Qualcomm SGSR 2.0・高度グラフィックシェーダー（全 19 本 SPIR-V 1.6）**：
-  - フラグメント内 3D 室内レイキャスト（Interior Mapping）によるゼロ追加帯域の高層窓奥行き表現
-  - Qualcomm 公式 SGSR 2.0（BSD-3-Clause、SHA 固定）Vulkan 1.3 移植版＋YCoCg Variance Clipping TAAU フォールバック
-  - 1/2 解像度 GTAO、Reverse-Z Hi-Z、GGX Stochastic SSR、Sky-View 大気散乱 LUT、3D フロストゥムボリュメトリックフォグ、Dual-Kawase 物理ブルーム、256-bin ヒストグラム自動露出、GPU Compute スキニング、GPU カリング、AgX＋DoF＋CAS＋HDR10 ST.2084 PQ
-- **熱予算駆動ナラティブ天候（Thermal-Adaptive Atmosphere）**：ADPF Thermal API（10.5 秒レート制限遵守＋ヒステリシス制御）の発熱状態を海霧・スコール接近演出へ連動させ、遠景カリングを自然に統合。
-- **MIT `tinygltf` v3 + KTX2/ASTC 厳格ローダー**：SHA 固定 C11 メモリオンリー実装（`TG3_STRICT`、ファイルシステム I/O 無効）＋ASTC フォーマット・DoS サイズ上限検査。
-- **4 輪 Pacejka 車両物理・空間ハッシュ群衆 AI・AAudio 3D 音響・Android 16 ハプティクス**：
-  - 路面濡れ度 `rainWetness` 連動のタイヤ摩擦変化（乾路面 μ=1.06 → 豪雨 μ=0.58）と 6 速 AT コックピット計器
-  - O(1) 空間ハッシュ回避・信号制御・雨天傘行動・3 段階距離 LOD（30Hz / 10Hz / 2Hz）群衆＆交通 AI
-  - NDK `AAudio` 低遅延ロックフリー 3D 立体音響（ドップラー・雨音・エンジン倍音・高架下/ガレージリバーブ、`onPause` 即時停止で Android 17 Background audio hardening 準拠）＋Android 16 `BasicEnvelopeBuilder` ハプティクス
-- **セキュリティ＆ビルド品質ゲート**：`INTERNET`・危険権限ゼロ（通常権限はハプティクス用 `VIBRATE` のみ）、単一エイリアス StrongBox/TEE AES-256-GCM 原子 2 世代セーブ、起動時 SHA-256 SPIR-V 自己整合性検証（フェイルクローズ）、Debug + `llvm-strip` 済み Release APK＋シンボル分離保管、16KB ELF/GNU_RELRO/ZipAlign 検証。
+## Phase 3 実装済みコア機能（`0.3.0-phase3`）
+- **宣言的 Vulkan Render Graph（DAG）＋自動バリア／一時メモリエイリアシング**：`graphics/render_graph.hpp/.cpp` が Kahn トポロジカルソート・循環依存フェイルクローズ検出・自動バリア／レイアウト遷移・非重複区間エイリアシングを実行し、`VulkanTbdrRenderer` が全 21 SPIR-V 1.6 シェーダー基盤を統合駆動。
+- **フルオブジェクト Motion Vector（`R16G16_SFLOAT`）＋Qualcomm SGSR 2.0／TAAU 実稼働**：静的都市＋動的車両 9 台＋傘対応歩行者 36 名が `dynamic_entity.vert` 経由でオブジェクト単位の速度ベクトルを出力し、SGSR 2.0 2 パス（`sgsr2_convert` / `sgsr2_upscale`、BSD-3-Clause）または TAAU フォールバックを実フレームで実行。
+- **ライブコンピュート＆ポストプロセス統合**：GPU 16 ボーン Compute スキニング（`skinning.comp`）、GPU カリング（`gpu_cull.comp`）、Sky-View LUT（`sky_lut.comp`）、4 段安定 CSM（`shadow_csm.vert`）、タイル完結 3D Interior Mapping（`gbuffer_city.frag`）、Reverse-Z Hi-Z（`hiz_downsample.comp`）、1/2 解像度 GTAO（`gtao_halfres.comp`）、3D フロストゥムボリュメトリックフォグ（`volumetric_fog.comp`）、GGX Stochastic SSR（`ssr_stochastic.comp`）、選択的 `VK_KHR_ray_query` 濡れ路面マイクロ反射（`rt_reflections_rq.comp`、ハードウェア検出時起動）、Dual-Kawase 3 パスブルーム（`bloom_kawase.comp`）、256-bin ヒストグラム自動露出（`auto_exposure_hist.comp`）、AgX＋CAS＋DoF＋HDR10 ST.2084 PQ 最終合成（`post_agx_hdr.frag`）。
+- **自己修復型フレーム制御＆Android 17 異常検知連携**：`RenderGraphGovernor` が Vulkan GPU タイムスタンプ・ADPF 熱余裕度（10.5 秒周期＋Thermal-Adaptive Atmosphere）・Android 17 `ProfilingManager` `TRIGGER_TYPE_ANOMALY`（`AnomalyProfilerBridge.java`）を閉ループ統合し、スパイクやメモリ上限接近時に 1〜2 フレームでパス縮退・キャッシュ解放を実行。
+- **ロックフリー音響連動ワールド同期（Audio-Reactive Coupling）**：`SpatialAudioEngine`（NDK `AAudio`、`onPause` 即停止）から降雨衝撃・低周波・エンジン倍音エネルギーをロックフリー原子値で GPU UBO へ還元し、水たまり波紋・雨粒ストリーク・ネオン微小フリッカーへ同期。
+- **統合セキュリティ＆5 段階品質ゲート**：`INTERNET`・危険権限ゼロ（通常権限はハプティクス用 `VIBRATE` のみ）、全 21 SPIR-V＋GLB＋KTX2 資産の単一 SHA-256 マニフェスト（`assets/integrity.sha256`）起動時定数時間検証（フェイルクローズ）、Debug 専用 `VK_LAYER_KHRONOS_validation` 自動有効化、MIT `tinygltf` v3 厳格ローダー、StrongBox/TEE AES-256-GCM 原子 2 世代セーブ、16KB ELF / `GNU_RELRO` (`0x4000` + 専用 `LOAD` 分離) 検証、`llvm-strip` 済み Release APK＋分離シンボル。
 
 ## ビルド＆全 5 品質ゲート検証
 ```bash

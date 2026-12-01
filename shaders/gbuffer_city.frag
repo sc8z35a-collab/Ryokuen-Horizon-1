@@ -7,8 +7,9 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     vec4 cameraPosTime;      // xyz=cameraPos, w=elapsedSeconds
     vec4 sunDirIntensity;    // xyz=sunDir, w=sunIlluminance
     vec4 weatherParams;      // x=timeOfDay(0..24), y=rainWetness(0..1), z=fogDensity, w=exposureEv
-    vec4 screenParams;       // x=width, y=height, z=drsScale, w=hdrOutputMode
+    vec4 screenParams;        // x=width, y=height, z=drsScale, w=hdrOutputMode
     vec4 jitterParams;
+    vec4 audioReactiveParams; // x=rainImpact, y=lowFreqRumble, z=engineHarmonic, w=thermalFogFloor
     uint activeLightCount;
     uint qualityFlags;
     uint frameIndex;
@@ -20,12 +21,14 @@ layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inUv;
 layout(location = 3) in vec4 inBaseColor;
 layout(location = 4) in vec4 inMaterialParams; // x=metallic, y=roughness, z=shadingModel, w=emissiveIntensity
-layout(location = 5) in vec4 inPrevClipPos;
+layout(location = 5) in vec4 inCurrClipPos;
+layout(location = 6) in vec4 inPrevClipPos;
 
-// Compact TBDR G-Buffer (128-bit/px with D32_SFLOAT depth)
-layout(location = 0) out vec4 outGbuf0; // RGB: Albedo, A: Metallic
-layout(location = 1) out vec4 outGbuf1; // RG: Octahedral World Normal (10b+10b), B: Roughness (10b), A: ShadingModel (2b)
-layout(location = 2) out vec3 outGbuf2; // RGB: HDR Emissive / Interior Mapping Radiance (B10G11R11_UFLOAT)
+// Compact TBDR G-Buffer + R16G16_SFLOAT Full-Object Motion Vector target
+layout(location = 0) out vec4 outGbuf0;     // RGB: Albedo, A: Metallic
+layout(location = 1) out vec4 outGbuf1;     // RG: Octahedral World Normal (10b+10b), B: Roughness (10b), A: ShadingModel (2b)
+layout(location = 2) out vec3 outGbuf2;     // RGB: HDR Emissive / Interior Mapping Radiance (B10G11R11_UFLOAT)
+layout(location = 3) out vec2 outVelocity;  // RG: Screen-space UV velocity (currUv - prevUv, R16G16_SFLOAT)
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -233,12 +236,14 @@ void main() {
         float dampFactor = mix(1.0, 0.52, rainWetness * 0.75);
         albedo *= mix(dampFactor, 0.36, puddleMask);
 
-        vec2 rippleCell = floor(p * 2.6);
-        vec2 rippleLocal = fract(p * 2.6) - 0.5;
-        float phase = fract(time * 1.35 + hash12(rippleCell));
+        float audioRainBoost = 1.0 + clamp(uFrame.audioReactiveParams.x, 0.0, 1.0) * 0.65;
+        float audioRumble = clamp(uFrame.audioReactiveParams.y, 0.0, 1.0);
+        vec2 rippleCell = floor(p * (2.6 + audioRumble * 0.45));
+        vec2 rippleLocal = fract(p * (2.6 + audioRumble * 0.45)) - 0.5;
+        float phase = fract(time * (1.35 + audioRainBoost * 0.25) + hash12(rippleCell));
         float dist = length(rippleLocal);
-        float ring = sin((dist - phase * 0.45) * 48.0) * exp(-dist * 8.0) * (1.0 - phase) * rainWetness;
-        vec2 rippleGrad = normalize(rippleLocal + vec2(1e-4)) * ring * 0.065 * puddleMask;
+        float ring = sin((dist - phase * 0.45) * 48.0) * exp(-dist * 8.0) * (1.0 - phase) * rainWetness * audioRainBoost;
+        vec2 rippleGrad = normalize(rippleLocal + vec2(1e-4)) * ring * (0.065 + audioRumble * 0.025) * puddleMask;
 
         vec3 perturbed = normalize(N + vec3(nx * 0.16 * (1.0 - puddleMask) + rippleGrad.x,
                                             0.0,
@@ -247,9 +252,17 @@ void main() {
         roughness = mix(mix(roughness, 0.26, rainWetness * 0.65), 0.04, puddleMask);
     }
 
-    emissive = clamp(emissive, vec3(0.0), vec3(64.0));
+    // Subtle lock-free audio-reactive neon micro-pulsation driven by engine/urban low-frequency energy
+    float neonPulse = 1.0 + clamp(uFrame.audioReactiveParams.z, 0.0, 1.0) * 0.08 * sin(time * 24.0 + inWorldPos.x * 0.3);
+    emissive = clamp(emissive * neonPulse, vec3(0.0), vec3(64.0));
+
+    // Unjittered UV-space motion vector (currUv - prevUv) for SGSR 2.0 & TAAU
+    vec2 currNdc = inCurrClipPos.xy / max(inCurrClipPos.w, 1e-5);
+    vec2 prevNdc = inPrevClipPos.xy / max(inPrevClipPos.w, 1e-5);
+    vec2 velocityUv = (currNdc - prevNdc) * 0.5;
 
     outGbuf0 = vec4(clamp(albedo, 0.0, 1.0), metallic);
     outGbuf1 = vec4(octEncode(N), roughness, float(shadingModel) / 3.0);
     outGbuf2 = emissive;
+    outVelocity = velocityUv;
 }

@@ -138,6 +138,10 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
     const float engineFreqHz = p.inVehicle ? std::clamp(p.engineRpm / 60.0f * 2.0f, 28.0f, 260.0f) : 0.0f;
     const float beaconFreqHz = 110.0f * doppler;
 
+    float accumRain = 0.0f;
+    float accumRumble = 0.0f;
+    float accumEngine = 0.0f;
+
     for (size_t i = 0; i < numFrames; ++i) {
         // Fast xorshift32 white noise -> pink-ish lowpass rain texture
         uint32_t x = noiseState_;
@@ -148,14 +152,18 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
         rainFilterL_ += (wnL - rainFilterL_) * 0.16f;
         rainFilterR_ += (wnR - rainFilterR_) * 0.16f;
 
-        float sampleL = rainFilterL_ * rainGain;
-        float sampleR = rainFilterR_ * rainGain;
+        const float rainL = rainFilterL_ * rainGain;
+        const float rainR = rainFilterR_ * rainGain;
+        float sampleL = rainL;
+        float sampleR = rainR;
+        accumRain += std::fabs(rainL) + std::fabs(rainR);
 
         // Spatialized city transformer/highway hum with Doppler shift
         beaconPhase_ = std::fmod(beaconPhase_ + beaconFreqHz * invSr, 1.0f);
         const float hum = std::sin(beaconPhase_ * 2.0f * math::kPi) * 0.10f * beaconAtten;
         sampleL += hum * panL;
         sampleR += hum * panR;
+        accumRumble += std::fabs(hum);
 
         // Procedural multi-harmonic vehicle engine synthesis when driving
         if (p.inVehicle && engineFreqHz > 1.0f) {
@@ -164,6 +172,7 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
             const float eng = (0.55f * std::sin(ph) + 0.30f * std::sin(2.0f * ph) + 0.15f * std::sin(3.0f * ph)) * 0.14f;
             sampleL += eng;
             sampleR += eng;
+            accumEngine += std::fabs(eng);
         }
 
         // Acoustic zone delay-line reverb
@@ -180,6 +189,16 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
         interleavedOut[i * 2U] = outL;
         interleavedOut[i * 2U + 1U] = outR;
     }
+
+    // Lock-free publication of normalized [0..1] audio-reactive energies to GPU FrameUniforms
+    const float invN = 1.0f / static_cast<float>(numFrames);
+    const float rainNorm = std::clamp(accumRain * invN * 9.0f, 0.0f, 1.0f);
+    const float zoneRumbleBoost = (p.zone == AcousticZone::UnderpassEcho) ? 0.35f : 0.0f;
+    const float rumbleNorm = std::clamp(accumRumble * invN * 14.0f + zoneRumbleBoost, 0.0f, 1.0f);
+    const float engineNorm = std::clamp(accumEngine * invN * 12.0f, 0.0f, 1.0f);
+    rainImpactEnergy_.store(rainNorm, std::memory_order_relaxed);
+    lowFreqRumbleEnergy_.store(rumbleNorm, std::memory_order_relaxed);
+    engineHarmonicEnergy_.store(engineNorm, std::memory_order_relaxed);
 }
 
 } // namespace ryokuen::audio
