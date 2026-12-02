@@ -2,8 +2,10 @@
 
 #include "../core/math.hpp"
 #include "../world/dynamic_entities.hpp"
+#include "vk_geometry_arena.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -74,5 +76,145 @@ inline RtBubbleSelection selectRayQueryBubbleInstances(
     }
     return out;
 }
+
+// Host-testable 9-Slot Async Arena BLAS Budget Planner (Phase 6 / Q74:A)
+// Schedules at most 1 closest unbuilt/stale arena cell BLAS build per frame while strictly
+// enforcing a hard memory ceiling to stay safe under Android 17 MemoryLimiter.
+struct ArenaBlasBuildJob {
+    uint32_t slotIndex{0U};
+    uint64_t cellKey{0ULL};
+    uint32_t vertexCount{0U};
+    uint32_t indexCount{0U};
+    uint64_t vertexByteOffset{0ULL};
+    uint64_t indexByteOffset{0ULL};
+    float distanceMeters{0.0f};
+};
+
+struct ArenaBlasSlotRecord {
+    bool built{false};
+    uint64_t cellKey{0ULL};
+    uint32_t indexCount{0U};
+    uint64_t estimatedAsBytes{0ULL};
+    uint64_t lastBuiltFrame{0ULL};
+};
+
+class ArenaBlasBudgetPlanner {
+public:
+    static constexpr uint32_t kSlotCount = GeometryArenaPlanner::kSlotCount;
+    static constexpr uint64_t kMaxArenaBlasTotalBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB cap
+
+    void reset() noexcept {
+        records_.fill(ArenaBlasSlotRecord{});
+        totalBuilds_ = 0ULL;
+        totalInvalidations_ = 0ULL;
+    }
+
+    // Returns up to maxBuildsPerFrame (default 1) closest resident arena slots needing BLAS build.
+    std::vector<ArenaBlasBuildJob> planBuilds(
+        const math::Vec3& cameraPos,
+        const std::array<ArenaSlotState, kSlotCount>& arenaSlots,
+        uint64_t frameTick,
+        uint32_t maxBuildsPerFrame = 1U,
+        uint32_t maxSupportedSlots = kSlotCount) {
+        const uint32_t slotLimit = std::min(maxSupportedSlots, kSlotCount);
+
+        // 1. Invalidate any BLAS slot whose GeometryArena cell was evicted or replaced
+        uint64_t residentBytes = 0ULL;
+        for (uint32_t i = 0U; i < kSlotCount; ++i) {
+            const auto& a = arenaSlots[i];
+            auto& r = records_[i];
+            const bool matches = (i < slotLimit) && a.occupied && (a.indexCount >= 3U) &&
+                                 r.built && (r.cellKey == a.cellKey) && (r.indexCount == a.indexCount);
+            if (r.built && !matches) {
+                r = ArenaBlasSlotRecord{};
+                ++totalInvalidations_;
+            } else if (r.built) {
+                residentBytes += r.estimatedAsBytes;
+            }
+        }
+
+        // 2. Gather unbuilt resident arena slots sorted by distance to camera (closest first)
+        struct Pending {
+            uint32_t slot;
+            float dist;
+            uint64_t estBytes;
+        };
+        std::vector<Pending> pending;
+        pending.reserve(slotLimit);
+        for (uint32_t i = 0U; i < slotLimit; ++i) {
+            const auto& a = arenaSlots[i];
+            if (!a.occupied || a.vertexCount == 0U || a.indexCount < 3U || records_[i].built) {
+                continue;
+            }
+            const math::Vec3 center{
+                static_cast<float>(a.coord.x) * world::WorldStreamer::kCellSizeMeters,
+                0.0f,
+                static_cast<float>(a.coord.z) * world::WorldStreamer::kCellSizeMeters
+            };
+            const uint64_t estBytes = static_cast<uint64_t>(a.indexCount) * 24ULL;
+            pending.push_back({i, math::length(center - cameraPos), estBytes});
+        }
+        std::sort(pending.begin(), pending.end(), [](const Pending& lhs, const Pending& rhs) {
+            if (lhs.dist != rhs.dist) {
+                return lhs.dist < rhs.dist;
+            }
+            return lhs.slot < rhs.slot;
+        });
+
+        const uint32_t budget = std::max(maxBuildsPerFrame, 1U);
+        std::vector<ArenaBlasBuildJob> jobs;
+        jobs.reserve(std::min<size_t>(pending.size(), budget));
+        for (const auto& p : pending) {
+            if (jobs.size() >= budget) {
+                break;
+            }
+            if (residentBytes + p.estBytes > kMaxArenaBlasTotalBytes) {
+                continue;
+            }
+            const auto& a = arenaSlots[p.slot];
+            ArenaBlasBuildJob job{};
+            job.slotIndex = p.slot;
+            job.cellKey = a.cellKey;
+            job.vertexCount = a.vertexCount;
+            job.indexCount = a.indexCount;
+            job.vertexByteOffset = static_cast<uint64_t>(p.slot) * GeometryArenaPlanner::kSlotVertexStrideBytes;
+            job.indexByteOffset = static_cast<uint64_t>(p.slot) * GeometryArenaPlanner::kSlotIndexStrideBytes;
+            job.distanceMeters = p.dist;
+
+            records_[p.slot].built = true;
+            records_[p.slot].cellKey = a.cellKey;
+            records_[p.slot].indexCount = a.indexCount;
+            records_[p.slot].estimatedAsBytes = p.estBytes;
+            records_[p.slot].lastBuiltFrame = frameTick;
+            residentBytes += p.estBytes;
+            ++totalBuilds_;
+            jobs.push_back(job);
+        }
+        return jobs;
+    }
+
+    [[nodiscard]] const std::array<ArenaBlasSlotRecord, kSlotCount>& records() const noexcept { return records_; }
+    [[nodiscard]] uint32_t builtSlotCount() const noexcept {
+        uint32_t n = 0U;
+        for (const auto& r : records_) {
+            if (r.built) ++n;
+        }
+        return n;
+    }
+    [[nodiscard]] uint64_t estimatedResidentBytes() const noexcept {
+        uint64_t bytes = 0ULL;
+        for (const auto& r : records_) {
+            if (r.built) bytes += r.estimatedAsBytes;
+        }
+        return bytes;
+    }
+    [[nodiscard]] uint64_t totalBuilds() const noexcept { return totalBuilds_; }
+    [[nodiscard]] uint64_t totalInvalidations() const noexcept { return totalInvalidations_; }
+
+private:
+    std::array<ArenaBlasSlotRecord, kSlotCount> records_{};
+    uint64_t totalBuilds_{0ULL};
+    uint64_t totalInvalidations_{0ULL};
+};
 
 } // namespace ryokuen::graphics

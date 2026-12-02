@@ -239,8 +239,13 @@ bool VulkanGeometryArena::createBuffer(VkPhysicalDevice physDevice,
         return false;
     }
 
+    VkMemoryAllocateFlagsInfo flagsInfo{};
+    flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = ((usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0U) ? &flagsInfo : nullptr;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = memIdx;
     if (vkAllocateMemory(device, &mai, nullptr, &out.memory) != VK_SUCCESS ||
@@ -298,9 +303,11 @@ bool VulkanGeometryArena::buildHlodUnitSkylineMesh(VkPhysicalDevice physDevice, 
 
 bool VulkanGeometryArena::initialize(VkPhysicalDevice physDevice,
                                      VkDevice device,
-                                     core::MemoryBudgetManager& budget) {
+                                     core::MemoryBudgetManager& budget,
+                                     bool enableRayTracingInput) {
     shutdown(device);
     planner_.reset();
+    rtInputEnabled_ = enableRayTracingInput;
 
     const VkDeviceSize totalRequired =
         GeometryArenaPlanner::kTotalVertexArenaBytes +
@@ -314,14 +321,18 @@ bool VulkanGeometryArena::initialize(VkPhysicalDevice physDevice,
     const VkMemoryPropertyFlags devFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     const VkMemoryPropertyFlags hostFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkBufferUsageFlags rtGeoExtra = enableRayTracingInput
+        ? (VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
+        : 0U;
 
     if (!createBuffer(physDevice, device,
                       GeometryArenaPlanner::kTotalVertexArenaBytes,
-                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rtGeoExtra,
                       devFlags, false, vertexArena_) ||
         !createBuffer(physDevice, device,
                       GeometryArenaPlanner::kTotalIndexArenaBytes,
-                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rtGeoExtra,
                       devFlags, false, indexArena_)) {
         shutdown(device);
         return false;
@@ -363,6 +374,7 @@ void VulkanGeometryArena::shutdown(VkDevice device) noexcept {
     }
     hlodUnitIndexCount_ = 0U;
     activeHlodCount_ = 0U;
+    rtInputEnabled_ = false;
     planner_.reset();
     initialized_ = false;
 }
@@ -408,19 +420,24 @@ void VulkanGeometryArena::recordUploadsAndSync(VkCommandBuffer cmd,
     vkCmdCopyBuffer(cmd, stagingRing_[f].buffer, vertexArena_.buffer, 1U, &vbCopy);
     vkCmdCopyBuffer(cmd, stagingRing_[f].buffer, indexArena_.buffer, 1U, &ibCopy);
 
+    const VkPipelineStageFlags dstStages = rtInputEnabled_
+        ? (VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR)
+        : VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    const VkAccessFlags rtReadAccess = rtInputEnabled_ ? VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR : 0U;
+
     std::array<VkBufferMemoryBarrier, 2> barriers{{
         {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
-         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | rtReadAccess,
          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
          vertexArena_.buffer, job.vertexByteOffset, vbBytes},
         {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
-         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDEX_READ_BIT,
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDEX_READ_BIT | rtReadAccess,
          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
          indexArena_.buffer, job.indexByteOffset, ibBytes}
     }};
     vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                         dstStages,
                          0U, 0U, nullptr,
                          static_cast<uint32_t>(barriers.size()), barriers.data(),
                          0U, nullptr);
@@ -446,6 +463,26 @@ void VulkanGeometryArena::recordDrawStreamedCells(VkCommandBuffer cmd, uint32_t&
         vkCmdDrawIndexed(cmd, s.indexCount, 1U, firstIndex, vertexOffset, 0U);
         ++ioDrawCalls;
     }
+}
+
+void VulkanGeometryArena::recordDrawStreamedCellsIndirectCount(
+    VkCommandBuffer cmd,
+    VkBuffer indirectCmdBuffer,
+    VkBuffer drawCountBuffer,
+    uint32_t maxDrawCount,
+    PFN_vkCmdDrawIndexedIndirectCount pfnDrawIndirectCount,
+    uint32_t& ioDrawCalls) const {
+    if (!initialized_ || maxDrawCount == 0U) return;
+    if (pfnDrawIndirectCount == nullptr || indirectCmdBuffer == VK_NULL_HANDLE || drawCountBuffer == VK_NULL_HANDLE) {
+        recordDrawStreamedCells(cmd, ioDrawCalls);
+        return;
+    }
+    const VkDeviceSize zeroOffset = 0ULL;
+    vkCmdBindVertexBuffers(cmd, 0U, 1U, &vertexArena_.buffer, &zeroOffset);
+    vkCmdBindIndexBuffer(cmd, indexArena_.buffer, 0U, VK_INDEX_TYPE_UINT32);
+    pfnDrawIndirectCount(cmd, indirectCmdBuffer, 0ULL, drawCountBuffer, 0ULL,
+                         maxDrawCount, static_cast<uint32_t>(sizeof(VkDrawIndexedIndirectCommand)));
+    ++ioDrawCalls;
 }
 
 void VulkanGeometryArena::recordDrawHlodSkyline(VkCommandBuffer cmd,

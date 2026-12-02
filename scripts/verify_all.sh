@@ -35,6 +35,7 @@ if command -v clang-tidy >/dev/null 2>&1; then
         app/src/main/cpp/graphics/vulkan_probe.cpp \
         app/src/main/cpp/graphics/csm_calculator.cpp \
         app/src/main/cpp/graphics/render_graph.cpp \
+        app/src/main/cpp/graphics/scene_lighting_culler.cpp \
         app/src/main/cpp/graphics/vk_memory_pool.cpp \
         app/src/main/cpp/graphics/vk_geometry_arena.cpp \
         app/src/main/cpp/assets/asset_loader.cpp \
@@ -45,13 +46,26 @@ else
     echo "WARN: clang-tidy not found, skipping."
 fi
 
-# Android 17 Safer Native DCL & Device Harness Syntax Pre-Compliance Check (Q67:A, Q70:A)
+# Android 17 Safer Native DCL, APK v3.2 PQC Script & APA Perfetto Config Compliance Check (Q67:A, Q75:A, Q76:A)
 if grep -rnE "System\.load\(|DexClassLoader|PathClassLoader|dlopen\(" app/src/main/java app/src/main/cpp; then
     echo "ERROR: Forbidden dynamic code loading call found (violates Android 17 Safer Native DCL policy)!" >&2
     exit 1
 fi
 bash -n scripts/device_bench_poco_f7.sh
-echo "[Compliance Gate] Android 17 Safer Native DCL (static loadLibrary only) & device_bench_poco_f7.sh syntax OK."
+bash -n scripts/sign_apk_v32_pqc.sh
+./scripts/sign_apk_v32_pqc.sh --check-env
+python3 - "${ROOT_DIR}/scripts/apa_perfetto_poco_f7.pbtxt" <<'PY'
+import sys
+txt = open(sys.argv[1], "r", encoding="utf-8").read()
+required = ["RING_BUFFER", "com.ryokuen.horizon", "android.gpu.memory", "gpu.renderstages", "gpu.counters", "android.surfaceflinger.frametimeline"]
+missing = [r for r in required if r not in txt]
+if missing:
+    sys.exit(f"ERROR: apa_perfetto_poco_f7.pbtxt missing required APA entries: {missing}")
+if txt.count("{") != txt.count("}"):
+    sys.exit("ERROR: apa_perfetto_poco_f7.pbtxt has unbalanced braces!")
+print("[APA Perfetto Gate] scripts/apa_perfetto_poco_f7.pbtxt validated OK.")
+PY
+echo "[Compliance Gate] Android 17 Safer Native DCL, v3.2 PQC script, APA Perfetto config & device harness OK."
 
 echo "============================================================"
 echo " [4/5] Direct Android Debug & Stripped Release APK Gate"
@@ -105,5 +119,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 5 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 6 QUALITY GATES PASSED"
 echo "============================================================"

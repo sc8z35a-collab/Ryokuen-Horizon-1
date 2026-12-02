@@ -98,7 +98,8 @@ public:
 
     bool initialize(VkPhysicalDevice physDevice,
                     VkDevice device,
-                    core::MemoryBudgetManager& budget);
+                    core::MemoryBudgetManager& budget,
+                    bool enableRayTracingInput = false);
 
     void shutdown(VkDevice device) noexcept;
 
@@ -109,8 +110,16 @@ public:
                               const world::WorldStreamer& streamer,
                               uint64_t frameTick);
 
-    // Draws all currently resident uploaded 3x3 streamed cells from the single pre-allocated arena
+    // Draws all currently resident uploaded 3x3 streamed cells from the single pre-allocated arena (CPU fallback / CSM)
     void recordDrawStreamedCells(VkCommandBuffer cmd, uint32_t& ioDrawCalls) const;
+
+    // GPU-driven 1-call indirect count draw over the unified 9-slot arena using gpu_cull.comp output (Q73:A)
+    void recordDrawStreamedCellsIndirectCount(VkCommandBuffer cmd,
+                                              VkBuffer indirectCmdBuffer,
+                                              VkBuffer drawCountBuffer,
+                                              uint32_t maxDrawCount,
+                                              PFN_vkCmdDrawIndexedIndirectCount pfnDrawIndirectCount,
+                                              uint32_t& ioDrawCalls) const;
 
     // Draws all distant outer cells (up to 16) in a single instanced Octahedral HLOD skyline draw call
     void recordDrawHlodSkyline(VkCommandBuffer cmd,
@@ -124,6 +133,11 @@ public:
     [[nodiscard]] uint32_t residentSlotCount() const noexcept { return planner_.occupiedSlotCount(); }
     [[nodiscard]] uint32_t activeHlodCount() const noexcept { return activeHlodCount_; }
     [[nodiscard]] bool hasPendingUploads() const noexcept { return planner_.pendingUploadCount() > 0U; }
+    [[nodiscard]] VkBuffer vertexBuffer() const noexcept { return vertexArena_.buffer; }
+    [[nodiscard]] VkBuffer indexBuffer() const noexcept { return indexArena_.buffer; }
+    [[nodiscard]] const std::array<ArenaSlotState, GeometryArenaPlanner::kSlotCount>& slots() const noexcept {
+        return planner_.slots();
+    }
     [[nodiscard]] uint64_t totalArenaBytes() const noexcept {
         return GeometryArenaPlanner::kTotalVertexArenaBytes + GeometryArenaPlanner::kTotalIndexArenaBytes;
     }
@@ -158,6 +172,7 @@ private:
     std::array<ArenaBuffer, kFramesInFlight> hlodInstanceBuffers_{};
     uint32_t hlodUnitIndexCount_{0U};
     uint32_t activeHlodCount_{0U};
+    bool rtInputEnabled_{false};
     bool initialized_{false};
 };
 #endif

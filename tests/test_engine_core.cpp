@@ -12,6 +12,7 @@
 #include "gameplay/mission_director.hpp"
 #include "graphics/csm_calculator.hpp"
 #include "graphics/render_graph.hpp"
+#include "graphics/scene_lighting_culler.hpp"
 #include "graphics/vk_geometry_arena.hpp"
 #include "graphics/vk_memory_pool.hpp"
 #include "graphics/vk_raytracing_plan.hpp"
@@ -897,6 +898,211 @@ void testPlayAssetDeliveryTextureCompressionPacksFromDisk() {
     RYK_CHECK(parseKtx2Header(etc2Bytes, etc2Info) && !etc2Info.isAstcLdr && etc2Info.vkFormat == 147U);
 }
 
+void testGtaoViewNormalInvarianceAndSkyLutUvRoundTrip() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. GTAO world->view normal rotation invariance across 16 camera yaws & pitches (Q71:A)
+    for (int i = 0; i < 16; ++i) {
+        const float yaw = static_cast<float>(i) * (2.0f * kPi / 16.0f);
+        const float pitch = ((i % 3) - 1) * 0.35f;
+        const Vec3 fwd = normalize({std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)});
+        const Vec3 eye{12.0f, 3.0f, -8.0f};
+        const Mat4 view = lookAt(eye, eye + fwd, {0.0f, 1.0f, 0.0f});
+
+        // A wall facing directly toward the camera has worldNormal = -fwd -> MUST map to viewNormal = (0, 0, +1)
+        const Vec3 facingViewN = transformWorldNormalToView(view, -fwd);
+        RYK_CHECK(std::fabs(length(facingViewN) - 1.0f) < 1e-4f);
+        RYK_CHECK(facingViewN.z > 0.999f);
+        RYK_CHECK(std::fabs(facingViewN.x) < 1e-3f);
+        RYK_CHECK(std::fabs(facingViewN.y) < 1e-3f);
+
+        // Two orthogonal world normals must stay orthogonal after view transform
+        const Vec3 upViewN = transformWorldNormalToView(view, {0.0f, 1.0f, 0.0f});
+        const Vec3 rightWorld = normalize(cross(fwd, {0.0f, 1.0f, 0.0f}));
+        const Vec3 rightViewN = transformWorldNormalToView(view, rightWorld);
+        RYK_CHECK(std::fabs(dot(upViewN, rightViewN)) < 1e-4f);
+        RYK_CHECK(std::fabs(dot(facingViewN, rightViewN)) < 1e-4f);
+    }
+
+    // 2. Exact Sky LUT equirectangular non-linear horizon UV round-trip matching shaders/sky_lut.comp (Q71:A)
+    for (int azIdx = 0; azIdx < 12; ++azIdx) {
+        const float az = (static_cast<float>(azIdx) + 0.37f) * (2.0f * kPi / 12.0f);
+        for (int elIdx = -3; elIdx <= 3; ++elIdx) {
+            const float el = static_cast<float>(elIdx) * 0.42f; // [-1.26..+1.26] rad
+            const Vec3 dir = normalize({std::cos(el) * std::cos(az), std::sin(el), std::cos(el) * std::sin(az)});
+            const Vec2 uv = skyDirToLutUvHost(dir);
+            RYK_CHECK(uv.x >= 0.0f && uv.x <= 1.0f);
+            RYK_CHECK(uv.y >= 0.005f && uv.y <= 0.995f);
+
+            // Forward projection from shaders/sky_lut.comp
+            const float reconAz = uv.x * 2.0f * kPi;
+            const float vSigned = uv.y * 2.0f - 1.0f;
+            const float reconEl = ((vSigned < 0.0f) ? -1.0f : 1.0f) * vSigned * vSigned * (kPi * 0.5f);
+            const Vec3 reconDir{
+                std::cos(reconEl) * std::cos(reconAz),
+                std::sin(reconEl),
+                std::cos(reconEl) * std::sin(reconAz)
+            };
+            RYK_CHECK(dot(dir, reconDir) > 0.9999f);
+        }
+    }
+}
+
+void testReverseZFrustumCullingPreRotationAndArenaIndirectClusters() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    const std::array<uint32_t, 4> preRots{0x01U, 0x02U, 0x04U, 0x08U}; // 0, 90, 180, 270 deg
+    const std::array<float, 4> aspects{0.55f, 1.77f, 2.165f, 3.1f};
+    const Mat4 view = lookAt({0.0f, 5.0f, 0.0f}, {0.0f, 5.0f, -10.0f}, {0.0f, 1.0f, 0.0f});
+
+    for (uint32_t pre : preRots) {
+        for (float asp : aspects) {
+            const Mat4 rawProj = perspectiveReverseZ(70.0f * kDegToRad, asp, 0.12f, 300.0f);
+            const Mat4 proj = multiply(preRotationClipMatrix(pre), rawProj);
+            const Mat4 vp = multiply(proj, view);
+            const FrustumPlanes fr = extractVulkanReverseZFrustum(vp);
+
+            // Front visible point inside [near..far]
+            RYK_CHECK(sphereIntersectsFrustum(fr, {0.0f, 5.0f, -25.0f}, 1.0f));
+            // Behind camera -> culled
+            RYK_CHECK(!sphereIntersectsFrustum(fr, {0.0f, 5.0f, 25.0f}, 1.0f));
+            // Beyond far clip (300m) -> culled
+            RYK_CHECK(!sphereIntersectsFrustum(fr, {0.0f, 5.0f, -350.0f}, 2.0f));
+            // Far off to side & above -> culled
+            RYK_CHECK(!sphereIntersectsFrustum(fr, {260.0f, 5.0f, -25.0f}, 2.0f));
+            RYK_CHECK(!sphereIntersectsFrustum(fr, {0.0f, 220.0f, -25.0f}, 2.0f));
+        }
+    }
+
+    // Verify 9-slot arena cluster packing for gpu_cull.comp + vkCmdDrawIndexedIndirectCount (Q73:A)
+    ryokuen::world::WorldStreamer streamer(20290417U);
+    streamer.update({0.0f, 0.0f, 0.0f}, 9U);
+    GeometryArenaPlanner arena;
+    for (uint64_t f = 1ULL; f <= 10ULL; ++f) {
+        (void)arena.syncWithStreamer(streamer, f, 1U);
+    }
+    RYK_CHECK(arena.occupiedSlotCount() == 9U);
+
+    std::array<ClusterBoundsGpu, GeometryArenaPlanner::kSlotCount> clusters{};
+    const uint32_t clusterCount = buildArenaCullClusters(arena.slots(), clusters, 950.0f);
+    RYK_CHECK(clusterCount == 9U);
+    for (uint32_t i = 0U; i < clusterCount; ++i) {
+        RYK_CHECK(clusters[i].indexCount > 0U);
+        RYK_CHECK(clusters[i].firstIndex == i * GeometryArenaPlanner::kMaxIndicesPerSlot);
+        RYK_CHECK(clusters[i].vertexOffset == static_cast<int32_t>(i * GeometryArenaPlanner::kMaxVerticesPerSlot));
+        RYK_CHECK(clusters[i].sphereCenterRadius[3] >= 220.0f);
+    }
+}
+
+void testDynamicUrban32LightStreamerPriorityAndClamping() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    WorldStreamer streamer(20290417U);
+    const CityMeshData heroCity = generateRyokuenVerticalSlice(20290417U);
+    VehiclePhysics playerCar;
+    CrowdTrafficSimulation crowd;
+    crowd.initialize(24U, 8U);
+    DynamicEntitySceneSync dynSync;
+
+    // Test both central NeonCore and outer IndustrialPlant (-450, 0, -450)
+    const std::array<Vec3, 2> testPositions{{{0.0f, 2.0f, 0.0f}, {-450.0f, 2.0f, -450.0f}}};
+    for (const auto& pos : testPositions) {
+        streamer.update(pos, 9U);
+        playerCar.reset({pos.x, 0.0f, pos.z}, 0.0f);
+        crowd.step(0.016f, 0U, pos, 0.85f);
+        dynSync.buildFrameData(playerCar, crowd, 12.0f);
+
+        const Mat4 view = lookAt({pos.x, 4.0f, pos.z + 10.0f}, {pos.x, 2.0f, pos.z - 20.0f}, {0.0f, 1.0f, 0.0f});
+        const Mat4 proj = perspectiveReverseZ(70.0f * kDegToRad, 2.16f, 0.12f, 400.0f);
+        const FrustumPlanes fr = extractVulkanReverseZFrustum(multiply(proj, view));
+
+        std::array<CityLightGpu, 32> outLights{};
+        const uint32_t count = buildDynamicUrbanLightList(
+            {pos.x, 4.0f, pos.z + 10.0f}, fr, 22.5f, 0.90f,
+            heroCity.lights, dynSync.vehicleInstances(), streamer, 32U, outLights);
+
+        RYK_CHECK(count > 0U && count <= 32U);
+        bool foundPlayerHeadlight = false;
+        bool foundPlayerTaillight = false;
+        for (uint32_t i = 0U; i < count; ++i) {
+            RYK_CHECK(std::isfinite(outLights[i].posRadius[0]));
+            RYK_CHECK(std::isfinite(outLights[i].colorIntensity[3]));
+            RYK_CHECK(outLights[i].posRadius[3] >= 2.0f && outLights[i].posRadius[3] <= 45.0f);
+            RYK_CHECK(outLights[i].colorIntensity[3] >= 0.0f && outLights[i].colorIntensity[3] <= 48.0f);
+
+            const Vec3 lp{outLights[i].posRadius[0], outLights[i].posRadius[1], outLights[i].posRadius[2]};
+            if (length(lp - Vec3{pos.x, 0.9f, pos.z - 4.4f}) < 1.5f) {
+                foundPlayerHeadlight = true;
+            }
+            if (length(lp - Vec3{pos.x, 0.8f, pos.z + 2.7f}) < 1.5f) {
+                foundPlayerTaillight = true;
+            }
+        }
+        RYK_CHECK(foundPlayerHeadlight);
+        RYK_CHECK(foundPlayerTaillight);
+    }
+
+    // Budget cap honored (thermal reduction to 8 lights)
+    std::array<CityLightGpu, 32> cappedLights{};
+    const Mat4 view = lookAt({0.0f, 4.0f, 10.0f}, {0.0f, 2.0f, -20.0f}, {0.0f, 1.0f, 0.0f});
+    const FrustumPlanes fr = extractVulkanReverseZFrustum(multiply(perspectiveReverseZ(70.0f * kDegToRad, 2.0f, 0.12f, 300.0f), view));
+    const uint32_t capped = buildDynamicUrbanLightList(
+        {0.0f, 4.0f, 10.0f}, fr, 22.0f, 0.5f,
+        heroCity.lights, dynSync.vehicleInstances(), streamer, 8U, cappedLights);
+    RYK_CHECK(capped <= 8U);
+}
+
+void testArenaBlasBudgetPlannerClosestFirstCapAndInvalidation() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+
+    WorldStreamer streamer(20290417U);
+    GeometryArenaPlanner arena;
+    ArenaBlasBudgetPlanner blasPlanner;
+
+    streamer.update({0.0f, 0.0f, 0.0f}, 9U);
+    for (uint64_t f = 1ULL; f <= 9ULL; ++f) {
+        (void)arena.syncWithStreamer(streamer, f, 1U);
+    }
+    RYK_CHECK(arena.occupiedSlotCount() == 9U);
+
+    // Frame 1: must build strictly 1 BLAS and pick the closest cell (0,0) first
+    const auto job1 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, arena.slots(), 1ULL, 1U);
+    RYK_CHECK(job1.size() == 1U);
+    RYK_CHECK(job1[0].distanceMeters < 1.0f);
+    RYK_CHECK(blasPlanner.builtSlotCount() == 1U);
+
+    // Build remaining 8 cells over 8 frames (strict 1/frame cap)
+    for (uint64_t f = 2ULL; f <= 10ULL; ++f) {
+        const auto j = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, arena.slots(), f, 1U);
+        RYK_CHECK(j.size() <= 1U);
+    }
+    RYK_CHECK(blasPlanner.builtSlotCount() == 9U);
+    RYK_CHECK(blasPlanner.estimatedResidentBytes() <= ArenaBlasBudgetPlanner::kMaxArenaBlasTotalBytes);
+
+    // Traverse across city -> evicted/replaced arena slots must invalidate stale BLAS cleanly
+    for (uint64_t step = 0ULL; step < 120ULL; ++step) {
+        const float x = -600.0f + static_cast<float>(step) * 10.0f;
+        const float z = -450.0f + static_cast<float>(step) * 7.5f;
+        streamer.update({x, 0.0f, z}, 1U);
+        (void)arena.syncWithStreamer(streamer, 20ULL + step, 1U);
+        const auto jobs = blasPlanner.planBuilds({x, 0.0f, z}, arena.slots(), 20ULL + step, 1U);
+        RYK_CHECK(jobs.size() <= 1U);
+        RYK_CHECK(blasPlanner.estimatedResidentBytes() <= ArenaBlasBudgetPlanner::kMaxArenaBlasTotalBytes);
+    }
+    RYK_CHECK(blasPlanner.totalInvalidations() > 0ULL);
+    RYK_CHECK(blasPlanner.totalBuilds() > 9ULL);
+    std::printf("[ArenaBLAS 9-Slot Planner] Built=%u TotalBuilds=%llu Invalidations=%llu EstBytes=%llu KB\n",
+                blasPlanner.builtSlotCount(),
+                static_cast<unsigned long long>(blasPlanner.totalBuilds()),
+                static_cast<unsigned long long>(blasPlanner.totalInvalidations()),
+                static_cast<unsigned long long>(blasPlanner.estimatedResidentBytes() / 1024ULL));
+}
+
 } // namespace
 
 int main() {
@@ -922,7 +1128,11 @@ int main() {
     testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback();
     testGeometryArenaNineSlotsLruAndHlodPacking();
     testPlayAssetDeliveryTextureCompressionPacksFromDisk();
+    testGtaoViewNormalInvarianceAndSkyLutUvRoundTrip();
+    testReverseZFrustumCullingPreRotationAndArenaIndirectClusters();
+    testDynamicUrban32LightStreamerPriorityAndClamping();
+    testArenaBlasBudgetPlannerClosestFirstCapAndInvalidation();
 
-    std::printf("[Ryokuen Phase 5 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 6 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

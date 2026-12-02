@@ -21,11 +21,13 @@ struct alignas(16) SkyLutUniformsGpu {
 };
 
 struct alignas(16) GtaoUniformsGpu {
+    float view[16];
     float proj[16];
     float invProj[16];
     float resolutionParams[4];
     float gtaoSettings[4];
 };
+static_assert(sizeof(GtaoUniformsGpu) <= 256U, "GtaoUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) FroxelUniformsGpu {
     float invViewProj[16];
@@ -72,9 +74,9 @@ struct alignas(16) TaauUniformsGpu {
 
 struct SkinPushGpu {
     uint32_t vertexCount;
-    uint32_t boneOffset;
-    uint32_t dstOffset;
-    uint32_t maxBoneCount;
+    uint32_t pedestrianCount;
+    uint32_t bonesPerPedestrian;
+    uint32_t totalOutputVertices;
 };
 
 struct HiZPushGpu {

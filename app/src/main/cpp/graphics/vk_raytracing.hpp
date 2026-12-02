@@ -2,10 +2,12 @@
 
 #include "../core/math.hpp"
 #include "../world/dynamic_entities.hpp"
+#include "vk_geometry_arena.hpp"
 #include "vk_raytracing_plan.hpp"
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -21,13 +23,16 @@ struct RtBufferSlice {
     VkDeviceSize size{0ULL};
 };
 
-// Live Vulkan 1.3 VK_KHR_ray_query + VK_KHR_acceleration_structure manager (Q55:A)
-// Builds a one-time static city BLAS + vehicle BLAS and refits a bounded 35m dynamic bubble TLAS
-// per frame, dispatching shaders/rt_reflections_rq.comp only when ThermalTier::Nominal.
+// Live Vulkan 1.3 VK_KHR_ray_query + VK_KHR_acceleration_structure manager (Q55:A, Q74:A)
+// Maintains static hero-city BLAS + vehicle BLAS + up to 9 pre-allocated per-slot async Arena BLAS
+// (1-cell/frame closest-first GPU build, zero gameplay vkAllocateMemory) and refits the bounded
+// 35m TLAS per frame, dispatching shaders/rt_reflections_rq.comp with unified Sky LUT & dynamic uLights.
 class VulkanRayQueryContext {
 public:
+    static constexpr uint32_t kMaxArenaBlasSlots = GeometryArenaPlanner::kSlotCount;
     static constexpr uint32_t kMaxDynamicBubbleInstances = 24U;
-    static constexpr uint32_t kMaxTotalTlasInstances = 1U + kMaxDynamicBubbleInstances; // 1 static city + 24 dynamic
+    static constexpr uint32_t kMaxTotalTlasInstances =
+        1U + kMaxArenaBlasSlots + kMaxDynamicBubbleInstances; // 1 hero + 9 arena + 24 dynamic = 34
     static constexpr float kBubbleRadiusMeters = 35.0f;
 
     VulkanRayQueryContext() = default;
@@ -50,31 +55,42 @@ public:
                     VkBuffer vehicleVertexBuffer,
                     uint32_t vehicleVertexCount,
                     VkBuffer vehicleIndexBuffer,
-                    uint32_t vehicleIndexCount);
+                    uint32_t vehicleIndexCount,
+                    VkBuffer arenaVertexBuffer = VK_NULL_HANDLE,
+                    VkBuffer arenaIndexBuffer = VK_NULL_HANDLE);
 
     void updateDescriptorSet(VkDevice device,
                              VkSampler linearSampler,
                              VkSampler nearestSampler,
+                             VkSampler skyLutSampler,
                              VkImageView hiZView,
                              VkImageView gbuf1View,
                              VkImageView ssrFallbackView,
-                             VkImageView rtReflectionOutView);
+                             VkImageView rtReflectionOutView,
+                             VkImageView skyLutView,
+                             VkBuffer lightBuffer,
+                             VkDeviceSize lightBufferBytes);
 
     void recordBuildTlasAndDispatch(VkCommandBuffer cmd,
                                     const math::Mat4& invViewProj,
                                     const math::Vec3& cameraPos,
                                     const math::Vec3& sunDir,
+                                    const math::Vec3& sunColor,
                                     float rainWetness,
+                                    uint32_t activeLightCount,
                                     uint32_t halfWidth,
                                     uint32_t halfHeight,
                                     uint32_t frameIndex,
                                     bool enableRayQuery,
-                                    const world::DynamicEntitySceneSync& dynamicScene);
+                                    const world::DynamicEntitySceneSync& dynamicScene,
+                                    const std::array<ArenaSlotState, kMaxArenaBlasSlots>& arenaSlots);
 
     void shutdown(VkDevice device) noexcept;
 
     [[nodiscard]] bool isReady() const noexcept { return ready_; }
     [[nodiscard]] uint32_t lastBubbleInstanceCount() const noexcept { return lastInstanceCount_; }
+    [[nodiscard]] uint32_t builtArenaBlasCount() const noexcept { return arenaBlasPlanner_.builtSlotCount(); }
+    [[nodiscard]] uint32_t allocatedArenaBlasSlots() const noexcept { return allocatedArenaBlasSlots_; }
 
 private:
     uint32_t findMemoryType(VkPhysicalDevice physDevice,
@@ -100,6 +116,11 @@ private:
                          VkAccelerationStructureKHR& outAs,
                          RtBufferSlice& outAsBuf,
                          VkDeviceAddress& outAsAddr);
+    void initializeArenaBlasPool(VkPhysicalDevice physDevice,
+                                 VkDevice device,
+                                 VkBuffer arenaVertexBuffer,
+                                 VkBuffer arenaIndexBuffer,
+                                 uint32_t vertexStride);
 
     PFN_vkGetBufferDeviceAddress pfnGetBufferDeviceAddress_{nullptr};
     PFN_vkCreateAccelerationStructureKHR pfnCreateAs_{nullptr};
@@ -115,6 +136,17 @@ private:
     VkAccelerationStructureKHR vehicleBlas_{VK_NULL_HANDLE};
     RtBufferSlice vehicleBlasBuf_{};
     VkDeviceAddress vehicleBlasAddr_{0ULL};
+
+    // Pre-allocated bounded per-slot async Arena BLAS pool (Q74:A)
+    VkDeviceAddress arenaVbAddr_{0ULL};
+    VkDeviceAddress arenaIbAddr_{0ULL};
+    uint32_t arenaVertexStride_{64U};
+    uint32_t allocatedArenaBlasSlots_{0U};
+    std::array<VkAccelerationStructureKHR, kMaxArenaBlasSlots> arenaBlas_{};
+    std::array<RtBufferSlice, kMaxArenaBlasSlots> arenaBlasBufs_{};
+    std::array<VkDeviceAddress, kMaxArenaBlasSlots> arenaBlasAddrs_{};
+    RtBufferSlice arenaBlasScratchBuf_{};
+    ArenaBlasBudgetPlanner arenaBlasPlanner_{};
 
     VkAccelerationStructureKHR tlas_{VK_NULL_HANDLE};
     RtBufferSlice tlasBuf_{};

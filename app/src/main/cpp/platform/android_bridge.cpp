@@ -513,18 +513,20 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
     const std::string objective = engine->missionDirector.objectiveSummary(pos);
     char buf[896]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s | %s %.0fkm/h G%u | Arena=%u/9 HLOD=%u | Alias=%llu/%lluKB LocalRd=%d QTile=%d RT=%d | %s",
+                  "%s | %s | %s %.0fkm/h G%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d RT=%d(B%u) | %s",
                   base.c_str(),
                   ryokuen::world::WorldStreamer::districtName(engine->worldStreamer.currentDistrict()),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
                   cockpit.speedKmh, cockpit.gear,
                   engine->renderer.geometryArenaResidentSlots(),
                   engine->renderer.geometryArenaHlodCount(),
+                  engine->renderer.isDrawIndirectCountActive() ? 1 : 0,
+                  engine->renderer.activeDynamicLightCount(),
                   static_cast<unsigned long long>(engine->renderer.physicalAliasedPoolBytes() / 1024ULL),
                   static_cast<unsigned long long>(engine->renderer.physicalUnaliasedBytes() / 1024ULL),
                   engine->renderer.isDynamicRenderingLocalReadActive() ? 1 : 0,
-                  engine->renderer.isQcomTileShadingSupported() ? 1 : 0,
                   engine->renderer.isRayQueryLive() ? 1 : 0,
+                  engine->renderer.builtArenaBlasCount(),
                   objective.c_str());
     return env->NewStringUTF(buf);
 }

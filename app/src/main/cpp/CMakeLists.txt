@@ -29,6 +29,7 @@ add_library(ryokuen_core STATIC
     graphics/vulkan_probe.cpp
     graphics/csm_calculator.cpp
     graphics/render_graph.cpp
+    graphics/scene_lighting_culler.cpp
     graphics/vk_memory_pool.cpp
     graphics/vk_geometry_arena.cpp
     assets/asset_loader.cpp

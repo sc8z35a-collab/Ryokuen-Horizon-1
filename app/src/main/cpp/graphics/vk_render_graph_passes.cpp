@@ -302,6 +302,7 @@ bool VulkanTbdrRenderer::createComputePipelines() {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, computeDescPool_, 1U, &layout};
         return vkAllocateDescriptorSets(device_, &ai, &dst) == VK_SUCCESS;
     };
+    if (!allocExtra(skinningPipe_.descLayout, skinningAltDescSet_)) return false;
     if (!allocExtra(bloomPipe_.descLayout, bloomDown1DescSet_)) return false;
     if (!allocExtra(bloomPipe_.descLayout, bloomUpDescSet_)) return false;
     if (!allocExtra(sgsr2UpscalePipe_.descLayout, sgsr2UpscaleAltDescSet_)) return false;
@@ -322,6 +323,7 @@ void VulkanTbdrRenderer::destroyComputePipelines() {
     freeExtra(sgsr2UpscaleAltDescSet_);
     freeExtra(bloomUpDescSet_);
     freeExtra(bloomDown1DescSet_);
+    freeExtra(skinningAltDescSet_);
     destroyComputePipeline(autoExposurePipe_);
     destroyComputePipeline(bloomPipe_);
     destroyComputePipeline(taauPipe_);
@@ -345,14 +347,18 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
     };
 
     VkDescriptorBufferInfo skinIn{pedSrcSkinnedBuffer_.buffer, 0U, pedSrcSkinnedBuffer_.size};
-    VkDescriptorBufferInfo skinBones{pedBoneBuffers_[0].buffer, 0U, pedBoneBuffers_[0].size};
+    VkDescriptorBufferInfo skinBones0{pedBoneBuffers_[0].buffer, 0U, pedBoneBuffers_[0].size};
+    VkDescriptorBufferInfo skinBones1{pedBoneBuffers_[1].buffer, 0U, pedBoneBuffers_[1].size};
     VkDescriptorBufferInfo skinOut{pedSkinnedOutBuffer_.buffer, 0U, pedSkinnedOutBuffer_.size};
-    std::array<VkWriteDescriptorSet, 3> skinW{
+    std::array<VkWriteDescriptorSet, 6> skinW{
         writeBuf(skinningPipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinIn),
-        writeBuf(skinningPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinBones),
-        writeBuf(skinningPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinOut)
+        writeBuf(skinningPipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinBones0),
+        writeBuf(skinningPipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinOut),
+        writeBuf(skinningAltDescSet_, 0U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinIn),
+        writeBuf(skinningAltDescSet_, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinBones1),
+        writeBuf(skinningAltDescSet_, 2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &skinOut)
     };
-    vkUpdateDescriptorSets(device_, 3U, skinW.data(), 0U, nullptr);
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(skinW.size()), skinW.data(), 0U, nullptr);
 
     VkDescriptorBufferInfo cullUbo{computeParamsUbo_.buffer, 0U * kComputeSlotStride, sizeof(CullUniformsGpu)};
     VkDescriptorBufferInfo cullClusters{cullClusterBuffer_.buffer, 0U, cullClusterBuffer_.size};
@@ -416,10 +422,11 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
     };
     vkUpdateDescriptorSets(device_, 5U, ssrW.data(), 0U, nullptr);
 
-    // Wire optional live VK_KHR_ray_query descriptor set to HiZ, Gbuf1, SSR fallback & RT out
+    // Wire optional live VK_KHR_ray_query descriptor set to HiZ, Gbuf1, SSR, Sky LUT, uLights & RT out (Q71:A, Q74:A)
     if (rayQueryCtx_.isReady()) {
-        rayQueryCtx_.updateDescriptorSet(device_, linearClampSampler_, nearestClampSampler_,
-                                         hiZTex_.view, gbuf1_.view, ssrOutTex_.view, rtReflectionTex_.view);
+        rayQueryCtx_.updateDescriptorSet(device_, linearClampSampler_, nearestClampSampler_, skyLutSampler_,
+                                         hiZTex_.view, gbuf1_.view, ssrOutTex_.view, rtReflectionTex_.view,
+                                         skyLutTex_.view, lightBuffer_.buffer, sizeof(LightUniformBufferGpu));
     }
 
     VkDescriptorBufferInfo sgsrUbo{computeParamsUbo_.buffer, 5U * kComputeSlotStride, sizeof(Sgsr2UniformsGpu)};
@@ -526,6 +533,15 @@ void VulkanTbdrRenderer::updateSubpassInputDescriptors() {
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, inputDescSet_, i, 0U, 1U, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, &imgInfos[i], nullptr, nullptr};
     }
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0U, nullptr);
+
+    // Bind unified physical Sky LUT (set 0, binding 5) to both in-flight frame descriptor sets (Q71:A)
+    VkDescriptorImageInfo skyLutInfo{skyLutSampler_, skyLutTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    std::array<VkWriteDescriptorSet, kFramesInFlight> skyWrites{};
+    for (uint32_t i = 0U; i < kFramesInFlight; ++i) {
+        skyWrites[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 5U, 0U, 1U,
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &skyLutInfo, nullptr, nullptr};
+    }
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(skyWrites.size()), skyWrites.data(), 0U, nullptr);
 }
 
 void VulkanTbdrRenderer::updatePostDescriptorSet(bool useSgsr2, bool useHistoryB, bool useRayQueryReflections) {
@@ -693,7 +709,7 @@ bool VulkanTbdrRenderer::createFramebuffers() {
 }
 
 bool VulkanTbdrRenderer::createGraphicsPipelines() {
-    VkShaderModule gVert = VK_NULL_HANDLE, dVert = VK_NULL_HANDLE, gFrag = VK_NULL_HANDLE;
+    VkShaderModule gVert = VK_NULL_HANDLE, dVert = VK_NULL_HANDLE, sVert = VK_NULL_HANDLE, gFrag = VK_NULL_HANDLE;
     VkShaderModule hVert = VK_NULL_HANDLE, hFrag = VK_NULL_HANDLE;
     VkShaderModule lVert = VK_NULL_HANDLE, lFrag = VK_NULL_HANDLE;
     VkShaderModule pVert = VK_NULL_HANDLE, pFrag = VK_NULL_HANDLE;
@@ -701,6 +717,7 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     auto cleanup = [&]() {
         if (gVert) vkDestroyShaderModule(device_, gVert, nullptr);
         if (dVert) vkDestroyShaderModule(device_, dVert, nullptr);
+        if (sVert) vkDestroyShaderModule(device_, sVert, nullptr);
         if (gFrag) vkDestroyShaderModule(device_, gFrag, nullptr);
         if (hVert) vkDestroyShaderModule(device_, hVert, nullptr);
         if (hFrag) vkDestroyShaderModule(device_, hFrag, nullptr);
@@ -712,6 +729,7 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
 
     if (!loadSpirvShaderModule("shaders/gbuffer_city.vert.spv", gVert) ||
         !loadSpirvShaderModule("shaders/dynamic_entity.vert.spv", dVert) ||
+        !loadSpirvShaderModule("shaders/pedestrian_skinned.vert.spv", sVert) ||
         !loadSpirvShaderModule("shaders/gbuffer_city.frag.spv", gFrag) ||
         !loadSpirvShaderModule("shaders/hlod_impostor.vert.spv", hVert) ||
         !loadSpirvShaderModule("shaders/hlod_impostor.frag.spv", hFrag) ||
@@ -856,6 +874,14 @@ bool VulkanTbdrRenderer::createGraphicsPipelines() {
     }};
     gPci.pStages = dStages.data();
     if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &dynamicEntityPipeline_) != VK_SUCCESS) { cleanup(); return false; }
+
+    // Live 16-Bone GPU-Skinned Pedestrian pipeline (Q73:A)
+    std::array<VkPipelineShaderStageCreateInfo, 2> sStages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, sVert, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_FRAGMENT_BIT, gFrag, "main", nullptr}
+    }};
+    gPci.pStages = sStages.data();
+    if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &gPci, nullptr, &pedestrianSkinnedPipeline_) != VK_SUCCESS) { cleanup(); return false; }
 
     std::array<VkPipelineShaderStageCreateInfo, 2> hStages{{
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U, VK_SHADER_STAGE_VERTEX_BIT, hVert, "main", nullptr},

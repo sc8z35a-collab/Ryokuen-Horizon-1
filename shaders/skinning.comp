@@ -31,33 +31,43 @@ layout(std430, set = 0, binding = 2) writeonly buffer OutVertices {
 
 layout(push_constant) uniform SkinPush {
     uint vertexCount;
-    uint boneOffset;
-    uint dstOffset;
-    uint maxBoneCount;
+    uint pedestrianCount;
+    uint bonesPerPedestrian;
+    uint totalOutputVertices;
 } uSkin;
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= uSkin.vertexCount) {
+    uint vIdx = gl_GlobalInvocationID.x;
+    uint pIdx = gl_GlobalInvocationID.y;
+    if (vIdx >= uSkin.vertexCount || pIdx >= uSkin.pedestrianCount) {
         return;
     }
 
-    SkinnedInputVertex v = srcVerts[idx];
+    uint dstIdx = pIdx * uSkin.vertexCount + vIdx;
+    if (dstIdx >= uSkin.totalOutputVertices) {
+        return;
+    }
+
+    SkinnedInputVertex v = srcVerts[vIdx];
     // Bounds-clamped bone indices prevent out-of-range SSBO reads on untrusted skeletons
-    uint maxIdx = max(uSkin.maxBoneCount, 1u) - 1u;
-    uvec4 j = min(v.joints, uvec4(maxIdx));
+    uint boneStride = max(uSkin.bonesPerPedestrian, 1u);
+    uint maxLocalBone = boneStride - 1u;
+    uint boneOffset = pIdx * boneStride;
+    uvec4 j = min(v.joints, uvec4(maxLocalBone));
     vec4 w = max(v.weights, vec4(0.0));
     float wSum = w.x + w.y + w.z + w.w;
     w = (wSum > 1e-5) ? (w / wSum) : vec4(1.0, 0.0, 0.0, 0.0);
 
-    mat4 skinMat = bones[uSkin.boneOffset + j.x] * w.x
-                 + bones[uSkin.boneOffset + j.y] * w.y
-                 + bones[uSkin.boneOffset + j.z] * w.z
-                 + bones[uSkin.boneOffset + j.w] * w.w;
+    mat4 skinMat = bones[boneOffset + j.x] * w.x
+                 + bones[boneOffset + j.y] * w.y
+                 + bones[boneOffset + j.z] * w.z
+                 + bones[boneOffset + j.w] * w.w;
 
     vec3 skinnedPos = (skinMat * vec4(v.posUvX.xyz, 1.0)).xyz;
-    vec3 skinnedNorm = normalize(mat3(skinMat) * v.normalUvY.xyz);
+    vec3 skinnedNorm = mat3(skinMat) * v.normalUvY.xyz;
+    float normLen = length(skinnedNorm);
+    skinnedNorm = (normLen > 1e-5) ? (skinnedNorm / normLen) : vec3(0.0, 1.0, 0.0);
 
-    dstVerts[uSkin.dstOffset + idx].posUvX = vec4(skinnedPos, v.posUvX.w);
-    dstVerts[uSkin.dstOffset + idx].normalUvY = vec4(skinnedNorm, v.normalUvY.w);
+    dstVerts[dstIdx].posUvX = vec4(skinnedPos, v.posUvX.w);
+    dstVerts[dstIdx].normalUvY = vec4(skinnedNorm, v.normalUvY.w);
 }

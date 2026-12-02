@@ -36,6 +36,7 @@ layout(set = 0, binding = 2) uniform CsmUniforms {
 } uCsm;
 
 layout(set = 0, binding = 3) uniform sampler2DArrayShadow uCsmShadowMap;
+layout(set = 0, binding = 5) uniform sampler2D uSkyViewLut;
 
 // TBDR on-chip tile memory subpass inputs (zero DRAM round-trip on Adreno GMEM)
 layout(input_attachment_index = 0, set = 1, binding = 0) uniform subpassInput inGbuf0;
@@ -108,50 +109,43 @@ float sampleCsmShadow(vec3 worldPos, vec3 N, vec3 L, float viewDist) {
     return shadowSum * 0.125;
 }
 
-vec3 evaluatePhysicalSky(vec3 rayDir, vec3 sunDir, float rainWetness, float time) {
-    float cosTheta = dot(rayDir, sunDir);
-    float sunElevation = clamp(sunDir.y, -0.25, 1.0);
-    float dayAmount = smoothstep(-0.08, 0.25, sunElevation);
-    float twilight = exp(-pow((sunElevation - 0.04) * 6.5, 2.0));
-
-    vec3 zenithDay = vec3(0.11, 0.30, 0.72);
-    vec3 horizonDay = vec3(0.58, 0.74, 0.92);
-    vec3 twilightHorizon = vec3(0.98, 0.40, 0.18);
-    vec3 zenithNight = vec3(0.012, 0.022, 0.055);
-    vec3 horizonNight = vec3(0.055, 0.075, 0.13);
-
-    vec3 zenith = mix(zenithNight, zenithDay, dayAmount);
-    vec3 horizon = mix(horizonNight, horizonDay, dayAmount);
-    horizon = mix(horizon, twilightHorizon, twilight * 0.78);
-
-    vec3 overcastColor = mix(vec3(0.05, 0.06, 0.08), vec3(0.36, 0.40, 0.46), dayAmount);
-    zenith = mix(zenith, overcastColor * 0.75, rainWetness * 0.70);
-    horizon = mix(horizon, overcastColor, rainWetness * 0.65);
-
-    float elev = clamp(rayDir.y, 0.0, 1.0);
-    float rayleighCurve = pow(1.0 - elev, 3.2);
-    vec3 sky = mix(zenith, horizon, rayleighCurve);
-
-    float g = 0.78;
-    float g2 = g * g;
-    float miePhase = (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
-    vec3 sunTint = mix(vec3(1.0, 0.45, 0.20), vec3(1.0, 0.96, 0.88), smoothstep(0.0, 0.35, sunElevation));
-    sky += sunTint * miePhase * (0.28 + 0.75 * twilight) * dayAmount * (1.0 - rainWetness * 0.75);
-
-    float sunDisk = smoothstep(0.99945, 0.99985, cosTheta) * dayAmount * (1.0 - rainWetness * 0.9);
-    sky += sunTint * sunDisk * 28.0;
-
-    if (rayDir.y > 0.02) {
-        vec2 cloudUv = rayDir.xz / (rayDir.y + 0.18) * 1.4 + vec2(time * 0.008, -time * 0.005);
-        float c1 = sin(cloudUv.x * 2.1 + sin(cloudUv.y * 1.7)) * 0.5 + 0.5;
-        float c2 = cos(cloudUv.y * 3.3 - cos(cloudUv.x * 2.7)) * 0.5 + 0.5;
-        float cloud = smoothstep(0.52 - 0.25 * rainWetness, 0.88, c1 * c2);
-        vec3 cloudLit = mix(vec3(0.06, 0.08, 0.12), mix(vec3(0.82, 0.85, 0.90), twilightHorizon * 1.2, twilight), dayAmount);
-        sky = mix(sky, cloudLit, cloud * (0.35 + 0.45 * rainWetness) * smoothstep(0.02, 0.25, rayDir.y));
+// Exact inverse of shaders/sky_lut.comp non-linear horizon-focused equirectangular projection (Q71:A)
+vec2 skyDirToLutUv(vec3 dir) {
+    vec3 d = normalize(dir);
+    float azimuth = atan(d.z, d.x);
+    if (azimuth < 0.0) {
+        azimuth += 2.0 * PI;
     }
+    float u = azimuth / (2.0 * PI);
+    float elev = asin(clamp(d.y, -1.0, 1.0));
+    float normElev = elev / (PI * 0.5);
+    float vSigned = sign(normElev) * sqrt(abs(normElev));
+    float v = clamp(vSigned * 0.5 + 0.5, 0.005, 0.995);
+    return vec2(u, v);
+}
 
-    sky += vec3(0.08, 0.11, 0.17) * pow(1.0 - elev, 5.0) * (1.0 - dayAmount);
-    return max(sky, vec3(0.0));
+vec3 sampleUnifiedSky(vec3 rayDir, vec3 sunDir, float rainWetness, float time, bool includeDiskAndClouds) {
+    vec3 sky = textureLod(uSkyViewLut, skyDirToLutUv(rayDir), 0.0).rgb;
+    if (includeDiskAndClouds) {
+        float cosTheta = dot(rayDir, sunDir);
+        float sunElevation = clamp(sunDir.y, -0.25, 1.0);
+        float dayAmount = smoothstep(-0.08, 0.25, sunElevation);
+        float twilight = exp(-pow((sunElevation - 0.04) * 6.5, 2.0));
+        vec3 sunTint = mix(vec3(1.0, 0.45, 0.20), vec3(1.0, 0.96, 0.88), smoothstep(0.0, 0.35, sunElevation));
+        float sunDisk = smoothstep(0.99945, 0.99985, cosTheta) * dayAmount * (1.0 - rainWetness * 0.9);
+        sky += sunTint * sunDisk * 28.0;
+
+        if (rayDir.y > 0.02) {
+            vec2 cloudUv = rayDir.xz / (rayDir.y + 0.18) * 1.4 + vec2(time * 0.008, -time * 0.005);
+            float c1 = sin(cloudUv.x * 2.1 + sin(cloudUv.y * 1.7)) * 0.5 + 0.5;
+            float c2 = cos(cloudUv.y * 3.3 - cos(cloudUv.x * 2.7)) * 0.5 + 0.5;
+            float cloud = smoothstep(0.52 - 0.25 * rainWetness, 0.88, c1 * c2);
+            vec3 twilightHorizon = vec3(0.98, 0.40, 0.18);
+            vec3 cloudLit = mix(vec3(0.06, 0.08, 0.12), mix(vec3(0.82, 0.85, 0.90), twilightHorizon * 1.2, twilight), dayAmount);
+            sky = mix(sky, cloudLit, cloud * (0.35 + 0.45 * rainWetness) * smoothstep(0.02, 0.25, rayDir.y));
+        }
+    }
+    return clamp(sky, vec3(0.0), vec3(4096.0));
 }
 
 float distributionGGX(float NdotH, float alpha) {
@@ -275,7 +269,7 @@ void main() {
     vec3 linearRadiance = vec3(0.0);
 
     if (depth <= 1e-6) {
-        linearRadiance = evaluatePhysicalSky(rayDir, sunDir, rainWetness, time);
+        linearRadiance = sampleUnifiedSky(rayDir, sunDir, rainWetness, time, true);
     } else {
         vec4 g0 = subpassLoad(inGbuf0);
         vec4 g1 = subpassLoad(inGbuf1);
@@ -324,10 +318,10 @@ void main() {
             }
         }
 
-        // 3. Hemisphere Sky IBL + Wet Surface Mirror Reflection + Crevice AO
+        // 3. Hemisphere Sky LUT IBL + Wet Surface Mirror Reflection + Crevice AO
         vec3 R = reflect(-V, N);
-        vec3 skyDiffuse = evaluatePhysicalSky(normalize(vec3(N.x, max(N.y, 0.15), N.z)), sunDir, rainWetness, time);
-        vec3 skySpec = evaluatePhysicalSky(vec3(R.x, max(R.y, 0.02), R.z), sunDir, rainWetness, time);
+        vec3 skyDiffuse = sampleUnifiedSky(normalize(vec3(N.x, max(N.y, 0.15), N.z)), sunDir, rainWetness, time, false);
+        vec3 skySpec = sampleUnifiedSky(vec3(R.x, max(R.y, 0.02), R.z), sunDir, rainWetness, time, false);
         vec3 F0 = mix(vec3(0.04), albedo, metallic);
         vec3 Fenv = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 5.0);
 
@@ -342,8 +336,8 @@ void main() {
         // 4. HDR Emissive (3D Interior Mapping windows, neon billboards, headlights)
         linearRadiance += g2;
 
-        // 5. Thermal-Adaptive Volumetric Fog & Aerial Perspective
-        vec3 fogColor = evaluatePhysicalSky(normalize(vec3(rayDir.x, 0.08, rayDir.z)), sunDir, rainWetness, time);
+        // 5. Thermal-Adaptive Volumetric Fog & Aerial Perspective (unified Sky LUT)
+        vec3 fogColor = sampleUnifiedSky(normalize(vec3(rayDir.x, 0.08, rayDir.z)), sunDir, rainWetness, time, false);
         float heightFalloff = exp(-max(worldPos.y, 0.0) * 0.025);
         float fogAmount = 1.0 - exp(-dist * fogDensity * (0.65 + 0.55 * heightFalloff));
         fogAmount = clamp(fogAmount, 0.0, 0.95);
@@ -358,7 +352,7 @@ void main() {
     // When Phase 3 Render Graph HDR Post pipeline is active (bit 0x100u), emit linear HDR radiance
     // into RGBA16F for Hi-Z/GTAO/SSR/SGSR2/Bloom/AutoExposure/PostAgX processing.
     if ((uFrame.qualityFlags & 0x100u) != 0u) {
-        outColor = vec4(max(linearRadiance, vec3(0.0)), 1.0);
+        outColor = vec4(clamp(linearRadiance, vec3(0.0), vec3(4096.0)), 1.0);
         return;
     }
 

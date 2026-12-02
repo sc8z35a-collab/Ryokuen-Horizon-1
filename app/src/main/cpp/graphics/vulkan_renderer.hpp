@@ -14,6 +14,7 @@
 #include "../world/world_streamer.hpp"
 #include "csm_calculator.hpp"
 #include "render_graph.hpp"
+#include "scene_lighting_culler.hpp"
 #include "vk_debug_markers.hpp"
 #include "vk_geometry_arena.hpp"
 #include "vk_memory_pool.hpp"
@@ -150,7 +151,10 @@ public:
     [[nodiscard]] uint32_t verifiedAssetCount() const noexcept { return static_cast<uint32_t>(integrityManifest_.entryCount()); }
     [[nodiscard]] bool isRayQueryLive() const noexcept { return rayQueryCtx_.isReady(); }
     [[nodiscard]] bool isDynamicRenderingLocalReadActive() const noexcept { return dynamicRenderingLocalReadActive_; }
+    [[nodiscard]] bool isDrawIndirectCountActive() const noexcept { return drawIndirectCountActive_; }
     [[nodiscard]] bool isQcomTileShadingSupported() const noexcept { return caps_.supportsQcomTileShading; }
+    [[nodiscard]] uint32_t builtArenaBlasCount() const noexcept { return rayQueryCtx_.builtArenaBlasCount(); }
+    [[nodiscard]] uint32_t activeDynamicLightCount() const noexcept { return activeDynamicLightCount_; }
     [[nodiscard]] uint32_t geometryArenaResidentSlots() const noexcept { return geometryArena_.residentSlotCount(); }
     [[nodiscard]] uint32_t geometryArenaHlodCount() const noexcept { return geometryArena_.activeHlodCount(); }
     [[nodiscard]] bool geometryArenaHasPendingUploads() const noexcept { return geometryArena_.hasPendingUploads(); }
@@ -241,10 +245,12 @@ private:
     float timestampPeriodNs_{0.0f};
     bool validationLayerActive_{false};
     bool dynamicRenderingLocalReadActive_{false};
+    bool drawIndirectCountActive_{false};
     PFN_vkCmdBeginRendering pfnCmdBeginRendering_{nullptr};
     PFN_vkCmdEndRendering pfnCmdEndRendering_{nullptr};
     PFN_vkCmdSetRenderingAttachmentLocationsKHR pfnCmdSetAttachmentLocations_{nullptr};
     PFN_vkCmdSetRenderingInputAttachmentIndicesKHR pfnCmdSetInputAttachmentIndices_{nullptr};
+    PFN_vkCmdDrawIndexedIndirectCount pfnCmdDrawIndexedIndirectCount_{nullptr};
 
     VkSwapchainKHR swapchain_{VK_NULL_HANDLE};
     VkFormat swapchainFormat_{VK_FORMAT_UNDEFINED};
@@ -256,6 +262,7 @@ private:
 
     VkSampler linearClampSampler_{VK_NULL_HANDLE};
     VkSampler nearestClampSampler_{VK_NULL_HANDLE};
+    VkSampler skyLutSampler_{VK_NULL_HANDLE};
 
     // TBDR G-Buffer + Motion Vector + Reverse-Z Depth + Linear HDR Scene
     GpuImageResource gbuf0_;
@@ -311,6 +318,7 @@ private:
     VkPipelineLayout gbufferPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline gbufferPipeline_{VK_NULL_HANDLE};
     VkPipeline dynamicEntityPipeline_{VK_NULL_HANDLE};
+    VkPipeline pedestrianSkinnedPipeline_{VK_NULL_HANDLE};
     VkPipeline hlodSkylinePipeline_{VK_NULL_HANDLE};
     VkPipelineLayout lightingPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline lightingPipeline_{VK_NULL_HANDLE};
@@ -330,6 +338,7 @@ private:
     ComputePassPipeline taauPipe_{};
     ComputePassPipeline bloomPipe_{};
     ComputePassPipeline autoExposurePipe_{};
+    VkDescriptorSet skinningAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomDown1DescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomUpDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet sgsr2UpscaleAltDescSet_{VK_NULL_HANDLE};
@@ -354,7 +363,9 @@ private:
     uint32_t pedIndexCount_{0U};
 
     GpuBufferResource lightBuffer_{};
+    std::vector<world::CityLightGpu> heroCityLights_;
     uint32_t cityLightCount_{0U};
+    uint32_t activeDynamicLightCount_{0U};
 
     GpuBufferResource cullClusterBuffer_{};
     GpuBufferResource cullIndirectBuffer_{};

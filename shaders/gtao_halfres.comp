@@ -6,6 +6,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform GtaoParams {
+    mat4 view;
     mat4 proj;
     mat4 invProj;
     vec4 resolutionParams; // xy=halfSize, zw=invHalfSize
@@ -53,7 +54,8 @@ void main() {
 
     vec3 viewPos = reconstructViewPos(uv, centerDepth);
     vec3 viewDir = normalize(-viewPos);
-    vec3 viewNormal = octDecode(textureLod(uNormalTex, uv, 0.0).rg);
+    vec3 worldNormal = octDecode(textureLod(uNormalTex, uv, 0.0).rg);
+    vec3 viewNormal = normalize(mat3(uGtao.view) * worldNormal);
 
     float noise = interleavedGradientNoise(vec2(gid) + vec2(uGtao.gtaoSettings.w * 7.0));
     float radiusMeters = max(uGtao.gtaoSettings.x, 0.35);
