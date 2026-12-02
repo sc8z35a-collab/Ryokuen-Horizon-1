@@ -740,7 +740,7 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     RYK_CHECK(dir.verdictEnding() == VerdictEnding::SyndicateBargain);
     RYK_CHECK(!dir.selectAct5Verdict(VerdictEnding::QuietBurial)); // Immutable once sealed
 
-    // Save Schema v1 -> v3 automatic forward migration test
+    // Save Schema v1 -> v4 automatic forward migration test
     SaveStatePayload legacy{};
     legacy.activeChapter = 3U;
     legacy.playerX = -12.5f;
@@ -752,11 +752,11 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
 
     SaveStatePayload migratedV1{};
     RYK_CHECK(SaveSerializer::deserialize(v1Blob, migratedV1));
-    RYK_CHECK(migratedV1.schemaVersion == 3U);
-    RYK_CHECK(migratedV1.saveGeneration == 1ULL && migratedV1.verdictChoice == 0U);
+    RYK_CHECK(migratedV1.schemaVersion == SaveSerializer::kCurrentSchemaVersion);
+    RYK_CHECK(migratedV1.saveGeneration == 1ULL && migratedV1.verdictChoice == 0U && migratedV1.inVehicle == 0U);
     RYK_CHECK(migratedV1.activeChapter == 3U && migratedV1.preferredFps == 60U);
 
-    // Save Schema v2 -> v3 automatic forward migration test
+    // Save Schema v2 -> v4 automatic forward migration test
     SaveStatePayload legacyV2{};
     legacyV2.activeChapter = 4U;
     legacyV2.preferredFps = 30U;
@@ -768,11 +768,11 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
 
     SaveStatePayload migratedV2{};
     RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v2Blob, 5ULL, migratedV2));
-    RYK_CHECK(migratedV2.schemaVersion == 3U && migratedV2.saveGeneration == 5ULL);
+    RYK_CHECK(migratedV2.schemaVersion == SaveSerializer::kCurrentSchemaVersion && migratedV2.saveGeneration == 5ULL);
     RYK_CHECK(migratedV2.scannedNodeMask == 0x1FU && migratedV2.verdictChoice == 0U);
     RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v2Blob, 6ULL, migratedV2));
 
-    // Save Schema v3 (80B) with Act 5 verdict & tamper recovery count + anti-rollback enforcement
+    // Save Schema v3 (80B) -> v4 automatic forward migration + Schema v4 (124B SHA-256) anti-rollback enforcement
     SaveStatePayload v3{};
     v3.activeChapter = dir.activeAct();
     v3.missionFlags = dir.missionFlags();
@@ -781,16 +781,24 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     v3.saveGeneration = 7ULL;
     v3.verdictChoice = static_cast<uint32_t>(dir.verdictEnding());
     v3.tamperRecoveryCount = 2U;
-    const auto v3Blob = SaveSerializer::serialize(v3);
-    RYK_CHECK(v3Blob.size() == SaveSerializer::kV3SerializedSize);
+    const auto legacyV3Blob = SaveSerializer::serializeLegacyV3(v3);
+    RYK_CHECK(legacyV3Blob.size() == SaveSerializer::kV3SerializedSize);
+    SaveStatePayload migratedV3{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(legacyV3Blob, 7ULL, migratedV3));
+    RYK_CHECK(migratedV3.schemaVersion == SaveSerializer::kCurrentSchemaVersion);
+    RYK_CHECK(migratedV3.verdictChoice == static_cast<uint32_t>(VerdictEnding::SyndicateBargain));
+    RYK_CHECK(migratedV3.tamperRecoveryCount == 2U);
+
+    const auto v4Blob = SaveSerializer::serialize(v3);
+    RYK_CHECK(v4Blob.size() == SaveSerializer::kV4SerializedSize);
 
     SaveStatePayload restored{};
-    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v3Blob, 7ULL, restored));
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v4Blob, 7ULL, restored));
     RYK_CHECK(restored.saveGeneration == 7ULL && restored.scannedNodeMask == 0x3FU);
     RYK_CHECK(restored.verdictChoice == static_cast<uint32_t>(VerdictEnding::SyndicateBargain));
     RYK_CHECK(restored.tamperRecoveryCount == 2U);
     // Reject rolled-back save whose generation (7) < minimum expected floor (8)
-    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v3Blob, 8ULL, restored));
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v4Blob, 8ULL, restored));
 
     // Reject out-of-range tampered verdictChoice (99) fail-closed
     SaveStatePayload badVerdict = v3;
@@ -798,7 +806,7 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     const auto badBlob = SaveSerializer::serialize(badVerdict);
     RYK_CHECK(!SaveSerializer::deserialize(badBlob, restored));
 
-    // Verify MissionDirector restore from v3 save preserves completed ending
+    // Verify MissionDirector restore from v4 save preserves completed ending
     MissionDirector restoredDir{};
     restoredDir.restoreFromSave(restored.activeChapter, restored.missionFlags,
                                 restored.scannedNodeMask, restored.totalScansCompleted,
@@ -2506,6 +2514,256 @@ void testPhase12AudioImpulseBoundarySanitizationAndMix() {
     RYK_CHECK(allClean);
 }
 
+void testPhase13UnderpassDryShelterAndLightningIrradianceBounds() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Concrete underpass dry-asphalt shelter transition (Q112:A)
+    const float dryDeep = computeUnderpassDryShelterHost({0.0f, 0.2f, -55.0f});
+    const float dryApron = computeUnderpassDryShelterHost({0.0f, 0.2f, -45.8f});
+    const float dryOpen = computeUnderpassDryShelterHost({0.0f, 0.2f, -20.0f});
+    const float dryOverpassTop = computeUnderpassDryShelterHost({0.0f, 12.0f, -55.0f});
+    RYK_CHECK(std::fabs(dryDeep - 1.0f) < 1e-4f);
+    RYK_CHECK(dryApron > 0.10f && dryApron < 0.90f);
+    RYK_CHECK(std::fabs(dryOpen) < 1e-4f);
+    RYK_CHECK(std::fabs(dryOverpassTop) < 1e-4f);
+
+    const float wetUnder = computeEffectiveAsphaltWetnessHost({0.0f, 0.2f, -55.0f}, 0.90f);
+    const float wetOpen = computeEffectiveAsphaltWetnessHost({0.0f, 0.2f, -20.0f}, 0.90f);
+    RYK_CHECK(wetUnder < 0.12f);
+    RYK_CHECK(std::fabs(wetOpen - 0.90f) < 1e-4f);
+
+    // 2. Zero-UBO storm lightning surface irradiance bounds & underpass attenuation (Q112:A)
+    const float openFlash = computeLightningSurfaceIrradianceHost(1.0f, {0.0f, 0.2f, -20.0f}, 1.0f, 0.90f);
+    const float underFlash = computeLightningSurfaceIrradianceHost(1.0f, {0.0f, 0.2f, -55.0f}, 1.0f, 0.90f);
+    const float wallFlash = computeLightningSurfaceIrradianceHost(1.0f, {0.0f, 2.0f, -20.0f}, 0.0f, 0.90f);
+    const float zeroFlash = computeLightningSurfaceIrradianceHost(0.0f, {0.0f, 0.2f, -20.0f}, 1.0f, 0.90f);
+    RYK_CHECK(openFlash > 0.5f && openFlash <= 12.0f);
+    RYK_CHECK(underFlash > 0.0f && underFlash < openFlash * 0.30f);
+    RYK_CHECK(wallFlash > 0.0f && wallFlash < openFlash);
+    RYK_CHECK(zeroFlash == 0.0f);
+
+    // 3. Adversarial NaN/Inf/negative lightning & position safety (FP16 overflow prevention)
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    RYK_CHECK(computeUnderpassDryShelterHost({qnan, qnan, qnan}) == 0.0f);
+    RYK_CHECK(computeEffectiveAsphaltWetnessHost({0.0f, 0.0f, 0.0f}, qnan) == 0.0f);
+    RYK_CHECK(computeLightningSurfaceIrradianceHost(qnan, {0.0f, 0.0f, 0.0f}, 1.0f, 1.0f) == 0.0f);
+    RYK_CHECK(computeLightningSurfaceIrradianceHost(inf, {0.0f, 0.0f, 0.0f}, 1.0f, 1.0f) == 0.0f);
+    const float clampedHigh = computeLightningSurfaceIrradianceHost(999.0f, {0.0f, 0.0f, 0.0f}, 1.0f, 1.0f);
+    RYK_CHECK(std::isfinite(clampedHigh) && clampedHigh > 0.0f && clampedHigh <= 12.0f);
+}
+
+void testPhase13ZeroAllocSpatialGridReactiveBrakingHornAndPedEvasion() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    CrowdTrafficSimulation sim{};
+    sim.initialize(48U, 8U);
+
+    // 1. Multi-frame stability + adversarial NaN/Inf context resilience (zero heap spatial hash, Q113:A)
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    PlayerTrafficContext badCtx{};
+    badCtx.vehiclePosition = {qnan, 0.0f, qnan};
+    badCtx.vehicleVelocity = {qnan, 0.0f, qnan};
+    badCtx.vehicleActive = true;
+    sim.step(1.0f / 30.0f, 0U, {qnan, 0.0f, 0.0f}, qnan, badCtx);
+    bool allFiniteAfterNan = true;
+    for (const auto& p : sim.pedestrians()) {
+        if (!std::isfinite(p.position.x) || !std::isfinite(p.position.z)) allFiniteAfterNan = false;
+    }
+    for (const auto& c : sim.trafficVehicles()) {
+        if (!std::isfinite(c.position.x) || !std::isfinite(c.position.z) || !std::isfinite(c.speedMs)) allFiniteAfterNan = false;
+    }
+    RYK_CHECK(allFiniteAfterNan);
+
+    // 2. NPC traffic emergency braking & cooldown-gated horn when player vehicle blocks lane ahead (Q113:A)
+    CrowdTrafficSimulation brakeSim{};
+    brakeSim.initialize(12U, 8U);
+    const auto& carsInit = brakeSim.trafficVehicles();
+    RYK_CHECK(!carsInit.empty());
+    const TrafficVehicleAgent leadCar = carsInit[0]; // lane 0 northbound (-Z) at x=-3.6
+    const float dirZ = (leadCar.laneIndex == 0U) ? -1.0f : 1.0f;
+    const Vec3 blockerPos{leadCar.position.x, 0.0f, leadCar.position.z + dirZ * 8.0f};
+    PlayerTrafficContext blockCtx{};
+    blockCtx.vehiclePosition = blockerPos;
+    blockCtx.vehicleVelocity = {0.0f, 0.0f, 0.0f};
+    blockCtx.playerInVehicle = true;
+    blockCtx.vehicleActive = true;
+
+    bool sawEmergencyBrake = false;
+    bool sawHorn = false;
+    uint32_t hornFramesWithin1Sec = 0U;
+    float speedAfterBraking = leadCar.speedMs;
+    for (uint32_t f = 0U; f < 30U; ++f) {
+        brakeSim.step(1.0f / 30.0f, f, blockerPos, 0.65f, blockCtx);
+        if (brakeSim.trafficVehicles()[0].emergencyBraking) {
+            sawEmergencyBrake = true;
+        }
+        if (brakeSim.hornTriggered()) {
+            sawHorn = true;
+            ++hornFramesWithin1Sec;
+            RYK_CHECK(brakeSim.hornIntensity() >= 0.35f && brakeSim.hornIntensity() <= 1.0f);
+        }
+        speedAfterBraking = brakeSim.trafficVehicles()[0].speedMs;
+    }
+    RYK_CHECK(sawEmergencyBrake);
+    RYK_CHECK(sawHorn);
+    RYK_CHECK(hornFramesWithin1Sec == 1U); // 2.6s cooldown suppresses repeated horn spam
+    RYK_CHECK(speedAfterBraking < 0.25f);  // Sharp emergency stop from ~11.5 m/s within 1s
+
+    // 3. Pedestrian high-speed vehicle evasion corridor (Q113:A)
+    CrowdTrafficSimulation evadeSim{};
+    evadeSim.initialize(24U, 4U);
+    const Vec3 targetPedPos = evadeSim.pedestrians()[0].position;
+    // Place fast player car 8m behind pedestrian heading directly toward pedestrian along -Z at 18 m/s
+    PlayerTrafficContext fastCarCtx{};
+    fastCarCtx.vehiclePosition = {targetPedPos.x - 0.8f, 0.0f, targetPedPos.z + 8.0f};
+    fastCarCtx.vehicleVelocity = {0.0f, 0.0f, -18.0f};
+    fastCarCtx.playerInVehicle = true;
+    fastCarCtx.vehicleActive = true;
+
+    evadeSim.step(1.0f / 30.0f, 0U, fastCarCtx.vehiclePosition, 0.0f, fastCarCtx);
+    const auto& pedAfter = evadeSim.pedestrians()[0];
+    RYK_CHECK(pedAfter.evadingVehicle);
+    RYK_CHECK(pedAfter.updateTier == 0U);
+    RYK_CHECK(pedAfter.velocity.x > 1.5f); // Sidestepping away from car centerline (+X)
+    RYK_CHECK(length(pedAfter.velocity) >= 2.8f); // Panic dodge speed boost over normal 1.35 m/s walk
+}
+
+void testPhase13DualToneTrafficHornAudioDspAndSanitization() {
+    using namespace ryokuen::audio;
+
+    static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+                  "SpatialAudioParams must remain lock-free trivially copyable POD in Phase 13");
+
+    // 1. Dual-tone warning horn raises engine/harmonic reactive energy & pans stereo cleanly (Q113:A)
+    SpatialAudioEngine quietEng{};
+    SpatialAudioParams quietP{};
+    quietP.rainWetness = 0.0f;
+    quietP.inVehicle = false;
+    quietEng.updateListenerParams(quietP);
+    std::vector<float> quietBuf(512U * 2U, 0.0f);
+    quietEng.renderStereoFrames(quietBuf);
+    const auto quietSnap = quietEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine hornEng{};
+    SpatialAudioParams hornP = quietP;
+    hornP.hornEventId = 1U;
+    hornP.hornGain = 0.90f;
+    hornP.hornPan = 0.85f; // Skewed right
+    hornEng.updateListenerParams(hornP);
+    std::vector<float> hornBuf(512U * 2U, 0.0f);
+    hornEng.renderStereoFrames(hornBuf);
+    const auto hornSnap = hornEng.latestReactiveSnapshot();
+    RYK_CHECK(hornSnap.engineHarmonicEnergy > quietSnap.engineHarmonicEnergy + 0.10f);
+
+    double energyL = 0.0;
+    double energyR = 0.0;
+    for (size_t i = 0U; i < 512U; ++i) {
+        energyL += std::fabs(hornBuf[i * 2U]);
+        energyR += std::fabs(hornBuf[i * 2U + 1U]);
+    }
+    RYK_CHECK(energyR > energyL * 1.8);
+
+    // 2. Adversarial NaN/Inf/out-of-range horn boundary sanitization
+    SpatialAudioEngine advEng{};
+    SpatialAudioParams advP{};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    advP.hornEventId = 5U;
+    advP.hornGain = inf;
+    advP.hornPan = qnan;
+    advEng.updateListenerParams(advP);
+    std::vector<float> advBuf(512U * 2U, 0.0f);
+    advEng.renderStereoFrames(advBuf);
+    bool allClean = true;
+    for (float s : advBuf) {
+        if (!std::isfinite(s) || std::fabs(s) > 1.0f) {
+            allClean = false;
+            break;
+        }
+    }
+    RYK_CHECK(allClean);
+}
+
+void testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    // 1. Save Schema v4 (124B + FIPS 180-4 SHA-256) vehicle pose & inVehicle round-trip (Q114:A)
+    SaveStatePayload orig{};
+    orig.activeChapter = 4U;
+    orig.playerX = 120.5f;
+    orig.playerY = 0.0f;
+    orig.playerZ = -240.25f;
+    orig.playerYaw = 1.15f;
+    orig.playerPitch = -0.05f;
+    orig.timeOfDayHours = 21.5f;
+    orig.rainWetness = 0.85f;
+    orig.preferredFps = 60U;
+    orig.saveGeneration = 15ULL;
+    orig.vehicleX = 132.0f;
+    orig.vehicleY = 0.0f;
+    orig.vehicleZ = -236.5f;
+    orig.vehicleYaw = 1.57f;
+    orig.inVehicle = 1U;
+
+    const auto blob = SaveSerializer::serialize(orig);
+    RYK_CHECK(blob.size() == SaveSerializer::kV4SerializedSize);
+
+    SaveStatePayload restored{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(blob, 15ULL, restored));
+    RYK_CHECK(restored.schemaVersion == 4U);
+    RYK_CHECK(std::fabs(restored.vehicleX - 132.0f) < 1e-4f);
+    RYK_CHECK(std::fabs(restored.vehicleZ - (-236.5f)) < 1e-4f);
+    RYK_CHECK(std::fabs(restored.vehicleYaw - 1.57f) < 1e-4f);
+    RYK_CHECK(restored.inVehicle == 1U);
+
+    // 2. Single-bit tamper across header, vehicle payload, and SHA-256 digest tail MUST fail closed
+    for (size_t flipIdx : std::array<size_t, 3>{4U, 80U, SaveSerializer::kV4SerializedSize - 1U}) {
+        auto bad = blob;
+        bad[flipIdx] ^= std::byte{0x01};
+        SaveStatePayload dummy{};
+        RYK_CHECK(!SaveSerializer::deserialize(bad, dummy));
+    }
+
+    // 3. Invalid vehicle domain values fail closed
+    SaveStatePayload badInVeh = orig;
+    badInVeh.inVehicle = 2U;
+    RYK_CHECK(!SaveSerializer::deserialize(SaveSerializer::serialize(badInVeh), restored));
+
+    SaveStatePayload badVehCoord = orig;
+    badVehCoord.vehicleX = 950.0f; // Outside 2.25 km^2 world
+    RYK_CHECK(!SaveSerializer::deserialize(SaveSerializer::serialize(badVehCoord), restored));
+
+    SaveStatePayload nanVeh = orig;
+    nanVeh.vehicleYaw = std::numeric_limits<float>::quiet_NaN();
+    RYK_CHECK(!SaveSerializer::deserialize(SaveSerializer::serialize(nanVeh), restored));
+
+    // 4. Collider-safe vehicle spawn resolver prevents building wall-clipping on restore/summon (Q114:A)
+    std::vector<AabbCollider> colliders{
+        {{-10.0f, 0.0f, -10.0f}, {10.0f, 24.0f, 10.0f}, false}
+    };
+    const Vec3 insideBuilding{0.0f, 0.0f, 0.0f};
+    const Vec3 safeSpawn = VehiclePhysics::resolveSafeSpawnPosition(insideBuilding, {0.0f, 0.0f, 14.0f}, colliders);
+    RYK_CHECK(std::isfinite(safeSpawn.x) && std::isfinite(safeSpawn.z));
+    const bool overlapsWall =
+        (safeSpawn.x > -11.65f && safeSpawn.x < 11.65f && safeSpawn.z > -11.65f && safeSpawn.z < 11.65f);
+    RYK_CHECK(!overlapsWall);
+
+    // Already-clear street coordinate is preserved exactly
+    const Vec3 clearStreet{-3.6f, 0.0f, 25.0f};
+    const Vec3 unchanged = VehiclePhysics::resolveSafeSpawnPosition(clearStreet, clearStreet, colliders);
+    RYK_CHECK(std::fabs(unchanged.x - clearStreet.x) < 1e-4f && std::fabs(unchanged.z - clearStreet.z) < 1e-4f);
+
+    // FirstPersonController restores inVehicle state cleanly
+    FirstPersonController fps{};
+    fps.restoreState(safeSpawn, 1.57f, -0.04f, 21.5f, 0.85f, true);
+    RYK_CHECK(fps.inVehicle());
+}
+
 } // namespace
 
 int main() {
@@ -2559,7 +2817,11 @@ int main() {
     testPhase12StormLightningAndDelayedThunderAcoustics();
     testPhase12VehicleCollisionFootstepsAndTriangulation();
     testPhase12AudioImpulseBoundarySanitizationAndMix();
+    testPhase13UnderpassDryShelterAndLightningIrradianceBounds();
+    testPhase13ZeroAllocSpatialGridReactiveBrakingHornAndPedEvasion();
+    testPhase13DualToneTrafficHornAudioDspAndSanitization();
+    testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn();
 
-    std::printf("[Ryokuen Phase 12 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 13 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

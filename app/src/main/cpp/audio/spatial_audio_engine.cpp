@@ -399,14 +399,26 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
             footstepPan_ = sanitizeFinite(rawP.footstepPan, -1.0f, 1.0f, 0.0f);
         }
     }
+    if (rawP.hornEventId != lastHornEventId_) {
+        lastHornEventId_ = rawP.hornEventId;
+        const float hGain = sanitizeFinite(rawP.hornGain, 0.0f, 1.0f, 0.0f);
+        if (hGain > 0.01f) {
+            hornEnv_ = std::max(hornEnv_, hGain);
+            hornPan_ = sanitizeFinite(rawP.hornPan, -1.0f, 1.0f, 0.0f);
+            hornRemainingSec_ = 0.32f;
+        }
+    }
 
     const float thunderPanL = std::sqrt(0.5f * (1.0f - thunderPan_));
     const float thunderPanR = std::sqrt(0.5f * (1.0f + thunderPan_));
     const float footPanL = std::sqrt(0.5f * (1.0f - footstepPan_));
     const float footPanR = std::sqrt(0.5f * (1.0f + footstepPan_));
+    const float hornPanL = std::sqrt(0.5f * (1.0f - hornPan_));
+    const float hornPanR = std::sqrt(0.5f * (1.0f + hornPan_));
     const float thunderDecay = std::exp(-invSr * 1.45f);  // ~2.2s atmospheric rolling decay
     const float impactDecay = std::exp(-invSr * 14.0f);   // ~180ms chassis thud decay
     const float footstepDecay = std::exp(-invSr * 36.0f); // ~65ms crisp heel + wet splash
+    const float hornReleaseDecay = std::exp(-invSr * 24.0f);
 
     float accumRain = 0.0f;
     float accumRumble = 0.0f;
@@ -499,6 +511,28 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
             footstepEnv_ *= footstepDecay;
             if (footstepEnv_ < 1e-4f) {
                 footstepEnv_ = 0.0f;
+            }
+        }
+
+        // Dual-tone urban NPC traffic emergency warning horn (410 Hz + 515 Hz brassy harmonic pair, Q113:A)
+        if (hornEnv_ > 1e-4f) {
+            hornPhaseA_ = std::fmod(hornPhaseA_ + 410.0f * invSr, 1.0f);
+            hornPhaseB_ = std::fmod(hornPhaseB_ + 515.0f * invSr, 1.0f);
+            const float pA = hornPhaseA_ * 2.0f * math::kPi;
+            const float pB = hornPhaseB_ * 2.0f * math::kPi;
+            const float toneA = 0.62f * std::sin(pA) + 0.26f * std::sin(2.0f * pA) + 0.12f * std::sin(3.0f * pA);
+            const float toneB = 0.62f * std::sin(pB) + 0.26f * std::sin(2.0f * pB) + 0.12f * std::sin(3.0f * pB);
+            const float hornSample = (toneA + toneB) * 0.14f * hornEnv_;
+            sampleL += hornSample * hornPanL;
+            sampleR += hornSample * hornPanR;
+            accumEngine += std::fabs(hornSample) * 0.85f;
+            if (hornRemainingSec_ > 0.0f) {
+                hornRemainingSec_ -= invSr;
+            } else {
+                hornEnv_ *= hornReleaseDecay;
+                if (hornEnv_ < 1e-4f) {
+                    hornEnv_ = 0.0f;
+                }
             }
         }
 

@@ -32,6 +32,79 @@ float VehiclePhysics::computeImpactHapticIntensity01(float impactSpeedMs) noexce
     return std::clamp((impactSpeedMs - 1.5f) / 16.5f, 0.15f, 1.0f);
 }
 
+math::Vec3 VehiclePhysics::resolveSafeSpawnPosition(const math::Vec3& desiredPos,
+                                                    const math::Vec3& fallbackAnchor,
+                                                    std::span<const AabbCollider> colliders) noexcept {
+    constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
+    constexpr float kSpawnClearance = 1.65f;
+
+    auto clampCoord = [&](const math::Vec3& v, const math::Vec3& defVal) noexcept -> math::Vec3 {
+        const float px = std::isfinite(v.x) ? std::clamp(v.x, -kBound, kBound) : defVal.x;
+        const float pz = std::isfinite(v.z) ? std::clamp(v.z, -kBound, kBound) : defVal.z;
+        return {px, 0.0f, pz};
+    };
+
+    auto isClear = [&](const math::Vec3& pt) noexcept -> bool {
+        if (std::fabs(pt.x) > kBound || std::fabs(pt.z) > kBound) {
+            return false;
+        }
+        for (const auto& box : colliders) {
+            if (box.isVehicleTrigger || box.maxBounds.y < 0.25f || box.minBounds.y > 2.2f) {
+                continue;
+            }
+            const float minX = box.minBounds.x - kSpawnClearance;
+            const float maxX = box.maxBounds.x + kSpawnClearance;
+            const float minZ = box.minBounds.z - kSpawnClearance;
+            const float maxZ = box.maxBounds.z + kSpawnClearance;
+            if (pt.x > minX && pt.x < maxX && pt.z > minZ && pt.z < maxZ) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const math::Vec3 anchor = clampCoord(fallbackAnchor, {0.0f, 0.0f, 20.0f});
+    const math::Vec3 desired = clampCoord(desiredPos, anchor);
+    if (isClear(desired)) {
+        return desired;
+    }
+
+    // Deterministic ring search around desired position, then fallback anchor, then active district avenue lane
+    static constexpr std::array<float, 3> kRadii{3.5f, 7.0f, 11.5f};
+    static constexpr std::array<math::Vec2, 8> kDirs{{
+        { 1.0f,  0.0f}, {-1.0f,  0.0f}, { 0.0f,  1.0f}, { 0.0f, -1.0f},
+        { 0.7071f,  0.7071f}, {-0.7071f,  0.7071f}, { 0.7071f, -0.7071f}, {-0.7071f, -0.7071f}
+    }};
+
+    for (const math::Vec3& base : std::array<math::Vec3, 2>{desired, anchor}) {
+        for (float r : kRadii) {
+            for (const auto& d : kDirs) {
+                const math::Vec3 cand{
+                    std::clamp(base.x + d.x * r, -kBound, kBound),
+                    0.0f,
+                    std::clamp(base.z + d.y * r, -kBound, kBound)
+                };
+                if (isClear(cand)) {
+                    return cand;
+                }
+            }
+        }
+    }
+
+    // Guaranteed district boulevard avenue fallback (x = cellCenterX +/- 3.6m)
+    const CellCoord cell = WorldStreamer::worldToCell(anchor);
+    const float cellCenterX = static_cast<float>(cell.x) * WorldStreamer::kCellSizeMeters;
+    const math::Vec3 laneNorth{std::clamp(cellCenterX - 3.6f, -kBound, kBound), 0.0f, anchor.z};
+    if (isClear(laneNorth)) {
+        return laneNorth;
+    }
+    const math::Vec3 laneSouth{std::clamp(cellCenterX + 3.6f, -kBound, kBound), 0.0f, anchor.z};
+    if (isClear(laneSouth)) {
+        return laneSouth;
+    }
+    return {std::clamp(cellCenterX, -kBound, kBound), 0.0f, anchor.z};
+}
+
 void VehiclePhysics::step(float dtSeconds,
                           const VehicleInput& input,
                           float rainWetness,

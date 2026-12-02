@@ -184,7 +184,7 @@ math::Mat4 FirstPersonController::viewMatrix() const noexcept {
 }
 
 void FirstPersonController::restoreState(const math::Vec3& footPos, float yawRad, float pitchRad,
-                                         float timeOfDay, float rainWetness) noexcept {
+                                         float timeOfDay, float rainWetness, bool inVehicle) noexcept {
     constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
     position_ = {
         std::clamp(sanitizeFinite(footPos.x, 0.0f), -kBound, kBound),
@@ -196,6 +196,8 @@ void FirstPersonController::restoreState(const math::Vec3& footPos, float yawRad
     const float cleanTime = sanitizeFinite(timeOfDay, 20.5f);
     weather_.timeOfDayHours = std::fmod(std::fmod(cleanTime, 24.0f) + 24.0f, 24.0f);
     weather_.rainWetness = std::clamp(sanitizeFinite(rainWetness, 0.82f), 0.0f, 1.0f);
+    inVehicle_ = inVehicle;
+    prevToggleVehicle_ = false;
 }
 
 void FirstPersonController::syncPositionToVehicle(const math::Vec3& vehiclePos, float vehicleYawRad) noexcept {

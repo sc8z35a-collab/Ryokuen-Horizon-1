@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 13,
+  "version": 14,
   "metadata": {
-    "timestamp": "2026-12-02T05:10:00Z",
+    "timestamp": "2026-12-02T05:45:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.12.0-phase12",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Dynamic Thermal-Coupled Hi-Z SSR Step Budgets ([4..32]), Bit-Depth-Aware Triangular-PDF OLED Dithering (8-bit sRGB / 10-bit ST.2084 PQ), Night Lunar/Starfield/Storm Cloud Mie Scattering + Deterministic Storm Lightning & Physically Delayed (d/343 m/s) Thunder Acoustics, Vehicle Static-AABB + NPC Traffic Collision Velocity Telemetry -> Continuous Android 16 Haptics & Audio Thud, Wet-Asphalt Footstep Cadence Splashes, Continuous Mission Triangulation Signal, AES-256-GCM Authenticated RGEN v1 Monotonic .gen Save Counter (slot-bound AAD + legacy 8-byte migration), Instance-Tagged GGX Ray-Query Reflections + Sky-Visibility Bounce, Lock-Free Multi-Emitter NPC Traffic Doppler + AAudio EXCLUSIVE->SHARED Fallback, Zero-Sync-Hazard kFramesInFlight=2 double-buffering, Zero-Reallocation DRS (1.0..0.65), and Android 17 PQC ML-DSA-65 Save Vault v3."
+      "version": "0.13.0-phase13",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Sky/Road/Fog Physical Coherence (unobstructed lunar/starfield/FBM storm sky LUT, underpass dry-asphalt shelter masking, zero-UBO-expansion storm lightning surface & 3D froxel fog irradiance coupling), Zero-Allocation Fixed-Capacity Spatial Hash Grid + Reactive NPC Traffic Emergency Braking & Dual-Tone Horn Audio + Pedestrian High-Speed Vehicle Evasion, Save Schema v4 (built-in FIPS 180-4 SHA-256 inner digest + collider-safe vehicle pose persistence + v1/v2/v3 migration), Monotonic RGEN v1 .gen Upgrade-Lock Sentinel (.gen + .gen.bak blocking post-upgrade legacy 8-byte downgrade fail-closed), Dynamic Thermal-Coupled Hi-Z SSR Step Budgets ([4..32]), Bit-Depth-Aware Triangular-PDF OLED Dithering, Instance-Tagged GGX Ray-Query Reflections, Lock-Free Multi-Emitter NPC Traffic Doppler + AAudio EXCLUSIVE->SHARED Fallback, Zero-Sync-Hazard kFramesInFlight=2 double-buffering, Zero-Reallocation DRS (1.0..0.65), and Android 17 PQC ML-DSA-65 Save Vault v3."
     }
   },
   "components": [

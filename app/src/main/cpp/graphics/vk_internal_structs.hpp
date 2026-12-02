@@ -45,7 +45,7 @@ struct alignas(16) FroxelUniformsGpu {
     float weatherParams[4];
     float temporalParams[4];   // x=blendAlpha(0.15..1.0), y=prevFogNear, z=prevFogMaxDist, w=enableTemporal(0/1)
     uint32_t gridDimsLights[4];
-    uint32_t shadowFlags[4];   // x=enableCsmGodRays(0/1), y=frameIndex, z/w=reserved (Q78:A)
+    uint32_t shadowFlags[4];   // x=enableCsmGodRays(0/1), y=frameIndex, z=bit_cast<u32>(lightningFlash), w=reserved (Q78:A, Q112:A)
 };
 static_assert(sizeof(FroxelUniformsGpu) == 224U, "FroxelUniformsGpu must match volumetric_fog.comp");
 static_assert(sizeof(FroxelUniformsGpu) <= 512U, "FroxelUniformsGpu must fit within kComputeSlotStride");

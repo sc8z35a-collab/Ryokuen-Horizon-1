@@ -46,8 +46,9 @@ struct FrameUniformBufferGpu {
     uint32_t activeLightCount;
     uint32_t qualityFlags;        // bit 0x100 = RenderGraph linear HDR post path
     uint32_t frameIndex;
-    uint32_t pad0;
+    uint32_t lightningFlashBits;  // IEEE-754 float bits of safeLightningFlash [0..1] (zero-UBO expansion, Q112:A)
 };
+static_assert(sizeof(FrameUniformBufferGpu) == 304U, "FrameUniformBufferGpu must match FrameUniforms std140");
 
 struct LightUniformBufferGpu {
     world::CityLightGpu lights[32];

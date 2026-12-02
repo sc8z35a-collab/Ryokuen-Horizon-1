@@ -35,9 +35,11 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 12).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 13).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
- * - Dynamic SSR Step Budget + Triangular-PDF OLED Dithering + Night Lunar/Starfield/Storm Lightning & Delayed Thunder + Vehicle Collision/Footstep/Triangulation Telemetry + AES-GCM Authenticated .gen Save Counter.
+ * - Sky/Road/Fog Physical Coherence (unobstructed sky LUT, underpass dry-asphalt shelter, zero-UBO lightning irradiance)
+ *   + Zero-Alloc Spatial Grid & Reactive Traffic Emergency Braking/Horn & Pedestrian Vehicle Evasion
+ *   + Save Schema v4 (FIPS 180-4 SHA-256 + collider-safe vehicle pose) + Monotonic RGEN v1 .gen Upgrade Lock.
  * - Android 16 BasicEnvelopeBuilder velocity-scaled haptics + Android 17 PQC ML-DSA-65 Save Vault,
  *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
  *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
@@ -229,7 +231,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 12 DynSSR+OledDither+Storm+AuthGen Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 13 SkyFlash+ReactiveAI+SaveV4+RgenLock Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,

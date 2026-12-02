@@ -23,7 +23,7 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     uint activeLightCount;
     uint qualityFlags;
     uint frameIndex;
-    uint pad0;
+    uint lightningFlashBits; // IEEE-754 float bits of safeLightningFlash [0..1] (zero-UBO expansion, Q112:A)
 } uFrame;
 
 layout(set = 0, binding = 1) uniform LightBuffer {
@@ -152,26 +152,15 @@ vec2 skyDirToLutUv(vec3 dir) {
     return vec2(u, v);
 }
 
-vec3 sampleUnifiedSky(vec3 rayDir, vec3 sunDir, float rainWetness, float time, bool includeDiskAndClouds) {
+vec3 sampleUnifiedSky(vec3 rayDir, vec3 sunDir, float rainWetness, bool includeDisk) {
     vec3 sky = textureLod(uSkyViewLut, skyDirToLutUv(rayDir), 0.0).rgb;
-    if (includeDiskAndClouds) {
+    if (includeDisk) {
         float cosTheta = dot(rayDir, sunDir);
         float sunElevation = clamp(sunDir.y, -0.25, 1.0);
         float dayAmount = smoothstep(-0.08, 0.25, sunElevation);
-        float twilight = exp(-pow((sunElevation - 0.04) * 6.5, 2.0));
         vec3 sunTint = mix(vec3(1.0, 0.45, 0.20), vec3(1.0, 0.96, 0.88), smoothstep(0.0, 0.35, sunElevation));
         float sunDisk = smoothstep(0.99945, 0.99985, cosTheta) * dayAmount * (1.0 - rainWetness * 0.9);
         sky += sunTint * sunDisk * 28.0;
-
-        if (rayDir.y > 0.02) {
-            vec2 cloudUv = rayDir.xz / (rayDir.y + 0.18) * 1.4 + vec2(time * 0.008, -time * 0.005);
-            float c1 = sin(cloudUv.x * 2.1 + sin(cloudUv.y * 1.7)) * 0.5 + 0.5;
-            float c2 = cos(cloudUv.y * 3.3 - cos(cloudUv.x * 2.7)) * 0.5 + 0.5;
-            float cloud = smoothstep(0.52 - 0.25 * rainWetness, 0.88, c1 * c2);
-            vec3 twilightHorizon = vec3(0.98, 0.40, 0.18);
-            vec3 cloudLit = mix(vec3(0.06, 0.08, 0.12), mix(vec3(0.82, 0.85, 0.90), twilightHorizon * 1.2, twilight), dayAmount);
-            sky = mix(sky, cloudLit, cloud * (0.35 + 0.45 * rainWetness) * smoothstep(0.02, 0.25, rayDir.y));
-        }
     }
     return clamp(sky, vec3(0.0), vec3(4096.0));
 }
@@ -266,6 +255,13 @@ bool isInsideUnderpassShelter(vec3 worldPos) {
     return (abs(worldPos.z + 55.0) < 9.5) && (worldPos.y < 10.5);
 }
 
+float computeUnderpassDryShelter(vec3 worldPos) {
+    if (worldPos.y >= 10.5) {
+        return 0.0;
+    }
+    return 1.0 - smoothstep(8.2, 10.2, abs(worldPos.z + 55.0));
+}
+
 // 3-Layer Depth-Occluded & Underpass-Masked World-Aligned Parallax Rain Sheets (Phase 10 / Q98:A)
 float evaluateDepthOccludedParallaxRain(vec3 camPos, vec3 rayDir, float sceneDist, float time, float rainWetness) {
     if (rainWetness < 0.20) return 0.0;
@@ -342,6 +338,8 @@ void main() {
     float rainWetness = clamp(uFrame.weatherParams.y, 0.0, 1.0);
     float fogDensity = max(uFrame.weatherParams.z, 0.0);
     float exposureEv = uFrame.weatherParams.w;
+    float rawFlash = uintBitsToFloat(uFrame.lightningFlashBits);
+    float lightningFlash = (isnan(rawFlash) || isinf(rawFlash)) ? 0.0 : clamp(rawFlash, 0.0, 1.5);
 
     vec2 ndc = inUv * 2.0 - 1.0;
     vec4 farWorld = uFrame.invViewProj * vec4(ndc, 0.0001, 1.0);
@@ -349,10 +347,10 @@ void main() {
 
     vec3 linearRadiance = vec3(0.0);
     float sceneDist = 1000.0;
-    vec3 rainTint = vec3(0.68, 0.78, 0.92);
+    vec3 rainTint = vec3(0.68, 0.78, 0.92) + vec3(0.45, 0.56, 0.78) * lightningFlash;
 
     if (depth <= 1e-6) {
-        linearRadiance = sampleUnifiedSky(rayDir, sunDir, rainWetness, time, true);
+        linearRadiance = sampleUnifiedSky(rayDir, sunDir, rainWetness, true);
     } else {
         vec4 g0 = subpassLoad(inGbuf0);
         vec4 g1 = subpassLoad(inGbuf1);
@@ -411,22 +409,36 @@ void main() {
                 }
             }
         }
-        rainTint = clamp(vec3(0.62, 0.72, 0.86) + neonBounceGI * 0.35, vec3(0.2), vec3(2.2));
+        rainTint = clamp(vec3(0.62, 0.72, 0.86) + neonBounceGI * 0.35 + vec3(0.42, 0.52, 0.72) * lightningFlash,
+                         vec3(0.2), vec3(2.8));
 
         // 3. Hemisphere Sky LUT IBL + Wet Surface Mirror Reflection + Crevice AO
         vec3 R = reflect(-V, N);
-        vec3 skyDiffuse = sampleUnifiedSky(normalize(vec3(N.x, max(N.y, 0.15), N.z)), sunDir, rainWetness, time, false);
-        vec3 skySpec = sampleUnifiedSky(vec3(R.x, max(R.y, 0.02), R.z), sunDir, rainWetness, time, false);
+        vec3 skyDiffuse = sampleUnifiedSky(normalize(vec3(N.x, max(N.y, 0.15), N.z)), sunDir, rainWetness, false);
+        vec3 skySpec = sampleUnifiedSky(vec3(R.x, max(R.y, 0.02), R.z), sunDir, rainWetness, false);
         vec3 F0 = mix(vec3(0.04), albedo, metallic);
         vec3 Fenv = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 5.0);
 
         vec3 groundBounce = mix(vec3(0.04, 0.05, 0.07), vec3(0.14, 0.13, 0.12), dayAmount) + neonBounceGI;
         vec3 hemiIrradiance = mix(groundBounce, skyDiffuse * 0.55, N.y * 0.5 + 0.5);
         // Underpass & street-level crevice occlusion
-        float underpassShade = isInsideUnderpassShelter(worldPos) ? 0.42 : 1.0;
+        float underpassShelter = computeUnderpassDryShelter(worldPos);
+        float underpassShade = mix(1.0, 0.42, underpassShelter);
         float heightAo = clamp(0.45 + 0.55 * smoothstep(0.0, 6.0, worldPos.y), 0.45, 1.0) * underpassShade;
         linearRadiance += (1.0 - Fenv) * (1.0 - metallic) * albedo * hemiIrradiance * heightAo;
-        linearRadiance += Fenv * skySpec * (1.0 - roughness * 0.72) * (0.45 + 0.55 * rainWetness);
+        linearRadiance += Fenv * skySpec * (1.0 - roughness * 0.72) * (0.45 + 0.55 * rainWetness * (1.0 - underpassShelter * 0.85));
+
+        // 3b. Phase 13 Storm Lightning Zenith Irradiance & Wet Specular Sheen (zero-UBO expansion, Q112:A)
+        if (lightningFlash > 0.005) {
+            float skyExpose = clamp(1.0 - underpassShelter * 0.85, 0.15, 1.0);
+            vec3 flashTint = vec3(0.72, 0.86, 1.15);
+            float upVis = clamp(N.y * 0.5 + 0.5, 0.15, 1.0);
+            vec3 zenithDir = normalize(vec3(0.08, 0.99, -0.10));
+            vec3 flashDiff = (1.0 - Fenv) * (1.0 - metallic) * albedo * flashTint * (lightningFlash * 0.58 * upVis * skyExpose * heightAo);
+            vec3 flashSpec = evaluateBRDF(N, V, zenithDir, albedo, metallic, max(roughness, 0.08), shadingModel)
+                             * flashTint * (lightningFlash * (0.45 + 0.75 * rainWetness * (1.0 - underpassShelter)) * skyExpose);
+            linearRadiance += clamp(flashDiff + flashSpec, vec3(0.0), vec3(12.0));
+        }
 
         // 4. HDR Emissive (3D Interior Mapping windows, neon billboards, headlights) + Wet-Road Tire Spray (Q98:A)
         linearRadiance += g2;
@@ -434,7 +446,7 @@ void main() {
 
         // 5. Horizon-Matched Aerial Perspective (smooth continuity from 3D Froxel Fog into distant HLOD & Sky LUT, Q98:A)
         vec3 horizonDir = normalize(vec3(rayDir.x, clamp(rayDir.y, 0.015, 0.22), rayDir.z));
-        vec3 fogColor = sampleUnifiedSky(horizonDir, sunDir, rainWetness, time, false);
+        vec3 fogColor = sampleUnifiedSky(horizonDir, sunDir, rainWetness, false);
         float heightFalloff = exp(-max(worldPos.y, 0.0) * 0.025);
         if ((uFrame.qualityFlags & 0x100u) != 0u) {
             // 0..180m is integrated physically by 3D Froxel Fog; blend distant skyline (>150m) cleanly into sky LUT horizon

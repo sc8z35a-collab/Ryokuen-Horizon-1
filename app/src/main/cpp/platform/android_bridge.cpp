@@ -79,6 +79,9 @@ struct EngineInstance {
     uint32_t footstepEventId{0U};
     float latchedFootstepIntensity{0.0f};
     float latchedFootstepPan{0.0f};
+    uint32_t hornEventId{0U};
+    float latchedHornGain{0.0f};
+    float latchedHornPan{0.0f};
     float lastFrameCpuMs{16.6f};
     float smoothedFogDensity{0.0042f};
     float smoothedRainWetness{0.82f};
@@ -361,9 +364,11 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     engine->player.update(dt, tickInput, engine->activeColliders);
     const bool nowInVehicle = engine->player.inVehicle();
     if (!wasInVehicle && nowInVehicle) {
-        // Seamless entry: if the car was left in another district (>18m away), summon it to the player's current curb
+        // Seamless entry: if the car was left in another district (>18m away), summon safely near curb (Q114:A)
         if (ryokuen::math::length(engine->vehicle.position() - engine->player.footPosition()) > 18.0f) {
-            engine->vehicle.reset(engine->player.footPosition(), engine->player.yaw());
+            const auto safeSummon = ryokuen::world::VehiclePhysics::resolveSafeSpawnPosition(
+                engine->player.footPosition(), engine->player.footPosition(), engine->activeColliders);
+            engine->vehicle.reset(safeSummon, engine->player.yaw());
         }
     } else if (wasInVehicle && !nowInVehicle) {
         // Seamless exit: spawn player safely beside the driver-side door with collision push-out (Q77:A)
@@ -398,7 +403,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         for (size_t i = 0U; i < obsCount; ++i) {
             const auto& tc = prevTraffic[i];
             const float vz = (tc.laneIndex == 0U) ? -tc.speedMs : tc.speedMs;
-            trafficObs[i] = {tc.position, {0.0f, 0.0f, tc.stoppedAtSignal ? 0.0f : vz}, 1.55f};
+            trafficObs[i] = {tc.position, {0.0f, 0.0f, (tc.stoppedAtSignal || tc.emergencyBraking) ? 0.0f : vz}, 1.55f};
         }
 
         engine->vehicle.step(
@@ -441,23 +446,39 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         frameStatusFlags |= 4;
     }
 
+    const ryokuen::math::Vec3 horizFwd{camFwd.x, 0.0f, camFwd.z};
+    const ryokuen::math::Vec3 normFwd = (ryokuen::math::dot(horizFwd, horizFwd) > 1e-6f)
+        ? ryokuen::math::normalize(horizFwd)
+        : ryokuen::math::Vec3{0.0f, 0.0f, -1.0f};
+    const ryokuen::math::Vec3 camRight = ryokuen::math::normalize(ryokuen::math::cross(normFwd, {0.0f, 1.0f, 0.0f}));
+
     // Step deterministic Storm Lightning & Physically Delayed (d / 343 m/s) Thunder Scheduler (Q108:A)
     const auto lightningState = engine->lightningScheduler.update(dt, engine->smoothedRainWetness, tState.tier);
     if (lightningState.thunderTriggerGain > 0.0f) {
         ++engine->thunderEventId;
         engine->latchedThunderGain = lightningState.thunderTriggerGain;
-        const ryokuen::math::Vec3 horizFwd{camFwd.x, 0.0f, camFwd.z};
-        const ryokuen::math::Vec3 normFwd = (ryokuen::math::dot(horizFwd, horizFwd) > 1e-6f)
-            ? ryokuen::math::normalize(horizFwd)
-            : ryokuen::math::Vec3{0.0f, 0.0f, -1.0f};
-        const ryokuen::math::Vec3 camRight = ryokuen::math::normalize(ryokuen::math::cross(normFwd, {0.0f, 1.0f, 0.0f}));
         const ryokuen::math::Vec3 thunderDir{
             std::sin(lightningState.thunderAzimuthRad), 0.0f, -std::cos(lightningState.thunderAzimuthRad)
         };
         engine->latchedThunderPan = std::clamp(ryokuen::math::dot(thunderDir, camRight), -1.0f, 1.0f);
     }
 
-    engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness);
+    // Step zero-allocation reactive crowd & traffic AI with player vehicle kinematics (Q113:A)
+    const ryokuen::world::PlayerTrafficContext trafficCtx{
+        engine->vehicle.position(),
+        engine->vehicle.velocity(),
+        nowInVehicle,
+        true
+    };
+    engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness, trafficCtx);
+    if (engine->crowdAi.hornTriggered()) {
+        ++engine->hornEventId;
+        const ryokuen::math::Vec3 toHorn = engine->crowdAi.hornWorldPosition() - camPos;
+        const float hornDist = std::max(ryokuen::math::length(toHorn), 1.5f);
+        const float distAtten = 1.0f / (1.0f + 0.008f * hornDist * hornDist);
+        engine->latchedHornGain = std::clamp(engine->crowdAi.hornIntensity() * distAtten, 0.15f, 1.0f);
+        engine->latchedHornPan = std::clamp(ryokuen::math::dot(toHorn * (1.0f / hornDist), camRight), -1.0f, 1.0f);
+    }
     engine->dynamicScene.buildFrameData(engine->vehicle, engine->crowdAi, static_cast<float>(elapsedSec));
 
     // Off-callback AAudio hot-plug disconnect recovery (Android NDK deadlock-safe, Q87:A)
@@ -483,6 +504,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     audioParams.footstepEventId = engine->footstepEventId;
     audioParams.footstepIntensity = engine->latchedFootstepIntensity;
     audioParams.footstepPan = engine->latchedFootstepPan;
+    audioParams.hornEventId = engine->hornEventId;
+    audioParams.hornGain = engine->latchedHornGain;
+    audioParams.hornPan = engine->latchedHornPan;
 
     // Zero-allocation nearest-4 moving NPC traffic vehicles -> lock-free SpatialAudioParams (Q104:A, Q105:A)
     const auto& trafficCars = engine->crowdAi.trafficVehicles();
@@ -671,6 +695,12 @@ Java_com_ryokuen_horizon_MainActivity_nativeSerializeSave(JNIEnv* env, jobject /
     payload.totalScansCompleted = engine->missionDirector.totalScansCompleted();
     payload.verdictChoice = static_cast<uint32_t>(engine->missionDirector.verdictEnding());
     payload.tamperRecoveryCount = engine->tamperRecoveryCount;
+    const auto vehPos = engine->vehicle.position();
+    payload.vehicleX = vehPos.x;
+    payload.vehicleY = vehPos.y;
+    payload.vehicleZ = vehPos.z;
+    payload.vehicleYaw = engine->vehicle.yaw();
+    payload.inVehicle = engine->player.inVehicle() ? 1U : 0U;
 
     const auto bytes = ryokuen::core::SaveSerializer::serialize(payload);
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));
@@ -705,11 +735,29 @@ Java_com_ryokuen_horizon_MainActivity_nativeRestoreSave(JNIEnv* env, jobject /*t
                                             parsed.scannedNodeMask, parsed.totalScansCompleted,
                                             parsed.verdictChoice);
     engine->thermalGovernor.setUserPreferredFps(parsed.preferredFps);
-    engine->player.restoreState({parsed.playerX, parsed.playerY, parsed.playerZ},
-                                parsed.playerYaw, parsed.playerPitch,
-                                parsed.timeOfDayHours, parsed.rainWetness);
-    engine->vehicle.reset({parsed.playerX + 3.0f, 0.0f, parsed.playerZ}, parsed.playerYaw);
-    engine->cachedColliderWorldRevision = UINT64_MAX;
+
+    const ryokuen::math::Vec3 restoredPlayerPos{parsed.playerX, parsed.playerY, parsed.playerZ};
+    engine->worldStreamer.update(restoredPlayerPos);
+    engine->activeColliders = engine->cityData.colliders;
+    engine->streamedCollidersScratch.clear();
+    engine->worldStreamer.gatherActiveColliders(engine->streamedCollidersScratch);
+    engine->activeColliders.insert(engine->activeColliders.end(),
+                                   engine->streamedCollidersScratch.begin(),
+                                   engine->streamedCollidersScratch.end());
+    engine->cachedColliderWorldRevision = engine->worldStreamer.worldRevision();
+
+    const ryokuen::math::Vec3 safeVehPos = ryokuen::world::VehiclePhysics::resolveSafeSpawnPosition(
+        {parsed.vehicleX, parsed.vehicleY, parsed.vehicleZ},
+        {parsed.playerX, 0.0f, parsed.playerZ},
+        engine->activeColliders);
+    const bool restoreInVehicle = (parsed.inVehicle != 0U);
+    engine->vehicle.reset(safeVehPos, parsed.vehicleYaw);
+    engine->player.restoreState(restoreInVehicle ? safeVehPos : restoredPlayerPos,
+                                restoreInVehicle ? parsed.vehicleYaw : parsed.playerYaw,
+                                parsed.playerPitch,
+                                parsed.timeOfDayHours,
+                                parsed.rainWetness,
+                                restoreInVehicle);
     return JNI_TRUE;
 }
 

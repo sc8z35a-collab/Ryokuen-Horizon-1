@@ -369,4 +369,15 @@ private:
     uint32_t totalStrikes_{0U};
 };
 
+// Phase 13 (Q112:A): Concrete underpass dry-asphalt shelter & zero-UBO storm lightning surface irradiance mirrors
+[[nodiscard]] float computeUnderpassDryShelterHost(const math::Vec3& worldPos) noexcept;
+
+[[nodiscard]] float computeEffectiveAsphaltWetnessHost(const math::Vec3& worldPos,
+                                                       float rainWetness) noexcept;
+
+[[nodiscard]] float computeLightningSurfaceIrradianceHost(float flashIntensity,
+                                                          const math::Vec3& worldPos,
+                                                          float normalY,
+                                                          float rainWetness) noexcept;
+
 } // namespace ryokuen::graphics

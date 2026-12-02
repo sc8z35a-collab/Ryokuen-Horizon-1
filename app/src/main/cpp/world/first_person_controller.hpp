@@ -51,7 +51,7 @@ public:
     [[nodiscard]] bool footstepRightFoot() const noexcept { return footstepRightFoot_; }
 
     void restoreState(const math::Vec3& footPos, float yawRad, float pitchRad,
-                      float timeOfDay, float rainWetness) noexcept;
+                      float timeOfDay, float rainWetness, bool inVehicle = false) noexcept;
 
     // Seamless player <-> vehicle coordinate handoff across the 2.25 km^2 world (Q77:A)
     void syncPositionToVehicle(const math::Vec3& vehiclePos, float vehicleYawRad) noexcept;

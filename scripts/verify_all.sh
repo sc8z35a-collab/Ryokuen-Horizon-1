@@ -72,18 +72,28 @@ echo " [4/5] Direct Android Debug & Stripped Release APK Gate"
 echo "============================================================"
 ./scripts/build_apk_direct.sh
 
-# Live JVM AES-256-GCM cryptographic self-test of KeystoreSaveVault RGEN v1 .gen counter & legacy migration (Q110:A)
+# Live JVM AES-256-GCM cryptographic self-test of KeystoreSaveVault RGEN v1 .gen counter & monotonic upgrade lock (Q110:A, Q115:A)
 if command -v java >/dev/null 2>&1; then
     RGEN_TEST_DIR="${ROOT_DIR}/build/direct-apk/rgen-test"
+    rm -rf "${RGEN_TEST_DIR}"
     mkdir -p "${RGEN_TEST_DIR}"
     cat > "${RGEN_TEST_DIR}/RgenCodecSelfTest.java" <<'JAVA'
 import com.ryokuen.horizon.security.KeystoreSaveVault;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
 public final class RgenCodecSelfTest {
+    private static void writeRaw(File f, byte[] data) throws Exception {
+        try (FileOutputStream fos = new FileOutputStream(f, false)) {
+            fos.write(data);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         KeyGenerator kg = KeyGenerator.getInstance("AES");
         kg.init(256);
@@ -132,7 +142,71 @@ public final class RgenCodecSelfTest {
         } catch (GeneralSecurityException expected) {
             // Expected fail-closed rejection
         }
-        System.out.println("[SaveVault RGEN Gate] AES-256-GCM .gen round-trip, tamper, cross-slot AAD & legacy migration PASSED.");
+
+        // 6. Phase 13 (Q115:A) Monotonic RGEN v1 upgrade lock & legacy 8-byte downgrade rejection on filesystem
+        File tempDir = Files.createTempDirectory("ryokuen_rgen_lock_").toFile();
+        File genFile = new File(tempDir, "autosave.gen");
+        File genBakFile = new File(tempDir, "autosave.gen.bak");
+
+        // 6a. First read of legacy 8B .gen succeeds AND immediately upgrades both .gen and .gen.bak to 44B RGEN v1
+        writeRaw(genFile, legacy.array());
+        KeystoreSaveVault.GenerationReadResult mig = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (mig.tampered || !mig.migratedLegacy || mig.generation != 19L) {
+            throw new AssertionError("Legacy migration failed: gen=" + mig.generation + " tampered=" + mig.tampered);
+        }
+        if (genFile.length() != 44L || !genBakFile.exists() || genBakFile.length() != 44L) {
+            throw new AssertionError("Expected 44B .gen & .gen.bak after migration");
+        }
+
+        // 6b. Second read returns upgraded generation without re-migrating
+        KeystoreSaveVault.GenerationReadResult postMig = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (postMig.tampered || postMig.migratedLegacy || postMig.generation != 19L) {
+            throw new AssertionError("Post-migration read mismatch");
+        }
+
+        // 6c. Plaintext downgrade attack (overwriting .gen back to legacy 8B after upgrade) MUST fail closed
+        byte[] savedPrimary44 = Files.readAllBytes(genFile.toPath());
+        writeRaw(genFile, legacy.array());
+        KeystoreSaveVault.GenerationReadResult downgradeRes = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (!downgradeRes.tampered) {
+            throw new AssertionError("Post-upgrade legacy 8B downgrade was NOT rejected fail-closed!");
+        }
+
+        // 6d. Single-file primary .gen deletion while .gen.bak survives MUST fail closed
+        if (!genFile.delete()) {
+            throw new AssertionError("Failed to delete test .gen");
+        }
+        KeystoreSaveVault.GenerationReadResult deletedRes = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (!deletedRes.tampered) {
+            throw new AssertionError("Primary .gen deletion was NOT rejected fail-closed!");
+        }
+
+        // 6e. Domain-separated AAD replay (copying primary .gen over .gen.bak) MUST fail closed
+        writeRaw(genFile, savedPrimary44);
+        writeRaw(genBakFile, savedPrimary44);
+        KeystoreSaveVault.GenerationReadResult domainReplayRes = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (!domainReplayRes.tampered) {
+            throw new AssertionError("Primary->Backup AAD domain replay was NOT rejected fail-closed!");
+        }
+
+        // 6f. Monotonic write + crash split heal (primary=26, bak=25 -> heals to 26) + rollback rejection (primary=24 < bak=26)
+        if (!KeystoreSaveVault.writeAuthenticatedGenerationFloor(tempDir, "autosave", 25L, key)) {
+            throw new AssertionError("writeAuthenticatedGenerationFloor(25) failed");
+        }
+        byte[] primary26 = KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 26L, key);
+        writeRaw(genFile, primary26);
+        KeystoreSaveVault.GenerationReadResult healed = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (healed.tampered || healed.generation != 26L) {
+            throw new AssertionError("Split-write heal failed: gen=" + healed.generation + " tampered=" + healed.tampered);
+        }
+        byte[] primary24 = KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 24L, key);
+        writeRaw(genFile, primary24);
+        KeystoreSaveVault.GenerationReadResult rolledBack = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
+        if (!rolledBack.tampered) {
+            throw new AssertionError("Primary rollback (24 < bak 26) was NOT rejected fail-closed!");
+        }
+
+        System.out.println("[SaveVault RGEN Gate] AES-256-GCM .gen round-trip, tamper, cross-slot AAD, monotonic upgrade lock & 8B downgrade rejection PASSED.");
     }
 }
 JAVA
@@ -188,5 +262,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 12 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 13 QUALITY GATES PASSED"
 echo "============================================================"

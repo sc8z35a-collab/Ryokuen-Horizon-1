@@ -63,6 +63,10 @@ struct SpatialAudioParams {
     uint32_t footstepEventId{0U};
     float footstepIntensity{0.0f}; // [0..1]
     float footstepPan{0.0f};       // [-1..1]
+    // Phase 13 lock-free NPC emergency traffic horn impulse (Q113:A)
+    uint32_t hornEventId{0U};
+    float hornGain{0.0f};          // [0..1]
+    float hornPan{0.0f};           // [-1..1]
 };
 static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
               "SpatialAudioParams must remain a lock-free trivially copyable POD (Q105:A)");
@@ -291,6 +295,14 @@ private:
     float footstepBandR_{0.0f};
     float footstepHighL_{0.0f};
     float footstepHighR_{0.0f};
+
+    // Phase 13 audio-thread private dual-tone traffic horn state (Q113:A)
+    uint32_t lastHornEventId_{0U};
+    float hornEnv_{0.0f};
+    float hornPan_{0.0f};
+    float hornRemainingSec_{0.0f};
+    float hornPhaseA_{0.0f};
+    float hornPhaseB_{0.0f};
 
 #ifdef __ANDROID__
     void* aaudioStream_{nullptr};

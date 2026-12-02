@@ -22,7 +22,7 @@ layout(set = 0, binding = 0) uniform FroxelUniforms {
     vec4 weatherParams;     // x=rainWetness, y=heightFalloff, z=maxFogDist, w=anisotropyG
     vec4 temporalParams;    // x=blendAlpha(0.15..1.0), y=prevFogNear, z=prevFogMaxDist, w=enableTemporal(0/1)
     uvec4 gridDimsLights;   // xyz=froxelGrid(160,90,32), w=activeLightCount
-    uvec4 shadowFlags;      // x=enableCsmGodRays(0/1), y=frameIndex, z/w=reserved (Q78:A)
+    uvec4 shadowFlags;      // x=enableCsmGodRays(0/1), y=frameIndex, z=floatBitsToUint(lightningFlash), w=reserved (Q78:A, Q112:A)
 } uFroxel;
 
 layout(set = 0, binding = 1) uniform LightBuffer {
@@ -98,6 +98,9 @@ void main() {
                        dayAmount);
     mediump float sunPhase = hgPhase(dot(rayDir, sunDir), g);
 
+    float rawFlash = uintBitsToFloat(uFroxel.shadowFlags.z);
+    mediump float lightningFlash = (isnan(rawFlash) || isinf(rawFlash)) ? 0.0 : clamp(rawFlash, 0.0, 1.5);
+
     mediump vec3 accumLight = vec3(0.0);
     mediump float transmittance = 1.0;
     highp float prevDist = uFroxel.cameraPosNear.w;
@@ -107,7 +110,8 @@ void main() {
     float sliceJitter = interleavedGradientNoise(vec2(xy), float(uFroxel.shadowFlags.y & 15u));
 
     bool useTemporal = (uFroxel.temporalParams.w > 0.5);
-    highp float temporalAlpha = clamp(uFroxel.temporalParams.x, 0.12, 1.0);
+    highp float temporalAlpha = max(clamp(uFroxel.temporalParams.x, 0.12, 1.0),
+                                    clamp(float(lightningFlash) * 0.85, 0.0, 0.85));
     highp float prevFogNear = max(uFroxel.temporalParams.y, 0.05);
     highp float prevFogMax = max(uFroxel.temporalParams.z, prevFogNear + 1.0);
     highp float invLogPrevRange = 1.0 / log(prevFogMax / prevFogNear);
@@ -132,6 +136,13 @@ void main() {
             shadowVis = mix(0.16, 1.0, sampleFroxelCsmVisibility(samplePos, jitterDist));
         }
         mediump vec3 inScatter = sunTint * (0.14 + 0.88 * dayAmount) * sunPhase * shadowVis;
+        if (lightningFlash > 0.005) {
+            mediump float shelter = (samplePos.y < 10.5)
+                ? (1.0 - smoothstep(8.2, 10.2, abs(float(samplePos.z) + 55.0)))
+                : 0.0;
+            mediump float flashVis = mix(0.22, 1.0, shadowVis) * (1.0 - shelter * 0.80);
+            inScatter += vec3(0.68, 0.82, 1.12) * (lightningFlash * 0.42 * flashVis * (0.45 + 0.55 * heightTerm));
+        }
 
         for (uint i = 0u; i < lightCount; ++i) {
             highp vec3 lPos = uLights.lights[i].posRadius.xyz;

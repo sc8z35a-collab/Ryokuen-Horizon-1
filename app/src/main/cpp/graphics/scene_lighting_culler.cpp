@@ -1109,4 +1109,45 @@ StormLightningState StormLightningScheduler::update(float dtSeconds,
     return out;
 }
 
+float computeUnderpassDryShelterHost(const math::Vec3& worldPos) noexcept {
+    if (!std::isfinite(worldPos.y) || !std::isfinite(worldPos.z) || worldPos.y >= 10.5f) {
+        return 0.0f;
+    }
+    const float zDist = std::fabs(worldPos.z + 55.0f);
+    if (zDist <= 8.2f) {
+        return 1.0f;
+    }
+    if (zDist >= 10.2f) {
+        return 0.0f;
+    }
+    const float t = (zDist - 8.2f) / (10.2f - 8.2f);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return 1.0f - smooth;
+}
+
+float computeEffectiveAsphaltWetnessHost(const math::Vec3& worldPos,
+                                         float rainWetness) noexcept {
+    const float rain = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+    const float dry = computeUnderpassDryShelterHost(worldPos);
+    return std::clamp(rain * (1.0f - dry * 0.92f), 0.0f, 1.0f);
+}
+
+float computeLightningSurfaceIrradianceHost(float flashIntensity,
+                                            const math::Vec3& worldPos,
+                                            float normalY,
+                                            float rainWetness) noexcept {
+    if (!std::isfinite(flashIntensity) || flashIntensity <= 0.005f) {
+        return 0.0f;
+    }
+    const float safeFlash = std::clamp(flashIntensity, 0.0f, 1.5f);
+    const float safeRain = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+    const float safeNy = std::isfinite(normalY) ? std::clamp(normalY, -1.0f, 1.0f) : 1.0f;
+    const float shelter = computeUnderpassDryShelterHost(worldPos);
+    const float skyExpose = std::clamp(1.0f - shelter * 0.85f, 0.15f, 1.0f);
+    const float upVis = std::clamp(safeNy * 0.5f + 0.5f, 0.15f, 1.0f);
+    const float diffTerm = safeFlash * 0.58f * upVis * skyExpose;
+    const float specTerm = safeFlash * (0.45f + 0.75f * safeRain * (1.0f - shelter)) * skyExpose * 0.35f;
+    return std::clamp(diffTerm + specTerm, 0.0f, 12.0f);
+}
+
 } // namespace ryokuen::graphics

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -163,6 +164,12 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     csmUbo.shadowSettings[3] = 0.65f;
     std::memcpy(csmUniformBuffers_[currentFrame_].mapped, &csmUbo, sizeof(csmUbo));
 
+    const float safeLightningFlash = (std::isfinite(lightningFlashIntensity) &&
+                                      thermalState.tier != core::ThermalTier::Severe)
+                                         ? std::clamp(lightningFlashIntensity, 0.0f, 1.0f)
+                                         : 0.0f;
+    const uint32_t lightningFlashBits = std::bit_cast<uint32_t>(safeLightningFlash);
+
     FrameUniformBufferGpu ubo{};
     std::memcpy(ubo.viewProj, vp.m.data(), sizeof(ubo.viewProj));
     std::memcpy(ubo.invViewProj, invVp.m.data(), sizeof(ubo.invViewProj));
@@ -185,6 +192,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ubo.activeLightCount = activeDynamicLightCount_;
     ubo.qualityFlags = static_cast<uint32_t>(thermalState.tier) | 0x100U;
     ubo.frameIndex = totalFrameCounter_;
+    ubo.lightningFlashBits = lightningFlashBits;
     std::memcpy(frameUniformBuffers_[currentFrame_].mapped, &ubo, sizeof(ubo));
 
     auto* instDst = static_cast<world::DynamicInstanceGpu*>(dynamicInstanceBuffers_[currentFrame_].mapped);
@@ -208,10 +216,6 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
 
     auto* compBase = static_cast<uint8_t*>(computeParamsUbos_[currentFrame_].mapped);
 
-    const float safeLightningFlash = (std::isfinite(lightningFlashIntensity) &&
-                                      thermalState.tier != core::ThermalTier::Severe)
-                                         ? std::clamp(lightningFlashIntensity, 0.0f, 1.0f)
-                                         : 0.0f;
     SkyLutUniformsGpu skyU{};
     skyU.sunDirTurbidity[0] = sunDir.x; skyU.sunDirTurbidity[1] = sunDir.y;
     skyU.sunDirTurbidity[2] = sunDir.z; skyU.sunDirTurbidity[3] = 2.2f + rainWetness * 2.5f;
@@ -271,7 +275,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     froxU.gridDimsLights[2] = froxelFogA_.extent.depth; froxU.gridDimsLights[3] = activeDynamicLightCount_;
     froxU.shadowFlags[0] = enableShadowedGodRays ? 1U : 0U;
     froxU.shadowFlags[1] = totalFrameCounter_;
-    froxU.shadowFlags[2] = 0U;
+    froxU.shadowFlags[2] = lightningFlashBits;
     froxU.shadowFlags[3] = 0U;
     std::memcpy(compBase + 3U * kComputeSlotStride, &froxU, sizeof(froxU));
 
@@ -787,7 +791,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     }
 
     const uint32_t fogDiv = std::max(rgSchedule.froxelUpdateDivisor, 1U);
-    if ((rgSchedule.enableVolumetricFog && (totalFrameCounter_ % fogDiv) == 0U) || totalFrameCounter_ == 0U || !prevFroxelValid_) {
+    if ((rgSchedule.enableVolumetricFog && ((totalFrameCounter_ % fogDiv) == 0U || safeLightningFlash > 0.05f)) ||
+        totalFrameCounter_ == 0U || !prevFroxelValid_) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_3D_FroxelFog_TemporalReproj", 0.55f, 0.7f, 0.9f);
         const uint32_t dstFroxIdx = prevFroxelValid_ ? (1U - activeFroxelIdx_) : 0U;
         const uint32_t prevFroxIdx = 1U - dstFroxIdx;

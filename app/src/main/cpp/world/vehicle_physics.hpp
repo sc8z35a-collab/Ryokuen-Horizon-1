@@ -56,6 +56,10 @@ public:
 
     [[nodiscard]] static float computeImpactHapticIntensity01(float impactSpeedMs) noexcept;
 
+    [[nodiscard]] static math::Vec3 resolveSafeSpawnPosition(const math::Vec3& desiredPos,
+                                                               const math::Vec3& fallbackAnchor,
+                                                               std::span<const AabbCollider> colliders) noexcept;
+
     [[nodiscard]] math::Vec3 position() const noexcept { return position_; }
     [[nodiscard]] math::Vec3 velocity() const noexcept { return velocity_; }
     [[nodiscard]] float yaw() const noexcept { return yaw_; }
