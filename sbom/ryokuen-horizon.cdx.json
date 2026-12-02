@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 18,
+  "version": 19,
   "metadata": {
-    "timestamp": "2026-12-02T07:45:00Z",
+    "timestamp": "2026-12-02T09:05:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.17.0-phase17",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Crash-Consistent KeystoreSaveVault (POSIX ATOMIC_MOVE + Parent Directory fsync + Zero-Window Backup + Generation-Write Propagation), Bounded MAX_PENDING_SLOTS=16 Per-Slot Coalescing FIFO AsyncSaveDispatcher, Wait-Free 3-Slot SPSC TripleBuffer<SpatialAudioParams>, Full RenderGraph RenderTargets Budget Accounting (swapchainBudgetTracker_) + Overflow-Safe PhysicalAliasPool + Thermal-Skipped Aliased Target Read Gates in post_agx_hdr.frag, Pre-Clamp Temporal NaN/Inf Firewalls across reflection_denoise/taau_fallback/volumetric_fog, Idempotent GpuBudgetTracker Zero-Leak Lifecycle, kFramesInFlight=2 Arena/BLAS Retirement Quarantine, Overflow-Safe Fail-Closed glTF 2.0/GLB Strict Loader & RYKC Collider Invariants, Android 16 Zero-Terminated Haptics + HapticsRateLimiter, Per-Swapchain-Image Present Semaphores, Self-Verifying RYKPSO1 PSO Cache Envelope, and Android 17 PQC ML-DSA-65 Save Vault v3."
+      "version": "0.18.0-phase18",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) — Phase 18 Final Release: Main-Executor-Serialized ProfilingManager with explicit unregister() before nativeDestroy(), 24h-Recency & SIGKILL ApplicationExitInfo Diagnosis + 60s Time-Bounded Recovery Lease, Khronos VK_KHR_acceleration_structure minAccelerationStructureScratchOffsetAlignment Host-Testable Scratch Alignment Contract & rtBudgetTracker_ Accounting, Exact Multi-Writer RAW/WAR/WAW Overflow-Safe Fail-Closed RenderGraph Compiler, Zero-Node Flat Sparse-Set ECS with Generation Retirement & Reverse-Safe destroy-during-each, Strict Lowercase-Hex/Duplicate-Rejecting AssetIntegrityManifest, VehiclePhysics NaN/Inf Input Firewall, Fail-Closed StreamingCache Eviction, Crash-Consistent KeystoreSaveVault (POSIX ATOMIC_MOVE + Parent Directory fsync + Zero-Window Backup), Bounded Coalescing AsyncSaveDispatcher, Wait-Free 3-Slot TripleBuffer<SpatialAudioParams>, 16KB ELF/GNU_RELRO, and Android 17 PQC ML-DSA-65 Save Vault v3."
     }
   },
   "components": [

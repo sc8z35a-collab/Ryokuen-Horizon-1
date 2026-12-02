@@ -280,7 +280,7 @@ public final class RgenCodecSelfTest {
                     + " observed=" + coalObserved);
         }
 
-        // 8. Phase 14 (Q118:A) Android 17 QPR2 ApplicationExitInfo classifier
+        // 8. Phase 14+18 (Q118:A, Q137:A) Android 17 QPR2 ApplicationExitInfo classifier + 24h recency + SIGKILL fallback + unregister
         if (AnomalyProfilerBridge.classifyExitReason(17, "cgroup limit", 17) != AnomalyProfilerBridge.ExitDiagnosis.MEMORY_LIMITER) {
             throw new AssertionError("Explicit REASON_MEMORY_LIMITER not classified");
         }
@@ -295,6 +295,34 @@ public final class RgenCodecSelfTest {
         if (AnomalyProfilerBridge.classifyExitReason(ApplicationExitInfo.REASON_EXIT_SELF, "clean exit", -1)
                 != AnomalyProfilerBridge.ExitDiagnosis.NORMAL) {
             throw new AssertionError("Normal exit misclassified");
+        }
+        long nowMs = 1_800_000_000_000L;
+        long stale25hMs = nowMs - (25L * 60L * 60L * 1000L);
+        long fresh1hMs = nowMs - (1L * 60L * 60L * 1000L);
+        if (AnomalyProfilerBridge.classifyExitReason(
+                ApplicationExitInfo.REASON_LOW_MEMORY, "stale lmk", -1, 0, true,
+                stale25hMs, nowMs, AnomalyProfilerBridge.DEFAULT_MAX_EXIT_AGE_MS) != AnomalyProfilerBridge.ExitDiagnosis.NORMAL) {
+            throw new AssertionError("Stale 25h REASON_LOW_MEMORY was NOT filtered out by 24h recency cutoff!");
+        }
+        if (AnomalyProfilerBridge.classifyExitReason(
+                ApplicationExitInfo.REASON_LOW_MEMORY, "fresh lmk", -1, 0, true,
+                fresh1hMs, nowMs, AnomalyProfilerBridge.DEFAULT_MAX_EXIT_AGE_MS) != AnomalyProfilerBridge.ExitDiagnosis.LOW_MEMORY) {
+            throw new AssertionError("Fresh 1h REASON_LOW_MEMORY was wrongly filtered out!");
+        }
+        if (AnomalyProfilerBridge.classifyExitReason(
+                ApplicationExitInfo.REASON_SIGNALED, "killed", -1, AnomalyProfilerBridge.SIGKILL_STATUS, false,
+                fresh1hMs, nowMs, AnomalyProfilerBridge.DEFAULT_MAX_EXIT_AGE_MS) != AnomalyProfilerBridge.ExitDiagnosis.LOW_MEMORY) {
+            throw new AssertionError("SIGKILL on !isLowMemoryKillReportSupported() device was NOT classified as LOW_MEMORY!");
+        }
+        if (AnomalyProfilerBridge.classifyExitReason(
+                ApplicationExitInfo.REASON_SIGNALED, "killed", -1, AnomalyProfilerBridge.SIGKILL_STATUS, true,
+                fresh1hMs, nowMs, AnomalyProfilerBridge.DEFAULT_MAX_EXIT_AGE_MS) != AnomalyProfilerBridge.ExitDiagnosis.NORMAL) {
+            throw new AssertionError("SIGKILL on LMK-reporting device was wrongly classified as LOW_MEMORY!");
+        }
+        AnomalyProfilerBridge bridge = new AnomalyProfilerBridge();
+        bridge.unregister(null);
+        if (bridge.isRegistered()) {
+            throw new AssertionError("AnomalyProfilerBridge.unregister(null) must leave bridge unregistered");
         }
 
         // 9. Phase 14 (Q119:A) DesktopGamepadInputMapper triggers, keyboard WASD cancellation, NaN clamp & focus-loss reset
@@ -392,7 +420,7 @@ public final class RgenCodecSelfTest {
             throw new AssertionError("Final atomic RGEN floor mismatch: gen=" + finalFloor.generation);
         }
 
-        System.out.println("[Phase 17 Host JVM Gate] Crash-safe RGEN/AtomicSync + Bounded Coalescing AsyncSaveDispatcher + ExitInfo + Gamepad/Desktop + HapticsRateLimiter PASSED.");
+        System.out.println("[Phase 18 Host JVM Gate] Crash-safe RGEN/AtomicSync + Bounded Coalescing AsyncSaveDispatcher + 24h-Recency/SIGKILL ExitInfo + Gamepad/Desktop + HapticsRateLimiter PASSED.");
     }
 }
 JAVA
@@ -448,5 +476,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 17 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 18 QUALITY GATES PASSED"
 echo "============================================================"

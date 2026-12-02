@@ -240,4 +240,102 @@ private:
     uint64_t totalInvalidations_{0ULL};
 };
 
+// Phase 18 (Q139:A / Idea 2): Host-Testable Vulkan VK_KHR_acceleration_structure Scratch Alignment Contract.
+// Satisfies VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03804 (minAccelerationStructureScratchOffsetAlignment)
+// with overflow-safe 64-bit arithmetic verified under host ASan/UBSan across arbitrary power-of-two alignments.
+struct RtAlignedScratchPlan {
+    bool valid{false};
+    uint64_t requiredBytes{0ULL};
+    uint64_t alignmentBytes{256ULL};
+    uint64_t allocBytes{0ULL};
+};
+
+[[nodiscard]] inline uint64_t normalizePowerOfTwoAlignment(uint64_t align) noexcept {
+    if (align <= 1ULL) {
+        return 1ULL;
+    }
+    if ((align & (align - 1ULL)) == 0ULL) {
+        return align;
+    }
+    uint64_t p = 1ULL;
+    while (p < align) {
+        if (p > (UINT64_MAX / 2ULL)) {
+            return 0ULL; // Overflow
+        }
+        p <<= 1ULL;
+    }
+    return p;
+}
+
+[[nodiscard]] inline uint64_t alignDeviceAddressUp(uint64_t baseAddress, uint64_t alignmentBytes) noexcept {
+    if (baseAddress == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t align = normalizePowerOfTwoAlignment(alignmentBytes);
+    if (align == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t mask = align - 1ULL;
+    if (baseAddress > (UINT64_MAX - mask)) {
+        return 0ULL;
+    }
+    return (baseAddress + mask) & ~mask;
+}
+
+[[nodiscard]] inline RtAlignedScratchPlan computeAlignedScratchPlan(uint64_t requiredBytes,
+                                                                    uint64_t minScratchAlignment) noexcept {
+    RtAlignedScratchPlan out{};
+    const uint64_t req = std::max<uint64_t>(requiredBytes, 256ULL);
+    const uint64_t align = normalizePowerOfTwoAlignment(std::max<uint64_t>(minScratchAlignment, 1ULL));
+    if (align == 0ULL) {
+        return out;
+    }
+    const uint64_t pad = align - 1ULL;
+    if (req > (UINT64_MAX - pad)) {
+        return out;
+    }
+    out.valid = true;
+    out.requiredBytes = req;
+    out.alignmentBytes = align;
+    out.allocBytes = req + pad;
+    return out;
+}
+
+struct BoundedArenaBlasPoolPlan {
+    bool valid{false};
+    uint32_t slotCount{0U};
+    uint64_t totalScratchBytes{0ULL};
+    uint64_t totalPoolBytes{0ULL};
+};
+
+[[nodiscard]] inline BoundedArenaBlasPoolPlan computeBoundedArenaBlasBudget(
+    uint64_t perSlotAsBytes,
+    uint64_t perFrameScratchAllocBytes,
+    uint32_t framesInFlight,
+    uint32_t maxSlots,
+    uint64_t budgetCapBytes) noexcept {
+    BoundedArenaBlasPoolPlan out{};
+    if (perSlotAsBytes == 0ULL || perFrameScratchAllocBytes == 0ULL || framesInFlight == 0U || maxSlots == 0U) {
+        return out;
+    }
+    if (perFrameScratchAllocBytes > (UINT64_MAX / static_cast<uint64_t>(framesInFlight))) {
+        return out;
+    }
+    const uint64_t totalScratch = perFrameScratchAllocBytes * static_cast<uint64_t>(framesInFlight);
+    if (totalScratch > budgetCapBytes) {
+        return out;
+    }
+    const uint64_t remaining = budgetCapBytes - totalScratch;
+    const uint64_t fitSlots = remaining / perSlotAsBytes;
+    if (fitSlots == 0ULL) {
+        return out;
+    }
+    const uint32_t chosenSlots = static_cast<uint32_t>(std::min<uint64_t>(fitSlots, maxSlots));
+    out.valid = true;
+    out.slotCount = chosenSlots;
+    out.totalScratchBytes = totalScratch;
+    out.totalPoolBytes = totalScratch + static_cast<uint64_t>(chosenSlots) * perSlotAsBytes;
+    return out;
+}
+
 } // namespace ryokuen::graphics

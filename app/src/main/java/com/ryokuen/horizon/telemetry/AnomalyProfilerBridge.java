@@ -14,12 +14,16 @@ import java.util.function.Consumer;
 
 /**
  * Android 17 (API 37+) ProfilingManager TRIGGER_TYPE_ANOMALY & ApplicationExitInfo startup
- * memory-kill self-diagnosis bridge (Q52:A, Q118:A).
- * - Uses strict runtime API level guard + reflection so the APK compiles cleanly with compileSdk 36
- *   while detecting Android 17 QPR2 REASON_MEMORY_LIMITER, earlier "MemoryLimiter:AnonSwap", and
- *   REASON_LOW_MEMORY kills at startup to engage conservative streaming memory budgets.
+ * memory-kill self-diagnosis bridge (Q52:A, Q118:A, Q137:A).
+ * - Dispatches ProfilingManager callbacks strictly onto Context.getMainExecutor() and exposes
+ *   unregister(Context) called before nativeDestroy() to eliminate cross-thread Binder UAF and Activity leaks.
+ * - Enforces a 24-hour ApplicationExitInfo timestamp recency window and classifies REASON_SIGNALED + SIGKILL
+ *   on devices where ActivityManager.isLowMemoryKillReportSupported() is false.
  */
 public final class AnomalyProfilerBridge {
+    public static final long DEFAULT_MAX_EXIT_AGE_MS = 24L * 60L * 60L * 1000L;
+    public static final int SIGKILL_STATUS = 9;
+
     public enum ExitDiagnosis {
         NORMAL,
         LOW_MEMORY,
@@ -27,15 +31,40 @@ public final class AnomalyProfilerBridge {
     }
 
     private boolean registered = false;
+    private Object profilingManagerRef = null;
+    private Consumer<Object> registeredListener = null;
 
     /**
-     * Pure classifier exposed public static for Host JDK 17 JVM verification without Android runtime mocking.
-     * Matches Android 17 QPR2 REASON_MEMORY_LIMITER (resolved reflectively when present), earlier Android 17
-     * REASON_OTHER with "MemoryLimiter:AnonSwap" description, and REASON_LOW_MEMORY (3).
+     * Backward-compatible pure classifier overload assuming fresh event and LMK reporting enabled.
      */
     public static ExitDiagnosis classifyExitReason(int reasonCode,
                                                    String description,
                                                    int memoryLimiterReasonCode) {
+        return classifyExitReason(reasonCode, description, memoryLimiterReasonCode,
+                0, true, 0L, 0L, 0L);
+    }
+
+    /**
+     * Full pure classifier exposed public static for Host JDK 17 JVM verification (Q118:A, Q137:A):
+     * - Rejects stale historical exits older than maxAgeMs when maxAgeMs > 0 and exitTimestampMs > 0.
+     * - Detects Android 17 QPR2 REASON_MEMORY_LIMITER, "MemoryLimiter:AnonSwap", REASON_LOW_MEMORY,
+     *   REASON_EXCESSIVE_RESOURCE_USAGE (memory/swap/rss), and REASON_SIGNALED + SIGKILL(9) when
+     *   ActivityManager.isLowMemoryKillReportSupported() is false.
+     */
+    public static ExitDiagnosis classifyExitReason(int reasonCode,
+                                                   String description,
+                                                   int memoryLimiterReasonCode,
+                                                   int exitStatus,
+                                                   boolean lowMemoryKillReportSupported,
+                                                   long exitTimestampMs,
+                                                   long nowMs,
+                                                   long maxAgeMs) {
+        if (maxAgeMs > 0L && exitTimestampMs > 0L && nowMs >= exitTimestampMs) {
+            long ageMs = nowMs - exitTimestampMs;
+            if (ageMs > maxAgeMs) {
+                return ExitDiagnosis.NORMAL;
+            }
+        }
         if (memoryLimiterReasonCode >= 0 && reasonCode == memoryLimiterReasonCode) {
             return ExitDiagnosis.MEMORY_LIMITER;
         }
@@ -44,6 +73,11 @@ public final class AnomalyProfilerBridge {
             return ExitDiagnosis.MEMORY_LIMITER;
         }
         if (reasonCode == ApplicationExitInfo.REASON_LOW_MEMORY) {
+            return ExitDiagnosis.LOW_MEMORY;
+        }
+        if (!lowMemoryKillReportSupported &&
+                reasonCode == ApplicationExitInfo.REASON_SIGNALED &&
+                exitStatus == SIGKILL_STATUS) {
             return ExitDiagnosis.LOW_MEMORY;
         }
         if (reasonCode == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE &&
@@ -55,7 +89,7 @@ public final class AnomalyProfilerBridge {
 
     /**
      * Queries ActivityManager.getHistoricalProcessExitReasons() on startup (API 30+, guaranteed on minSdk 35+)
-     * to detect silent prior-session LMK or Android 17 MemoryLimiter process terminations (Q118:A).
+     * with a 24-hour recency window and !isLowMemoryKillReportSupported() SIGKILL fallback (Q118:A, Q137:A).
      */
     public ExitDiagnosis inspectPreviousExitReason(Context context) {
         if (context == null) {
@@ -76,7 +110,16 @@ public final class AnomalyProfilerBridge {
             if (latest == null) {
                 return ExitDiagnosis.NORMAL;
             }
-            return classifyExitReason(latest.getReason(), latest.getDescription(), memLimiterCode);
+            boolean lmkSupported = ActivityManager.isLowMemoryKillReportSupported();
+            return classifyExitReason(
+                    latest.getReason(),
+                    latest.getDescription(),
+                    memLimiterCode,
+                    latest.getStatus(),
+                    lmkSupported,
+                    latest.getTimestamp(),
+                    System.currentTimeMillis(),
+                    DEFAULT_MAX_EXIT_AGE_MS);
         } catch (RuntimeException ignored) {
             return ExitDiagnosis.NORMAL;
         }
@@ -97,6 +140,7 @@ public final class AnomalyProfilerBridge {
         if (Build.VERSION.SDK_INT < 37) {
             return false;
         }
+        unregister(context);
         try {
             Class<?> pmClass = Class.forName("android.os.ProfilingManager");
             Object pm = context.getSystemService(pmClass);
@@ -104,12 +148,17 @@ public final class AnomalyProfilerBridge {
                 return false;
             }
 
-            // Register result consumer to react immediately when OS emits an anomaly diagnostic
-            Executor directExecutor = Runnable::run;
-            Consumer<Object> listener = result -> onMemoryAnomaly.run();
+            // Route ProfilingManager callbacks strictly onto the main UI executor to serialize with
+            // MainActivity.onDestroy() / nativeDestroy() and eliminate cross-thread native UAF (Q137:A).
+            Executor mainExecutor = context.getMainExecutor();
+            Consumer<Object> listener = result -> {
+                if (registered) {
+                    onMemoryAnomaly.run();
+                }
+            };
             Method registerMethod = pmClass.getMethod(
                     "registerForAllProfilingResults", Executor.class, Consumer.class);
-            registerMethod.invoke(pm, directExecutor, listener);
+            registerMethod.invoke(pm, mainExecutor, listener);
 
             // Attach TRIGGER_TYPE_ANOMALY via ProfilingTrigger.Builder when available on API 37+
             Class<?> triggerClass = Class.forName("android.os.ProfilingTrigger");
@@ -120,11 +169,36 @@ public final class AnomalyProfilerBridge {
             Method addTriggers = pmClass.getMethod("addProfilingTriggers", List.class);
             addTriggers.invoke(pm, Collections.singletonList(trigger));
 
+            profilingManagerRef = pm;
+            registeredListener = listener;
             registered = true;
             return true;
         } catch (ReflectiveOperationException | RuntimeException ignored) {
+            profilingManagerRef = null;
+            registeredListener = null;
             registered = false;
             return false;
+        }
+    }
+
+    /**
+     * Unregisters the ProfilingManager listener and releases all Activity callback references prior to nativeDestroy().
+     */
+    public void unregister(Context context) {
+        registered = false;
+        Object pm = profilingManagerRef;
+        Consumer<Object> listener = registeredListener;
+        profilingManagerRef = null;
+        registeredListener = null;
+        if (pm == null || listener == null) {
+            return;
+        }
+        try {
+            Class<?> pmClass = Class.forName("android.os.ProfilingManager");
+            Method unregisterMethod = pmClass.getMethod("unregisterForAllProfilingResults", Consumer.class);
+            unregisterMethod.invoke(pm, listener);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Safe best-effort teardown across API revisions
         }
     }
 

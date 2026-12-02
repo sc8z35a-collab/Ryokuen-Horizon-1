@@ -37,11 +37,12 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 17).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 18 Final).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
  * - Crash-consistent KeystoreSaveVault (POSIX ATOMIC_MOVE + parent dir fsync + zero-window backup) +
  *   bounded MAX_PENDING_SLOTS=16 per-slot coalescing FIFO AsyncSaveDispatcher (zero UI-thread fsync ANR + [SAVE:ERR]),
- *   Android 17 QPR2 ApplicationExitInfo startup LMK/REASON_MEMORY_LIMITER self-diagnosis & safe-mode streaming,
+ *   Android 17 QPR2 ApplicationExitInfo 24h-recency + SIGKILL startup self-diagnosis & 60s time-bounded recovery lease,
+ *   Main-executor-serialized ProfilingManager registration with explicit unregister() before nativeDestroy(),
  *   Official Android Gamepad analog triggers (RTRIGGER/GAS, LTRIGGER/BRAKE, L2/R2, D-Pad Hat) & Android 17
  *   Desktop Windowing keyboard input with focus-loss failsafe reset.
  * - Android 16 zero-terminated BasicEnvelopeBuilder haptics + HapticsRateLimiter Binder IPC throttling +
@@ -256,7 +257,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 17 CrashSafe+TripleBuf+AliasGate Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 18 Final Release-Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -758,6 +759,9 @@ public final class MainActivity extends Activity
     @Override
     protected void onDestroy() {
         setForegroundAudioActive(false);
+        if (anomalyProfilerBridge != null) {
+            anomalyProfilerBridge.unregister(this);
+        }
         if (asyncSaveDispatcher != null) {
             asyncSaveDispatcher.flushAndShutdown(1500L);
         }

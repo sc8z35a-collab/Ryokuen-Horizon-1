@@ -68,9 +68,25 @@ UsageBarrierInfo usageToBarrierInfo(RgUsage usage, RgPassType passType, bool isD
     }
 }
 
-uint64_t alignUp64(uint64_t value, uint64_t alignment) noexcept {
-    if (alignment == 0ULL) return value;
-    return (value + alignment - 1ULL) & ~(alignment - 1ULL);
+bool checkedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > (UINT64_MAX - b)) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+bool checkedAlignUp64(uint64_t value, uint64_t alignment, uint64_t& out) noexcept {
+    if (alignment <= 1ULL) {
+        out = value;
+        return true;
+    }
+    const uint64_t rem = value % alignment;
+    if (rem == 0ULL) {
+        out = value;
+        return true;
+    }
+    return checkedAddU64(value, alignment - rem, out);
 }
 
 } // namespace
@@ -156,7 +172,7 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
         }
     }
 
-    // Build dependency adjacency among enabled passes (RAW: writer -> reader, WAW: writer -> writer)
+    // Build exact dependency adjacency among enabled passes (RAW, WAW, and multi-writer WAR, Q140:A)
     std::vector<std::vector<uint32_t>> adj(passCount);
     std::vector<uint32_t> inDegree(passCount, 0U);
     std::vector<std::unordered_set<uint32_t>> edgeDedup(passCount);
@@ -169,7 +185,7 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
         }
     };
 
-    // Map each resource to all enabled writer passes and reader passes
+    // Map each resource to all enabled writer passes and reader passes (in declaration order)
     std::vector<std::vector<uint32_t>> writersPerRes(resCount);
     std::vector<std::vector<uint32_t>> readersPerRes(resCount);
     uint32_t enabledCount = 0U;
@@ -185,25 +201,51 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
         }
     }
 
-    // Check self-cycle (pass reads and writes same non-pingpong resource with conflicting usage)
-    // and establish directed edges from writers to readers.
+    // Fail-closed on uninitialized read of a transient (non-external) resource with zero enabled writers (Q140:A)
     for (size_t resIdx = 0; resIdx < resCount; ++resIdx) {
         const auto& writers = writersPerRes[resIdx];
         const auto& readers = readersPerRes[resIdx];
+        if (resources_[resIdx].transient && writers.empty() && !readers.empty()) {
+            out.valid = false;
+            out.diagnostic = "Uninitialized read of transient resource: " + resources_[resIdx].name;
+            return out;
+        }
+        if (writers.empty()) {
+            continue;
+        }
+        // WAW chain across multiple writers in declaration order
         for (size_t i = 1U; i < writers.size(); ++i) {
             addEdge(writers[i - 1U], writers[i]);
         }
-        for (uint32_t wPass : writers) {
-            for (uint32_t rPass : readers) {
-                if (wPass != rPass) {
-                    addEdge(wPass, rPass);
+        // Exact RAW & WAR edges: bind each reader to the latest preceding writer (RAW) and next writer (WAR),
+        // or to writers[0] if reader precedes all writers (which naturally exposes cyclic cross-dependencies).
+        for (uint32_t rPass : readers) {
+            size_t prevWriterIdx = writers.size();
+            for (size_t wi = 0U; wi < writers.size(); ++wi) {
+                if (writers[wi] < rPass) {
+                    prevWriterIdx = wi;
+                } else {
+                    break;
+                }
+            }
+            if (prevWriterIdx < writers.size()) {
+                addEdge(writers[prevWriterIdx], rPass); // RAW
+                if (prevWriterIdx + 1U < writers.size()) {
+                    addEdge(rPass, writers[prevWriterIdx + 1U]); // WAR
+                }
+            } else {
+                // Reader declared before or equal to first writer: depend on first writer (catches A<->B cycles)
+                if (writers[0] != rPass) {
+                    addEdge(writers[0], rPass);
+                }
+                if (writers.size() > 1U && writers[1] != rPass) {
+                    addEdge(rPass, writers[1]);
                 }
             }
         }
     }
 
-    // Detect explicit cyclic dependencies: if A writes X and reads Y, while B writes Y and reads X,
-    // both edges A->B and B->A exist, causing Kahn's algorithm to visit fewer than enabledCount nodes.
+    // Kahn's topological sort with min-heap for deterministic order; fails closed on any DAG cycle
     std::priority_queue<uint32_t, std::vector<uint32_t>, std::greater<uint32_t>> ready;
     for (const auto& p : passes_) {
         if (p.enabled && inDegree[p.id] == 0U) {
@@ -281,8 +323,7 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
         }
     }
 
-    // Transient Memory Aliasing Planner (first-fit interval coloring on 64KB aligned blocks)
-    // Only non-overlapping transient non-depth 2D color images/buffers share an alias pool.
+    // Transient Memory Aliasing Planner (overflow-safe first-fit interval coloring on 64KB aligned blocks, Q140:A)
     struct TransientCandidate {
         RgResourceId id;
         uint64_t alignedSize;
@@ -295,8 +336,13 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
 
     for (const auto& r : resources_) {
         if (!r.transient || firstUse[r.id] == UINT32_MAX) continue;
-        const uint64_t aligned = alignUp64(r.estimatedByteSize(), kAliasAlignment);
-        out.unaliasedTransientBytes += aligned;
+        uint64_t aligned = 0ULL;
+        if (!checkedAlignUp64(r.estimatedByteSize(), kAliasAlignment, aligned) ||
+            !checkedAddU64(out.unaliasedTransientBytes, aligned, out.unaliasedTransientBytes)) {
+            out.valid = false;
+            out.diagnostic = "Transient resource size overflow (fail-closed)";
+            return out;
+        }
         uint32_t poolCls = r.isBuffer ? 2U : (r.isDepth ? 1U : 0U);
         candidates.push_back({r.id, aligned, firstUse[r.id], lastUse[r.id], poolCls});
     }
@@ -318,28 +364,47 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
     std::array<uint64_t, 3> poolHighWater{0ULL, 0ULL, 0ULL};
 
     for (const auto& cand : candidates) {
-        // Find lowest non-overlapping offset in cand.poolClass
         uint64_t chosenOffset = 0ULL;
         bool conflict = true;
         while (conflict) {
             conflict = false;
-            const uint64_t candEnd = chosenOffset + cand.alignedSize;
+            uint64_t candEnd = 0ULL;
+            if (!checkedAddU64(chosenOffset, cand.alignedSize, candEnd)) {
+                out.valid = false;
+                out.diagnostic = "Transient aliasing offset overflow (fail-closed)";
+                return out;
+            }
             for (const auto& p : placed) {
                 if (p.poolClass != cand.poolClass) continue;
                 const bool timeOverlap = !(cand.lastOrder < p.firstOrder || p.lastOrder < cand.firstOrder);
                 if (!timeOverlap) continue;
-                const uint64_t pEnd = p.offset + p.size;
+                uint64_t pEnd = 0ULL;
+                if (!checkedAddU64(p.offset, p.size, pEnd)) {
+                    out.valid = false;
+                    out.diagnostic = "Placed aliasing block overflow (fail-closed)";
+                    return out;
+                }
                 const bool memOverlap = !(candEnd <= p.offset || pEnd <= chosenOffset);
                 if (memOverlap) {
-                    chosenOffset = alignUp64(pEnd, kAliasAlignment);
+                    if (!checkedAlignUp64(pEnd, kAliasAlignment, chosenOffset)) {
+                        out.valid = false;
+                        out.diagnostic = "Aligned aliasing offset overflow (fail-closed)";
+                        return out;
+                    }
                     conflict = true;
                     break;
                 }
             }
         }
 
+        uint64_t endByte = 0ULL;
+        if (!checkedAddU64(chosenOffset, cand.alignedSize, endByte)) {
+            out.valid = false;
+            out.diagnostic = "Transient aliasing endByte overflow (fail-closed)";
+            return out;
+        }
         placed.push_back({cand.poolClass, chosenOffset, cand.alignedSize, cand.firstOrder, cand.lastOrder});
-        poolHighWater[cand.poolClass] = std::max(poolHighWater[cand.poolClass], chosenOffset + cand.alignedSize);
+        poolHighWater[cand.poolClass] = std::max(poolHighWater[cand.poolClass], endByte);
 
         RgMemoryAliasSlot slot{};
         slot.resource = cand.id;
@@ -351,7 +416,15 @@ CompiledRenderGraph RenderGraphBuilder::compile() const {
         out.aliasSlots.push_back(slot);
     }
 
-    out.aliasedTransientBytes = poolHighWater[0] + poolHighWater[1] + poolHighWater[2];
+    uint64_t totalAliased = 0ULL;
+    for (uint64_t hw : poolHighWater) {
+        if (!checkedAddU64(totalAliased, hw, totalAliased)) {
+            out.valid = false;
+            out.diagnostic = "Total aliased transient bytes overflow (fail-closed)";
+            return out;
+        }
+    }
+    out.aliasedTransientBytes = totalAliased;
     out.valid = true;
     out.diagnostic = "OK";
     return out;
@@ -411,8 +484,10 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
                {}, {{skyLutTex, RgUsage::StorageWrite}});
 
     // 3. 4-Cascade Stabilized Directional Shadow Maps
+    std::vector<RgAccess> csmReads;
+    if (schedule.enableSkinning) csmReads.push_back({skinnedVerts, RgUsage::StorageRead});
     rg.addPass("Shadow_4CascadeCSM", RgPassType::Shadow, schedule.enableCsm,
-               {{skinnedVerts, RgUsage::StorageRead}},
+               std::move(csmReads),
                {{csmDepthArr, RgUsage::DepthWrite}});
 
     // 4. TBDR Subpass 0 + 1: G-Buffer + 3D Interior Mapping + Motion Vectors -> Linear HDR Deferred
@@ -450,21 +525,18 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
                std::move(fogReads), {{froxelFogTex, RgUsage::StorageWrite}});
 
     // 8. Half-Res Stochastic SSR
+    std::vector<RgAccess> ssrReads{{hdrScene, RgUsage::SampledRead}, {gbuf1, RgUsage::SampledRead}};
+    if (schedule.enableHiZ) ssrReads.push_back({hiZTex, RgUsage::SampledRead});
     rg.addPass("Compute_StochasticSSR", RgPassType::Compute, schedule.enableSsr,
-               {
-                   {hdrScene, RgUsage::SampledRead},
-                   {hiZTex, RgUsage::SampledRead},
-                   {gbuf1, RgUsage::SampledRead}
-               },
+               std::move(ssrReads),
                {{ssrOutTex, RgUsage::StorageWrite}});
 
     // 9. Optional Selective Thermal-Budgeted VK_KHR_ray_query Micro-Reflections
+    std::vector<RgAccess> rtReads{{gbuf1, RgUsage::SampledRead}};
+    if (schedule.enableHiZ) rtReads.push_back({hiZTex, RgUsage::SampledRead});
+    if (schedule.enableSsr) rtReads.push_back({ssrOutTex, RgUsage::SampledRead});
     rg.addPass("Compute_SelectiveRayQuery", RgPassType::Compute, schedule.enableSelectiveRayQuery,
-               {
-                   {hiZTex, RgUsage::SampledRead},
-                   {gbuf1, RgUsage::SampledRead},
-                   {ssrOutTex, RgUsage::SampledRead}
-               },
+               std::move(rtReads),
                {{rtReflOutTex, RgUsage::StorageWrite}});
 
     // 9b. 3x3 Depth/Normal/Roughness-Aware Joint-Bilateral Reflection Denoiser (Q80:A)

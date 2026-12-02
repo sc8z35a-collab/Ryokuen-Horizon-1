@@ -194,6 +194,13 @@ public:
                     return false;
                 }
                 const std::string_view hash = line.substr(0U, 64U);
+                for (char ch : hash) {
+                    const bool isHex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+                    if (!isHex) {
+                        expectedHashes_.clear();
+                        return false;
+                    }
+                }
                 size_t pathStart = sp + 1U;
                 while (pathStart < line.size() && line[pathStart] == ' ') {
                     ++pathStart;
@@ -202,7 +209,10 @@ public:
                     expectedHashes_.clear();
                     return false;
                 }
-                expectedHashes_.emplace(std::string(line.substr(pathStart)), std::string(hash));
+                if (!expectedHashes_.emplace(std::string(line.substr(pathStart)), std::string(hash)).second) {
+                    expectedHashes_.clear();
+                    return false; // Fail-closed on duplicate manifest paths (Q138:A)
+                }
             }
             pos = end + 1U;
         }

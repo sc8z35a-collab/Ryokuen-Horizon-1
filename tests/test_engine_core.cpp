@@ -3665,6 +3665,226 @@ void testPhase17RenderTargetsBudgetTrackerSwapchainCycle() {
     RYK_CHECK(budget.totalUsedBytes() == 0ULL);
 }
 
+void testPhase18RtScratchAlignmentContractAndBoundedBlasPool() {
+    using namespace ryokuen::graphics;
+
+    // 1. normalizePowerOfTwoAlignment boundary & overflow checks (Q139:A / Idea 2)
+    RYK_CHECK(normalizePowerOfTwoAlignment(0ULL) == 1ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(1ULL) == 1ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(16ULL) == 16ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(192ULL) == 256ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(256ULL) == 256ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment((1ULL << 63) + 1ULL) == 0ULL);
+
+    // 2. alignDeviceAddressUp across unaligned base BDA 0x100040 & power-of-two alignments 16..4096
+    const std::array<uint64_t, 6> aligns{{16ULL, 64ULL, 128ULL, 256ULL, 512ULL, 4096ULL}};
+    for (uint64_t a : aligns) {
+        const uint64_t aligned = alignDeviceAddressUp(0x100040ULL, a);
+        RYK_CHECK(aligned >= 0x100040ULL);
+        RYK_CHECK((aligned % a) == 0ULL);
+        RYK_CHECK((aligned - 0x100040ULL) < a);
+    }
+    RYK_CHECK(alignDeviceAddressUp(0ULL, 256ULL) == 0ULL);
+    RYK_CHECK(alignDeviceAddressUp(UINT64_MAX - 8ULL, 256ULL) == 0ULL);
+
+    // 3. computeAlignedScratchPlan ensures alignedAddr + requiredBytes <= baseAddr + allocBytes
+    const RtAlignedScratchPlan p256 = computeAlignedScratchPlan(131072ULL, 256ULL);
+    RYK_CHECK(p256.valid);
+    RYK_CHECK(p256.alignmentBytes == 256ULL);
+    RYK_CHECK(p256.allocBytes == 131072ULL + 255ULL);
+    const uint64_t worstBase = 0x200001ULL;
+    const uint64_t worstAligned = alignDeviceAddressUp(worstBase, p256.alignmentBytes);
+    RYK_CHECK((worstAligned % 256ULL) == 0ULL);
+    RYK_CHECK(worstAligned + p256.requiredBytes <= worstBase + p256.allocBytes);
+
+    // Overflow fail-closed
+    const RtAlignedScratchPlan pOverflow = computeAlignedScratchPlan(UINT64_MAX - 10ULL, 256ULL);
+    RYK_CHECK(!pOverflow.valid);
+
+    // 4. computeBoundedArenaBlasBudget 16 MiB cap & overflow rejection
+    constexpr uint64_t kCap16MiB = 16ULL * 1024ULL * 1024ULL;
+    const BoundedArenaBlasPoolPlan okPool = computeBoundedArenaBlasBudget(
+        1500ULL * 1024ULL, 512ULL * 1024ULL, 2U, 9U, kCap16MiB);
+    RYK_CHECK(okPool.valid);
+    RYK_CHECK(okPool.slotCount == 9U);
+    RYK_CHECK(okPool.totalPoolBytes <= kCap16MiB);
+
+    const BoundedArenaBlasPoolPlan tightPool = computeBoundedArenaBlasBudget(
+        3ULL * 1024ULL * 1024ULL, 1ULL * 1024ULL * 1024ULL, 2U, 9U, kCap16MiB);
+    RYK_CHECK(tightPool.valid);
+    RYK_CHECK(tightPool.slotCount == 4U); // (16 - 2) / 3 = 4 slots
+    RYK_CHECK(tightPool.totalPoolBytes <= kCap16MiB);
+
+    const BoundedArenaBlasPoolPlan overScratch = computeBoundedArenaBlasBudget(
+        1024ULL * 1024ULL, 10ULL * 1024ULL * 1024ULL, 2U, 9U, kCap16MiB);
+    RYK_CHECK(!overScratch.valid);
+
+    const BoundedArenaBlasPoolPlan overflowScratch = computeBoundedArenaBlasBudget(
+        1024ULL, UINT64_MAX, 2U, 9U, kCap16MiB);
+    RYK_CHECK(!overflowScratch.valid);
+}
+
+void testPhase18RenderGraphMultiWriterWarOverflowAndUninitializedRead() {
+    using namespace ryokuen::graphics;
+
+    // 1. Multi-writer chain Write(P0) -> Read(P1) -> Write(P2) -> Read(P3) compiles validly in [0,1,2,3] (Q140:A)
+    RenderGraphBuilder multi{};
+    const auto rTex = multi.declareImage("AccumTex", 1280U, 720U, 1U, 4U, false, true, false);
+    multi.addPass("P0_Init", RgPassType::Compute, true, {}, {{rTex, RgUsage::StorageWrite}});
+    multi.addPass("P1_ReadA", RgPassType::Compute, true, {{rTex, RgUsage::SampledRead}}, {});
+    multi.addPass("P2_Update", RgPassType::Compute, true, {}, {{rTex, RgUsage::StorageWrite}});
+    multi.addPass("P3_ReadB", RgPassType::Graphics, true, {{rTex, RgUsage::SampledRead}}, {});
+
+    const CompiledRenderGraph compiled = multi.compile();
+    RYK_CHECK(compiled.valid);
+    RYK_CHECK(compiled.executionOrder.size() == 4U);
+    RYK_CHECK(compiled.executionOrder[0] == 0U && compiled.executionOrder[1] == 1U &&
+              compiled.executionOrder[2] == 2U && compiled.executionOrder[3] == 3U);
+
+    // 2. Uninitialized transient resource read (never written before read) MUST fail closed
+    RenderGraphBuilder uninit{};
+    const auto rBad = uninit.declareImage("UninitTransient", 640U, 360U, 1U, 4U, false, true, false);
+    uninit.addPass("BadReader", RgPassType::Compute, true, {{rBad, RgUsage::SampledRead}}, {});
+    const CompiledRenderGraph uninitCompiled = uninit.compile();
+    RYK_CHECK(!uninitCompiled.valid);
+
+    // 3. Explicit cyclic dependency (P0 writes A reads B, P1 writes B reads A) still rejected fail-closed
+    RenderGraphBuilder cyclic{};
+    const auto rA = cyclic.declareImage("A", 256U, 256U, 1U, 4U, false, false, false);
+    const auto rB = cyclic.declareImage("B", 256U, 256U, 1U, 4U, false, false, false);
+    cyclic.addPass("C0", RgPassType::Compute, true, {{rB, RgUsage::SampledRead}}, {{rA, RgUsage::StorageWrite}});
+    cyclic.addPass("C1", RgPassType::Compute, true, {{rA, RgUsage::SampledRead}}, {{rB, RgUsage::StorageWrite}});
+    RYK_CHECK(!cyclic.compile().valid);
+
+    // 4. Near-UINT64_MAX transient buffer size overflow MUST fail closed
+    RenderGraphBuilder ovf{};
+    const auto rHuge = ovf.declareBuffer("HugeBuf", UINT64_MAX - 1024ULL, true, false);
+    ovf.addPass("WriteHuge", RgPassType::Compute, true, {}, {{rHuge, RgUsage::StorageWrite}});
+    ovf.addPass("ReadHuge", RgPassType::Compute, true, {{rHuge, RgUsage::StorageRead}}, {});
+    RYK_CHECK(!ovf.compile().valid);
+}
+
+void testPhase18EcsFlatSparseSetDestroyDuringEachAndGenRetirement() {
+    using namespace ryokuen::ecs;
+
+    // 1. Pure generation retirement contract prevents UINT32_MAX -> 0 wraparound (Q141:A / Idea 3)
+    uint32_t nextGen = 0U;
+    RYK_CHECK(advanceEntityGenerationOrRetire(1U, nextGen) && nextGen == 2U);
+    RYK_CHECK(advanceEntityGenerationOrRetire(UINT32_MAX - 1U, nextGen) && nextGen == UINT32_MAX);
+    RYK_CHECK(!advanceEntityGenerationOrRetire(UINT32_MAX, nextGen) && nextGen == UINT32_MAX);
+    RYK_CHECK(!advanceEntityGenerationOrRetire(0U, nextGen));
+
+    // 2. Flat sparse-set each() destroying every even entity mid-iteration visits 100% with zero skips
+    struct TagComp { uint32_t id{0U}; };
+    Registry reg{};
+    std::vector<Entity> created;
+    created.reserve(64U);
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        const Entity e = reg.create();
+        RYK_CHECK(reg.isAlive(e));
+        reg.emplace<TagComp>(e, TagComp{i});
+        created.push_back(e);
+    }
+    RYK_CHECK(reg.aliveCount() == 64U);
+
+    uint32_t visited = 0U;
+    uint32_t destroyedDuringEach = 0U;
+    reg.each<TagComp>([&](Entity e, TagComp& c) {
+        ++visited;
+        if ((c.id % 2U) == 0U) {
+            RYK_CHECK(reg.destroy(e));
+            ++destroyedDuringEach;
+        }
+    });
+    RYK_CHECK(visited == 64U);
+    RYK_CHECK(destroyedDuringEach == 32U);
+    RYK_CHECK(reg.aliveCount() == 32U);
+
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        if ((i % 2U) == 0U) {
+            RYK_CHECK(!reg.isAlive(created[i]));
+            RYK_CHECK(reg.get<TagComp>(created[i]) == nullptr);
+        } else {
+            RYK_CHECK(reg.isAlive(created[i]));
+            auto* comp = reg.get<TagComp>(created[i]);
+            RYK_CHECK(comp != nullptr && comp->id == i);
+        }
+    }
+
+    // 3. 2,000 create/emplace/destroy/recycle cycles verify O(1) aliveCount & monotonic generation bump
+    for (uint32_t iter = 0U; iter < 2000U; ++iter) {
+        const Entity e = reg.create();
+        RYK_CHECK(reg.isAlive(e));
+        reg.emplace<TagComp>(e, TagComp{1000U + iter});
+        RYK_CHECK(reg.aliveCount() == 33U);
+        RYK_CHECK(reg.destroy(e));
+        RYK_CHECK(!reg.isAlive(e));
+        RYK_CHECK(reg.aliveCount() == 32U);
+    }
+}
+
+void testPhase18RecoveryLeaseAssetManifestStrictAndVehicleNanFirewall() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::security;
+    using namespace ryokuen::world;
+
+    // 1. Time-Bounded ExitInfo Recovery Lease (60s Nominal + <72% memory utilization) (Phase 18 Idea 1)
+    RenderGraphGovernor gov{};
+    QualityControlState nominal{};
+    nominal.tier = ThermalTier::Nominal;
+    nominal.targetFps = 60U;
+    nominal.drsScale = 0.85f;
+    nominal.allowOptionalRayQuery = true;
+
+    gov.notifyMemoryAnomaly();
+    RYK_CHECK(gov.isAnomalyLeaseActive() && gov.qualityStep() == 2U);
+
+    // High memory utilization (>=72%) must hold safe-mode lease even across 100s of fast frames
+    for (int i = 0; i < 500; ++i) {
+        (void)gov.evaluate(8.0f, 8.0f, nominal, true, true, 0.20f, 0.80f);
+    }
+    RYK_CHECK(gov.isAnomalyLeaseActive());
+    RYK_CHECK(gov.qualityStep() == 2U);
+    RYK_CHECK(gov.stableLeaseSeconds() == 0.0f);
+
+    // 50s (<60s) of Nominal + low memory (55%) still holds lease
+    for (int i = 0; i < 250; ++i) {
+        (void)gov.evaluate(8.0f, 8.0f, nominal, true, true, 0.20f, 0.55f);
+    }
+    RYK_CHECK(gov.isAnomalyLeaseActive());
+    RYK_CHECK(gov.qualityStep() == 2U);
+
+    // Remaining 11s crosses 60s -> lease expires and qualityStep steps down to 1
+    for (int i = 0; i < 60; ++i) {
+        (void)gov.evaluate(8.0f, 8.0f, nominal, true, true, 0.20f, 0.55f);
+    }
+    RYK_CHECK(!gov.isAnomalyLeaseActive());
+    RYK_CHECK(gov.qualityStep() <= 1U);
+
+    // 2. Strict hex & duplicate-path fail-closed AssetIntegrityManifest (Q138:A)
+    AssetIntegrityManifest m{};
+    RYK_CHECK(!m.parseManifestText(
+        "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789  shaders/a.spv\n")); // Uppercase rejected
+    RYK_CHECK(!m.parseManifestText(
+        "zzzzzz0123456789abcdef0123456789abcdef0123456789abcdef0123456789  shaders/a.spv\n")); // Non-hex rejected
+    RYK_CHECK(!m.parseManifestText(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  shaders/dup.spv\n"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  shaders/dup.spv\n")); // Duplicate path rejected
+    RYK_CHECK(m.parseManifestText(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  shaders/ok.spv\n"));
+
+    // 3. VehiclePhysics::step() NaN/Inf input firewall (Q138:A)
+    VehiclePhysics car{};
+    car.reset({0.0f, 0.0f, 0.0f}, 0.0f);
+    VehicleInput hostile{};
+    hostile.steer = std::numeric_limits<float>::quiet_NaN();
+    hostile.throttle = std::numeric_limits<float>::infinity();
+    hostile.brake = -std::numeric_limits<float>::infinity();
+    car.step(1.0f / 60.0f, hostile, 0.5f, {});
+    RYK_CHECK(std::isfinite(car.position().x) && std::isfinite(car.position().z));
+    RYK_CHECK(std::isfinite(car.yaw()) && std::isfinite(car.cockpit().speedKmh) && std::isfinite(car.cockpit().engineRpm));
+}
+
 } // namespace
 
 int main() {
@@ -3733,7 +3953,11 @@ int main() {
     testPhase17PhysicalAliasPlanOverflowAndLargeAlignment();
     testPhase17TripleBufferWaitFreeConcurrencyAndAudioParams();
     testPhase17RenderTargetsBudgetTrackerSwapchainCycle();
+    testPhase18RtScratchAlignmentContractAndBoundedBlasPool();
+    testPhase18RenderGraphMultiWriterWarOverflowAndUninitializedRead();
+    testPhase18EcsFlatSparseSetDestroyDuringEachAndGenRetirement();
+    testPhase18RecoveryLeaseAssetManifestStrictAndVehicleNanFirewall();
 
-    std::printf("[Ryokuen Phase 17 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 18 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

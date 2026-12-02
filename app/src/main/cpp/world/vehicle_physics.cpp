@@ -138,9 +138,10 @@ void VehiclePhysics::step(float dtSeconds,
     const float vLat = math::dot(velocity_, right);
     const float speedMs = std::sqrt(vLong * vLong + vLat * vLat);
 
-    // Speed-sensitive steering ramp for crisp thumbstick/gamepad control
+    // Speed-sensitive steering ramp for crisp thumbstick/gamepad control (finite input firewall, Q138:A)
     const float speedSteerAtten = 1.0f / (1.0f + speedMs * 0.032f);
-    const float targetSteer = std::clamp(input.steer, -1.0f, 1.0f) * kMaxSteerRad * speedSteerAtten;
+    const float safeSteer = std::isfinite(input.steer) ? std::clamp(input.steer, -1.0f, 1.0f) : 0.0f;
+    const float targetSteer = safeSteer * kMaxSteerRad * speedSteerAtten;
     steerAngleRad_ += (targetSteer - steerAngleRad_) * std::min(dt * 11.0f, 1.0f);
 
     // 4-wheel vertical raycast suspension loads (with longitudinal & lateral weight transfer)
@@ -168,8 +169,8 @@ void VehiclePhysics::step(float dtSeconds,
     const float fyRear  = fyRearNorm  * (wheelLoads[2] + wheelLoads[3]);
 
     // Longitudinal drive, braking, aero drag, and rolling resistance
-    const float throttle = std::clamp(input.throttle, 0.0f, 1.0f);
-    const float brake = std::clamp(input.brake, 0.0f, 1.0f);
+    const float throttle = std::isfinite(input.throttle) ? std::clamp(input.throttle, 0.0f, 1.0f) : 0.0f;
+    const float brake = std::isfinite(input.brake) ? std::clamp(input.brake, 0.0f, 1.0f) : 0.0f;
     const float tractionCap = (wheelLoads[2] + wheelLoads[3]) * muPeak * 1.15f;
     const float driveForce = std::min(throttle * kMaxEngineForceN, tractionCap);
     float brakeForce = 0.0f;

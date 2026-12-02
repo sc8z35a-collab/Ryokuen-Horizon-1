@@ -384,8 +384,13 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         engine->memoryBudget->release(
             ryokuen::core::MemoryCategory::StreamingCache,
             engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
-        engine->memoryBudget->tryAllocate(ryokuen::core::MemoryCategory::StreamingCache,
-                                          engine->worldStreamer.totalResidentBytes());
+        if (!engine->memoryBudget->tryAllocate(ryokuen::core::MemoryCategory::StreamingCache,
+                                               engine->worldStreamer.totalResidentBytes())) {
+            // Fail-closed budget sync (Q141:A): evict resident streaming cells so ledger matches actual memory
+            engine->worldStreamer.evictAll();
+            engine->cachedColliderWorldRevision = UINT64_MAX;
+            engine->rgGovernor.notifyMemoryAnomaly();
+        }
     }
 
     // Merge vertical-slice base colliders with resident streamed cell colliders ONLY when worldRevision changes (zero per-frame heap churn, Q77:A)
@@ -573,7 +578,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         engine->lastFrameCpuMs,
         tState,
         engine->renderer.isRayQueryLive(),
-        true);
+        true,
+        dt,
+        engine->memoryBudget->utilizationRatio());
     if (rgSchedule.requestMipPurge) {
         engine->worldStreamer.evictAll();
         engine->cachedColliderWorldRevision = UINT64_MAX;
