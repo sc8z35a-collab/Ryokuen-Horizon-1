@@ -62,9 +62,11 @@ bool VulkanTbdrRenderer::createImageResource(VkExtent3D extent, VkFormat format,
     VkMemoryRequirements memReq{};
     vkGetImageMemoryRequirements(device_, out.image, &memReq);
     uint32_t memIdx = UINT32_MAX;
+    bool usedLazy = false;
     if (lazyPreferred && caps_.useTransientLazilyAllocatedGBuffer) {
         memIdx = findMemoryType(memReq.memoryTypeBits,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+        usedLazy = (memIdx != UINT32_MAX);
     }
     if (memIdx == UINT32_MAX) {
         memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -80,6 +82,7 @@ bool VulkanTbdrRenderer::createImageResource(VkExtent3D extent, VkFormat format,
         destroyImageResource(out);
         return false;
     }
+    out.allocatedBytes = usedLazy ? 0ULL : memReq.size;
     if (!createImageViewForResource(out)) {
         destroyImageResource(out);
         return false;
@@ -100,12 +103,17 @@ void VulkanTbdrRenderer::destroyImageResource(GpuImageResource& img) {
         vkFreeMemory(device_, img.memory, nullptr);
         img.memory = VK_NULL_HANDLE;
     }
+    img.allocatedBytes = 0ULL;
     img.aliased = false;
     img.mipLevels = 1U;
     img.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 bool VulkanTbdrRenderer::createRenderGraphImages() {
+    if (budgetRef_ != nullptr) {
+        swapchainBudgetTracker_.releaseAll(*budgetRef_);
+    }
+
     const uint32_t w = swapchainExtent_.width;
     const uint32_t h = swapchainExtent_.height;
     const uint32_t halfW = std::max(w / 2U, 16U);
@@ -136,7 +144,10 @@ bool VulkanTbdrRenderer::createRenderGraphImages() {
     if (!createImageResource({w, h, 1U}, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, false, false, depth_)) return false;
     if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, false, false, hdrScene_)) return false;
     if (!createImageResource({192U, 108U, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, skyLutTex_)) return false;
-    if (!createImageResource({160U, 90U, 32U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, true, froxelFogTex_)) return false;
+    if (!createImageResource({160U, 90U, 32U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, true, froxelFogA_)) return false;
+    if (!createImageResource({160U, 90U, 32U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, true, froxelFogB_)) return false;
+    if (!createImageResource({halfW, halfH, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, reflHistoryA_)) return false;
+    if (!createImageResource({halfW, halfH, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, reflHistoryB_)) return false;
     if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, historyA_)) return false;
     if (!createImageResource({w, h, 1U}, VK_FORMAT_R16G16B16A16_SFLOAT, storageSampled, VK_IMAGE_ASPECT_COLOR_BIT, false, false, historyB_)) return false;
 
@@ -166,9 +177,9 @@ bool VulkanTbdrRenderer::createRenderGraphImages() {
         }
     }
 
-    // Phase 4-9 Physical Shared VkDeviceMemory Aliasing for single-frame transient Compute targets (Q55:A, Q80:A, Q92:A)
+    // Phase 4-10 Physical Shared VkDeviceMemory Aliasing for single-frame transient Compute targets (Q55:A, Q80:A, Q92:A, Q100:A)
     // Exact intra-frame lifetimes match renderFrame() stage ordering [1..8]:
-    //   1:GTAO+ContactShadow(RG8)/SSR/RT -> 2:ReflDenoise/SGSR2_Conv -> 3:Upscale(SGSR2|TAAU) -> 4:BloomD0 -> 5:BloomD1 -> 6:BloomUp -> 8:Post
+    //   1:GTAO+ContactShadow(RG8)/SSR/RT -> 2:TemporalReflDenoise/SGSR2_Conv -> 3:Upscale(SGSR2|TAAU) -> 4:BloomD0 -> 5:BloomD1 -> 6:BloomUp -> 8:Post
     struct TransientTargetSpec {
         RgResourceId id;
         GpuImageResource* target;
@@ -221,6 +232,41 @@ bool VulkanTbdrRenderer::createRenderGraphImages() {
             return false;
         }
     }
+
+    // Phase 17 (Q134:A): Charge all persistent non-lazy RenderGraph images + PhysicalAliasPool into RenderTargets budget
+    const std::array<uint64_t, 15> rgByteTerms{{
+        static_cast<uint64_t>(gbuf0_.allocatedBytes),
+        static_cast<uint64_t>(gbuf1_.allocatedBytes),
+        static_cast<uint64_t>(gbuf2_.allocatedBytes),
+        static_cast<uint64_t>(velocityTex_.allocatedBytes),
+        static_cast<uint64_t>(depth_.allocatedBytes),
+        static_cast<uint64_t>(hdrScene_.allocatedBytes),
+        static_cast<uint64_t>(skyLutTex_.allocatedBytes),
+        static_cast<uint64_t>(froxelFogA_.allocatedBytes),
+        static_cast<uint64_t>(froxelFogB_.allocatedBytes),
+        static_cast<uint64_t>(reflHistoryA_.allocatedBytes),
+        static_cast<uint64_t>(reflHistoryB_.allocatedBytes),
+        static_cast<uint64_t>(historyA_.allocatedBytes),
+        static_cast<uint64_t>(historyB_.allocatedBytes),
+        static_cast<uint64_t>(hiZTex_.allocatedBytes),
+        aliasedMemoryPool_.allocatedBytes()
+    }};
+    uint64_t totalRgBytes = 0ULL;
+    for (uint64_t term : rgByteTerms) {
+        if (term > (UINT64_MAX - totalRgBytes)) {
+            RYK_PASS_LOGE("RenderGraph RenderTargets byte total overflow");
+            destroyRenderGraphImages();
+            return false;
+        }
+        totalRgBytes += term;
+    }
+    if (budgetRef_ != nullptr &&
+        !swapchainBudgetTracker_.tryAllocate(*budgetRef_, core::MemoryCategory::RenderTargets, totalRgBytes)) {
+        RYK_PASS_LOGE("RenderGraph RenderTargets budget cap exceeded (%llu KB)",
+                      static_cast<unsigned long long>(totalRgBytes / 1024ULL));
+        destroyRenderGraphImages();
+        return false;
+    }
     return true;
 }
 
@@ -233,10 +279,13 @@ void VulkanTbdrRenderer::destroyRenderGraphImages() {
     destroyImageResource(historyA_);
     destroyImageResource(sgsrYcocgTex_);
     destroyImageResource(sgsrMdaTex_);
+    destroyImageResource(reflHistoryB_);
+    destroyImageResource(reflHistoryA_);
     destroyImageResource(denoisedReflTex_);
     destroyImageResource(rtReflectionTex_);
     destroyImageResource(ssrOutTex_);
-    destroyImageResource(froxelFogTex_);
+    destroyImageResource(froxelFogB_);
+    destroyImageResource(froxelFogA_);
     destroyImageResource(skyLutTex_);
     destroyImageResource(gtaoTex_);
     for (VkImageView& mv : hiZMipViews_) {
@@ -256,6 +305,10 @@ void VulkanTbdrRenderer::destroyRenderGraphImages() {
     destroyImageResource(gbuf2_);
     destroyImageResource(gbuf1_);
     destroyImageResource(gbuf0_);
+
+    if (budgetRef_ != nullptr) {
+        swapchainBudgetTracker_.releaseAll(*budgetRef_);
+    }
 }
 
 bool VulkanTbdrRenderer::buildComputePipeline(const char* spvPath,
@@ -327,9 +380,9 @@ bool VulkanTbdrRenderer::createComputePipelines() {
     if (!buildComputePipeline("shaders/sky_lut.comp.spv", {bUbo(0), bImg(1)}, 0U, skyLutPipe_)) return false;
     if (!buildComputePipeline("shaders/hiz_downsample.comp.spv", {bSamp(0), bImg(1)}, sizeof(HiZPushGpu), hiZPipe_)) return false;
     if (!buildComputePipeline("shaders/gtao_halfres.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bImg(3)}, 0U, gtaoPipe_)) return false;
-    if (!buildComputePipeline("shaders/volumetric_fog.comp.spv", {bUbo(0), bUbo(1), bImg(2), bUbo(3), bSamp(4)}, 0U, froxelFogPipe_)) return false;
+    if (!buildComputePipeline("shaders/volumetric_fog.comp.spv", {bUbo(0), bUbo(1), bImg(2), bUbo(3), bSamp(4), bSamp(5)}, 0U, froxelFogPipe_)) return false;
     if (!buildComputePipeline("shaders/ssr_stochastic.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4)}, 0U, ssrPipe_)) return false;
-    if (!buildComputePipeline("shaders/reflection_denoise.comp.spv", {bSamp(0), bSamp(1), bSamp(2), bImg(3)}, sizeof(ReflDenoisePushGpu), reflDenoisePipe_)) return false;
+    if (!buildComputePipeline("shaders/reflection_denoise.comp.spv", {bSamp(0), bSamp(1), bSamp(2), bImg(3), bSamp(4), bSamp(5), bImg(6)}, sizeof(ReflDenoisePushGpu), reflDenoisePipe_)) return false;
     if (!buildComputePipeline("shaders/sgsr2_convert.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4), bImg(5)}, 0U, sgsr2ConvertPipe_)) return false;
     if (!buildComputePipeline("shaders/sgsr2_upscale.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4), bImg(5)}, 0U, sgsr2UpscalePipe_)) return false;
     if (!buildComputePipeline("shaders/taau_fallback.comp.spv", {bUbo(0), bSamp(1), bSamp(2), bSamp(3), bImg(4), bImg(5)}, 0U, taauPipe_)) return false;
@@ -345,10 +398,8 @@ bool VulkanTbdrRenderer::createComputePipelines() {
     if (!allocExtra(gpuCullPipe_.descLayout, gpuCullAltDescSet_)) return false;
     if (!allocExtra(skyLutPipe_.descLayout, skyLutAltDescSet_)) return false;
     if (!allocExtra(gtaoPipe_.descLayout, gtaoAltDescSet_)) return false;
-    if (!allocExtra(froxelFogPipe_.descLayout, froxelFogAltDescSet_)) return false;
     if (!allocExtra(ssrPipe_.descLayout, ssrAltDescSet_)) return false;
     if (!allocExtra(sgsr2ConvertPipe_.descLayout, sgsr2ConvertAltDescSet_)) return false;
-    if (!allocExtra(reflDenoisePipe_.descLayout, reflDenoiseRtDescSet_)) return false;
     if (!allocExtra(bloomPipe_.descLayout, bloomDown1DescSet_)) return false;
     if (!allocExtra(bloomPipe_.descLayout, bloomUpDescSet_)) return false;
 
@@ -356,9 +407,13 @@ bool VulkanTbdrRenderer::createComputePipelines() {
     for (uint32_t m = 1U; m < hiZMipCount_; ++m) {
         if (!allocExtra(hiZPipe_.descLayout, hiZExtraMipDescSets_[m - 1U])) return false;
     }
+    froxelFogExtraDescSets_.fill(VK_NULL_HANDLE);
+    reflDenoiseExtraDescSets_.fill(VK_NULL_HANDLE);
     sgsr2UpscaleExtraDescSets_.fill(VK_NULL_HANDLE);
     taauExtraDescSets_.fill(VK_NULL_HANDLE);
     for (uint32_t i = 0U; i < 3U; ++i) {
+        if (!allocExtra(froxelFogPipe_.descLayout, froxelFogExtraDescSets_[i])) return false;
+        if (!allocExtra(reflDenoisePipe_.descLayout, reflDenoiseExtraDescSets_[i])) return false;
         if (!allocExtra(sgsr2UpscalePipe_.descLayout, sgsr2UpscaleExtraDescSets_[i])) return false;
         if (!allocExtra(taauPipe_.descLayout, taauExtraDescSets_[i])) return false;
     }
@@ -376,13 +431,13 @@ void VulkanTbdrRenderer::destroyComputePipelines() {
     };
     for (VkDescriptorSet& ds : taauExtraDescSets_) freeExtra(ds);
     for (VkDescriptorSet& ds : sgsr2UpscaleExtraDescSets_) freeExtra(ds);
+    for (VkDescriptorSet& ds : reflDenoiseExtraDescSets_) freeExtra(ds);
+    for (VkDescriptorSet& ds : froxelFogExtraDescSets_) freeExtra(ds);
     for (VkDescriptorSet& ds : hiZExtraMipDescSets_) freeExtra(ds);
     freeExtra(bloomUpDescSet_);
     freeExtra(bloomDown1DescSet_);
-    freeExtra(reflDenoiseRtDescSet_);
     freeExtra(sgsr2ConvertAltDescSet_);
     freeExtra(ssrAltDescSet_);
-    freeExtra(froxelFogAltDescSet_);
     freeExtra(gtaoAltDescSet_);
     freeExtra(skyLutAltDescSet_);
     freeExtra(gpuCullAltDescSet_);
@@ -418,7 +473,10 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
     VkDescriptorImageInfo velRo{nearestClampSampler_, velocityTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo skyImg{VK_NULL_HANDLE, skyLutTex_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo gtaoOut{VK_NULL_HANDLE, gtaoTex_.view, VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorImageInfo froxOut{VK_NULL_HANDLE, froxelFogTex_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo froxARo{linearClampSampler_, froxelFogA_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo froxBRo{linearClampSampler_, froxelFogB_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo froxAOut{VK_NULL_HANDLE, froxelFogA_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo froxBOut{VK_NULL_HANDLE, froxelFogB_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo csmImgRo{csmSampler_, csmArrayView_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo ssrOut{VK_NULL_HANDLE, ssrOutTex_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo mdaOut{VK_NULL_HANDLE, sgsrMdaTex_.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -431,7 +489,7 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
     VkDescriptorImageInfo histBOut{VK_NULL_HANDLE, historyB_.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo upOut{VK_NULL_HANDLE, upscaledColor_.view, VK_IMAGE_LAYOUT_GENERAL};
 
-    // 1. Per-frame double-buffered compute descriptor sets (Phase 9 Q90:A — zero WRITE_AFTER_READ hazards)
+    // 1. Per-frame double-buffered compute descriptor sets (Phase 9-10 Q90:A, Q97:A, Q100:A — zero WRITE_AFTER_READ hazards)
     VkDescriptorBufferInfo skinIn{pedSrcSkinnedBuffer_.buffer, 0U, pedSrcSkinnedBuffer_.size};
     VkDescriptorBufferInfo skinOut{pedSkinnedOutBuffer_.buffer, 0U, pedSkinnedOutBuffer_.size};
     VkDescriptorBufferInfo cullInd{cullIndirectBuffer_.buffer, 0U, cullIndirectBuffer_.size};
@@ -441,7 +499,6 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
     const std::array<VkDescriptorSet, kFramesInFlight> cullSets{gpuCullPipe_.descSet, gpuCullAltDescSet_};
     const std::array<VkDescriptorSet, kFramesInFlight> skySets{skyLutPipe_.descSet, skyLutAltDescSet_};
     const std::array<VkDescriptorSet, kFramesInFlight> gtaoSets{gtaoPipe_.descSet, gtaoAltDescSet_};
-    const std::array<VkDescriptorSet, kFramesInFlight> froxSets{froxelFogPipe_.descSet, froxelFogAltDescSet_};
     const std::array<VkDescriptorSet, kFramesInFlight> ssrSets{ssrPipe_.descSet, ssrAltDescSet_};
     const std::array<VkDescriptorSet, kFramesInFlight> sgsrConvSets{sgsr2ConvertPipe_.descSet, sgsr2ConvertAltDescSet_};
 
@@ -481,17 +538,25 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
         };
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(gtaoW.size()), gtaoW.data(), 0U, nullptr);
 
+        // Temporal 3D Froxel Fog 2x2 static descriptor sets: frameSlot x dstIsB (Q97:A, Q100:A)
         VkDescriptorBufferInfo froxUbo{computeParamsUbos_[f].buffer, 3U * kComputeSlotStride, sizeof(FroxelUniformsGpu)};
         VkDescriptorBufferInfo lightBi{lightBuffers_[f].buffer, 0U, sizeof(LightUniformBufferGpu)};
         VkDescriptorBufferInfo csmBi{csmUniformBuffers_[f].buffer, 0U, sizeof(CsmUniformBufferGpu)};
-        std::array<VkWriteDescriptorSet, 5> froxW{
-            writeBuf(froxSets[f], 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &froxUbo),
-            writeBuf(froxSets[f], 1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &lightBi),
-            writeImg(froxSets[f], 2U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &froxOut),
-            writeBuf(froxSets[f], 3U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &csmBi),
-            writeImg(froxSets[f], 4U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &csmImgRo)
-        };
-        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(froxW.size()), froxW.data(), 0U, nullptr);
+        for (uint32_t dstIsB = 0U; dstIsB < 2U; ++dstIsB) {
+            const uint32_t fSlotIdx = computeDescriptorPingPongIndex(f, dstIsB == 1U, kFramesInFlight);
+            VkDescriptorSet froxSet = (fSlotIdx == 0U) ? froxelFogPipe_.descSet : froxelFogExtraDescSets_[fSlotIdx - 1U];
+            const VkDescriptorImageInfo& froxOutInfo = (dstIsB == 1U) ? froxBOut : froxAOut;
+            const VkDescriptorImageInfo& prevFroxRo = (dstIsB == 1U) ? froxARo : froxBRo;
+            std::array<VkWriteDescriptorSet, 6> froxW{
+                writeBuf(froxSet, 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &froxUbo),
+                writeBuf(froxSet, 1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &lightBi),
+                writeImg(froxSet, 2U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &froxOutInfo),
+                writeBuf(froxSet, 3U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &csmBi),
+                writeImg(froxSet, 4U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &csmImgRo),
+                writeImg(froxSet, 5U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevFroxRo)
+            };
+            vkUpdateDescriptorSets(device_, static_cast<uint32_t>(froxW.size()), froxW.data(), 0U, nullptr);
+        }
 
         VkDescriptorBufferInfo ssrUbo{computeParamsUbos_[f].buffer, 4U * kComputeSlotStride, sizeof(SsrUniformsGpu)};
         std::array<VkWriteDescriptorSet, 5> ssrW{
@@ -566,21 +631,34 @@ void VulkanTbdrRenderer::updateComputeDescriptorSets() {
         }
     }
 
-    // 3. 3x3 Joint-Bilateral Reflection Denoiser descriptor sets (SSR input vs RT input, Q80:A)
+    // 3. Temporal 3x3 Joint-Bilateral Reflection Denoiser 2x2 static sets: (SSR vs RT) x (pingPongB 0/1) (Q96:A, Q100:A)
     VkDescriptorImageInfo ssrRo{linearClampSampler_, ssrOutTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo rtRo{linearClampSampler_, rtReflectionTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo denoisedOut{VK_NULL_HANDLE, denoisedReflTex_.view, VK_IMAGE_LAYOUT_GENERAL};
-    std::array<VkWriteDescriptorSet, 8> rdW{
-        writeImg(reflDenoisePipe_.descSet, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ssrRo),
-        writeImg(reflDenoisePipe_.descSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hiZRo),
-        writeImg(reflDenoisePipe_.descSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gbuf1Ro),
-        writeImg(reflDenoisePipe_.descSet, 3U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &denoisedOut),
-        writeImg(reflDenoiseRtDescSet_, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rtRo),
-        writeImg(reflDenoiseRtDescSet_, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hiZRo),
-        writeImg(reflDenoiseRtDescSet_, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gbuf1Ro),
-        writeImg(reflDenoiseRtDescSet_, 3U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &denoisedOut)
-    };
-    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(rdW.size()), rdW.data(), 0U, nullptr);
+    VkDescriptorImageInfo reflHistARo{linearClampSampler_, reflHistoryA_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo reflHistBRo{linearClampSampler_, reflHistoryB_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo reflHistAOut{VK_NULL_HANDLE, reflHistoryA_.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo reflHistBOut{VK_NULL_HANDLE, reflHistoryB_.view, VK_IMAGE_LAYOUT_GENERAL};
+    for (uint32_t useRt = 0U; useRt < 2U; ++useRt) {
+        const VkDescriptorImageInfo& rawIn = (useRt == 1U) ? rtRo : ssrRo;
+        for (uint32_t pp = 0U; pp < 2U; ++pp) {
+            const bool pingPongB = (pp == 1U);
+            const uint32_t rSlotIdx = computeDescriptorPingPongIndex(useRt, pingPongB, 2U);
+            VkDescriptorSet rSet = (rSlotIdx == 0U) ? reflDenoisePipe_.descSet : reflDenoiseExtraDescSets_[rSlotIdx - 1U];
+            const VkDescriptorImageInfo& prevReflRo = pingPongB ? reflHistARo : reflHistBRo;
+            const VkDescriptorImageInfo& currReflOut = pingPongB ? reflHistBOut : reflHistAOut;
+            std::array<VkWriteDescriptorSet, 7> rdW{
+                writeImg(rSet, 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rawIn),
+                writeImg(rSet, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hiZRo),
+                writeImg(rSet, 2U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &gbuf1Ro),
+                writeImg(rSet, 3U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &denoisedOut),
+                writeImg(rSet, 4U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &velRo),
+                writeImg(rSet, 5U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevReflRo),
+                writeImg(rSet, 6U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &currReflOut)
+            };
+            vkUpdateDescriptorSets(device_, static_cast<uint32_t>(rdW.size()), rdW.data(), 0U, nullptr);
+        }
+    }
 
     // 4. Wire optional live VK_KHR_ray_query per-frame descriptor sets to double-buffered lightBuffers_ (Q90:A)
     if (rayQueryCtx_.isReady()) {
@@ -651,26 +729,29 @@ void VulkanTbdrRenderer::updateSubpassInputDescriptors() {
 }
 
 void VulkanTbdrRenderer::updatePostDescriptorSet() {
-    // Phase 9 (Q90:A): Always reads unified upscaledColor_ (written by BOTH SGSR 2.0 and TAAU fallback).
-    // Updated strictly on init/resize after vkDeviceWaitIdle — eliminates VUID-vkUpdateDescriptorSets-None-03047!
-    std::array<VkDescriptorImageInfo, 7> infos{{
-        {linearClampSampler_, upscaledColor_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {linearClampSampler_, bloomUpTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearestClampSampler_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-        {linearClampSampler_, gtaoTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {linearClampSampler_, denoisedReflTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {linearClampSampler_, froxelFogTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearestClampSampler_, gbuf1_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
-    }};
+    // Phase 9-10 (Q90:A, Q97:A, Q100:A): 2 static post descriptor sets (froxelFogA_ vs froxelFogB_),
+    // both reading unified upscaledColor_ & denoisedReflTex_. Updated strictly on init/resize after vkDeviceWaitIdle.
+    const std::array<VkImageView, 2> froxViews{froxelFogA_.view, froxelFogB_.view};
     VkDescriptorBufferInfo expStateBi{exposureStateBuffer_.buffer, 0U, exposureStateBuffer_.size};
-    std::array<VkWriteDescriptorSet, 8> writes{};
-    for (uint32_t i = 0U; i < 7U; ++i) {
-        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, postDescSet_, i, 0U, 1U,
-                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &infos[i], nullptr, nullptr};
+    for (uint32_t idx = 0U; idx < 2U; ++idx) {
+        std::array<VkDescriptorImageInfo, 7> infos{{
+            {linearClampSampler_, upscaledColor_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {linearClampSampler_, bloomUpTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {nearestClampSampler_, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+            {linearClampSampler_, gtaoTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {linearClampSampler_, denoisedReflTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {linearClampSampler_, froxViews[idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {nearestClampSampler_, gbuf1_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+        }};
+        std::array<VkWriteDescriptorSet, 8> writes{};
+        for (uint32_t i = 0U; i < 7U; ++i) {
+            writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, postDescSets_[idx], i, 0U, 1U,
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &infos[i], nullptr, nullptr};
+        }
+        writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, postDescSets_[idx], 7U, 0U, 1U,
+                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &expStateBi, nullptr};
+        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0U, nullptr);
     }
-    writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, postDescSet_, 7U, 0U, 1U,
-                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &expStateBi, nullptr};
-    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0U, nullptr);
 }
 
 bool VulkanTbdrRenderer::createRenderPasses() {

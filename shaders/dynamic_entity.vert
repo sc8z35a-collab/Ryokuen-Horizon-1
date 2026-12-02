@@ -57,8 +57,21 @@ void main() {
     outWorldPos = currWorld.xyz;
     outWorldNormal = normalize(mat3(inst.currModel) * inNormal);
     outUv = inUv;
-    outBaseColor = vec4(inBaseColor.rgb * inst.colorTint.rgb, inBaseColor.a);
-    outMaterialParams = inMaterialParams;
+
+    bool isVehicle = (inst.meta.x == 0u);
+    bool isEmissiveLamp = (inMaterialParams.w > 1.0);
+    bool isBraking = isVehicle && ((inst.meta.y & 4u) != 0u);
+    bool isTaillightBar = isVehicle && isEmissiveLamp && (inPosition.z > 1.5);
+
+    vec3 baseRgb = isEmissiveLamp ? inBaseColor.rgb : (inBaseColor.rgb * inst.colorTint.rgb);
+    vec4 matParams = inMaterialParams;
+    if (isBraking && isTaillightBar) {
+        baseRgb = vec3(1.0, 0.14, 0.08);
+        matParams.w = min(matParams.w * 2.4, 24.0);
+    }
+
+    outBaseColor = vec4(baseRgb, inBaseColor.a);
+    outMaterialParams = matParams;
     outCurrClipPos = unjitteredClip;
     outPrevClipPos = uFrame.prevViewProj * prevWorld;
 }

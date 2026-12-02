@@ -423,7 +423,10 @@ bool WorldStreamer::validateAndDeserializeChunk(std::span<const std::byte> chunk
         std::memcpy(parsed.mesh.colliders.data(), payloadSpan.data() + off, static_cast<size_t>(cBytes));
     }
 
-    // Validate vertex finiteness and index bounds (DoS / OOB defense)
+    // Validate vertex finiteness, triangle index bounds & collider geometry invariants (DoS / OOB / NaN physics defense)
+    if ((hdr.indexCount % 3U) != 0U) {
+        return false;
+    }
     for (const auto& v : parsed.mesh.vertices) {
         if (!isFiniteVec3(v.pos) || !isFiniteVec3(v.normal)) {
             return false;
@@ -431,6 +434,16 @@ bool WorldStreamer::validateAndDeserializeChunk(std::span<const std::byte> chunk
     }
     for (uint32_t idx : parsed.mesh.indices) {
         if (idx >= hdr.vertexCount) {
+            return false;
+        }
+    }
+    for (const auto& col : parsed.mesh.colliders) {
+        const float minArr[3]{col.minBounds.x, col.minBounds.y, col.minBounds.z};
+        const float maxArr[3]{col.maxBounds.x, col.maxBounds.y, col.maxBounds.z};
+        if (!isFiniteVec3(minArr) || !isFiniteVec3(maxArr) ||
+            col.minBounds.x > col.maxBounds.x ||
+            col.minBounds.y > col.maxBounds.y ||
+            col.minBounds.z > col.maxBounds.z) {
             return false;
         }
     }

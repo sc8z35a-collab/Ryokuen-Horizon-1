@@ -12,7 +12,12 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -36,7 +41,9 @@ import javax.crypto.spec.GCMParameterSpec;
  * - Prefers StrongBox hardware security module; gracefully falls back to TEE Keystore.
  * - Envelope v3 (Android 17+ hardware ML-DSA-65): signs canonical [version||gen||iv||cipherLen||ciphertext]
  *   and verifies PQC signature fail-closed BEFORE AES-GCM decryption.
- * - Envelope v2 (Android 16 fallback): AES-256-GCM with slot+generation AAD + monotonic .gen floor.
+ * - Envelope v2 (Android 16 fallback): AES-256-GCM with slot+generation AAD + AES-256-GCM authenticated
+ *   "RGEN" v1 monotonic .gen floor (slot-bound AAD "RYOKUEN_GEN_V1:<slot>", fail-closed on .gen tamper,
+ *   transparent backward-compatible migration from legacy 8-byte .gen files, Q110:A).
  * - Backward compatible read migration for v1/v2/v3 with atomic 2-generation backup fallback & tamper telemetry.
  */
 public final class KeystoreSaveVault {
@@ -50,6 +57,285 @@ public final class KeystoreSaveVault {
     private static final int GCM_IV_BYTES = 12;
     private static final int MAX_SAVE_FILE_BYTES = 64 * 1024;
     private static final int MAX_PQC_SIGNATURE_BYTES = 8192;
+    private static final int GEN_MAGIC_RGEN = 0x5247454E; // "RGEN" authenticated generation header (Q110:A)
+    private static final int GEN_FORMAT_VERSION = 1;
+    private static final int GEN_LEGACY_BYTES = 8;
+    private static final int GEN_AUTH_BYTES = 4 + 4 + GCM_IV_BYTES + 8 + (GCM_TAG_BITS / 8); // 44B
+    private static final String GEN_PRIMARY_AAD_PREFIX = "RYOKUEN_GEN_V1:";
+    private static final String GEN_BACKUP_AAD_PREFIX = "RYOKUEN_GEN_BAK_V1:";
+
+    public static final class GenerationReadResult {
+        public final long generation;
+        public final boolean tampered;
+        public final boolean migratedLegacy;
+
+        public GenerationReadResult(long generation, boolean tampered, boolean migratedLegacy) {
+            this.generation = generation;
+            this.tampered = tampered;
+            this.migratedLegacy = migratedLegacy;
+        }
+    }
+
+    /**
+     * Pure AES-256-GCM authenticated monotonic generation codec ("RGEN" v1, 44 bytes) with slot-bound AAD.
+     * Exposed public static for host JVM cryptographic self-verification without Android Keystore mocking.
+     */
+    public static byte[] encodeAuthenticatedGenerationBlob(String rawSlotName, long generation, SecretKey key)
+            throws GeneralSecurityException {
+        return encodeAuthenticatedGenerationBlobWithPrefix(rawSlotName, generation, key, GEN_PRIMARY_AAD_PREFIX);
+    }
+
+    private static byte[] encodeAuthenticatedGenerationBlobWithPrefix(
+            String rawSlotName, long generation, SecretKey key, String aadPrefix)
+            throws GeneralSecurityException {
+        if (generation <= 0L || key == null || aadPrefix == null) {
+            throw new GeneralSecurityException("Invalid generation or key");
+        }
+        final String slot = sanitizeSlotName(rawSlotName);
+        Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
+        cipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] aad = (aadPrefix + slot).getBytes(StandardCharsets.UTF_8);
+        cipher.updateAAD(aad);
+        byte[] iv = cipher.getIV();
+        if (iv == null || iv.length != GCM_IV_BYTES) {
+            throw new GeneralSecurityException("Unexpected GCM IV length");
+        }
+        ByteBuffer plain = ByteBuffer.allocate(8);
+        plain.putLong(generation);
+        byte[] cipherAndTag = cipher.doFinal(plain.array());
+        if (cipherAndTag.length != 8 + (GCM_TAG_BITS / 8)) {
+            throw new GeneralSecurityException("Unexpected GCM ciphertext length");
+        }
+        ByteBuffer out = ByteBuffer.allocate(GEN_AUTH_BYTES);
+        out.putInt(GEN_MAGIC_RGEN);
+        out.putInt(GEN_FORMAT_VERSION);
+        out.put(iv);
+        out.put(cipherAndTag);
+        return out.array();
+    }
+
+    /**
+     * Decodes either authenticated "RGEN" v1 (44B, fail-closed AES-256-GCM with slot AAD) or legacy 8-byte .gen.
+     * Throws GeneralSecurityException on any authentication failure, cross-slot replay, or malformed length.
+     */
+    public static long decodeAuthenticatedGenerationBlob(String rawSlotName, byte[] raw, SecretKey key)
+            throws GeneralSecurityException {
+        if (raw == null) {
+            throw new GeneralSecurityException("Null generation blob");
+        }
+        sanitizeSlotName(rawSlotName);
+        if (raw.length == GEN_LEGACY_BYTES) {
+            long legacyVal = ByteBuffer.wrap(raw).getLong();
+            if (legacyVal <= 0L) {
+                throw new GeneralSecurityException("Invalid legacy generation value");
+            }
+            return legacyVal;
+        }
+        return decodeStrictAuthenticatedGenerationBlob(rawSlotName, raw, key, GEN_PRIMARY_AAD_PREFIX);
+    }
+
+    private static long decodeStrictAuthenticatedGenerationBlob(
+            String rawSlotName, byte[] raw, SecretKey key, String aadPrefix)
+            throws GeneralSecurityException {
+        if (raw == null || raw.length != GEN_AUTH_BYTES || key == null || aadPrefix == null) {
+            throw new GeneralSecurityException("Malformed authenticated generation blob");
+        }
+        final String slot = sanitizeSlotName(rawSlotName);
+        ByteBuffer bb = ByteBuffer.wrap(raw);
+        int magic = bb.getInt();
+        int version = bb.getInt();
+        if (magic != GEN_MAGIC_RGEN || version != GEN_FORMAT_VERSION) {
+            throw new GeneralSecurityException("Invalid RGEN header");
+        }
+        byte[] iv = new byte[GCM_IV_BYTES];
+        bb.get(iv);
+        byte[] cipherAndTag = new byte[bb.remaining()];
+        bb.get(cipherAndTag);
+
+        Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+        byte[] aad = (aadPrefix + slot).getBytes(StandardCharsets.UTF_8);
+        cipher.updateAAD(aad);
+        byte[] plain = cipher.doFinal(cipherAndTag);
+        if (plain.length != 8) {
+            throw new GeneralSecurityException("Invalid decrypted generation payload length");
+        }
+        long val = ByteBuffer.wrap(plain).getLong();
+        if (val <= 0L) {
+            throw new GeneralSecurityException("Non-positive decrypted generation");
+        }
+        return val;
+    }
+
+    private static byte[] readExactBytes(File file, int expectedLen) throws IOException {
+        if (!file.exists() || !file.isFile() || file.length() != expectedLen) {
+            throw new IOException("Unexpected generation file length");
+        }
+        byte[] buf = new byte[expectedLen];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int total = 0;
+            while (total < expectedLen) {
+                int n = fis.read(buf, total, expectedLen - total);
+                if (n < 0) {
+                    throw new IOException("Truncated generation file");
+                }
+                total += n;
+            }
+        }
+        return buf;
+    }
+
+    private static void syncDirectory(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return;
+        }
+        try (FileChannel dirChannel = FileChannel.open(dir.toPath(), StandardOpenOption.READ)) {
+            dirChannel.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Best-effort directory fsync if underlying virtual FS rejects O_RDONLY directory channel
+        }
+    }
+
+    private static void moveAtomicReplace(File src, File dst) throws IOException {
+        try {
+            Files.move(src.toPath(), dst.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException fallback) {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /**
+     * Crash-consistent atomic write: writes and fsyncs a sibling .tmp file, atomically renames over target
+     * without ever unlinking target first, and fsyncs the parent directory (Q132:A).
+     */
+    public static boolean atomicWriteWithDirectorySync(File dir, File target, byte[] bytes) {
+        return writeAtomicBytes(dir, target, bytes);
+    }
+
+    private static boolean writeAtomicBytes(File dir, File target, byte[] bytes) {
+        if (dir == null || target == null || bytes == null) {
+            return false;
+        }
+        File tmpFile = new File(dir, target.getName() + ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmpFile, false)) {
+                fos.write(bytes);
+                fos.flush();
+                fos.getFD().sync();
+            }
+            moveAtomicReplace(tmpFile, target);
+            syncDirectory(dir);
+            return true;
+        } catch (IOException ignored) {
+            if (tmpFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Atomically writes both primary <slot>.gen (RYOKUEN_GEN_V1) and upgrade-lock sentinel <slot>.gen.bak
+     * (RYOKUEN_GEN_BAK_V1) as 44-byte AES-256-GCM "RGEN" v1 blobs using the existing master key (Q115:A).
+     */
+    public static boolean writeAuthenticatedGenerationFloor(File dir, String rawSlotName, long generation, SecretKey key) {
+        if (dir == null || generation <= 0L || key == null) {
+            return false;
+        }
+        final String slot = sanitizeSlotName(rawSlotName);
+        final File genFile = new File(dir, slot + ".gen");
+        final File genBakFile = new File(dir, slot + ".gen.bak");
+        try {
+            byte[] primaryEncoded = encodeAuthenticatedGenerationBlobWithPrefix(slot, generation, key, GEN_PRIMARY_AAD_PREFIX);
+            byte[] backupEncoded = encodeAuthenticatedGenerationBlobWithPrefix(slot, generation, key, GEN_BACKUP_AAD_PREFIX);
+            boolean primaryOk = writeAtomicBytes(dir, genFile, primaryEncoded);
+            boolean backupOk = primaryOk && writeAtomicBytes(dir, genBakFile, backupEncoded);
+            return primaryOk && backupOk;
+        } catch (GeneralSecurityException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Reads and enforces monotonic "RGEN" v1 format upgrade guard (Q115:A):
+     * - Once <slot>.gen.bak exists, the slot is permanently locked to 44B authenticated "RGEN" v1;
+     *   any downgrade to legacy 8B .gen, primary deletion, rollback (primary < bak), or AAD replay fails closed.
+     * - On first read of a legacy 8B .gen (no .gen.bak yet), immediately upgrades BOTH .gen and .gen.bak to 44B RGEN v1.
+     */
+    public static GenerationReadResult readAndEnforceGenerationFloor(File dir, String rawSlotName, SecretKey key) {
+        if (dir == null || key == null) {
+            return new GenerationReadResult(Long.MAX_VALUE, true, false);
+        }
+        final String slot = sanitizeSlotName(rawSlotName);
+        final File genFile = new File(dir, slot + ".gen");
+        final File genBakFile = new File(dir, slot + ".gen.bak");
+        final boolean primaryExists = genFile.exists();
+        final boolean bakExists = genBakFile.exists();
+
+        if (!primaryExists && !bakExists) {
+            return new GenerationReadResult(0L, false, false);
+        }
+
+        if (bakExists) {
+            // Slot has already upgraded to authenticated RGEN v1: reject legacy 8B downgrade or missing primary fail-closed
+            try {
+                byte[] bakBytes = readExactBytes(genBakFile, GEN_AUTH_BYTES);
+                long bakGen = decodeStrictAuthenticatedGenerationBlob(slot, bakBytes, key, GEN_BACKUP_AAD_PREFIX);
+                if (!primaryExists || !genFile.isFile() || genFile.length() != GEN_AUTH_BYTES) {
+                    return new GenerationReadResult(Long.MAX_VALUE, true, false);
+                }
+                byte[] primaryBytes = readExactBytes(genFile, GEN_AUTH_BYTES);
+                long primaryGen = decodeStrictAuthenticatedGenerationBlob(slot, primaryBytes, key, GEN_PRIMARY_AAD_PREFIX);
+                if (primaryGen < bakGen) {
+                    return new GenerationReadResult(Long.MAX_VALUE, true, false);
+                }
+                if (primaryGen > bakGen) {
+                    // Self-heal crash split between primary .gen commit and .gen.bak sync
+                    byte[] healedBak = encodeAuthenticatedGenerationBlobWithPrefix(slot, primaryGen, key, GEN_BACKUP_AAD_PREFIX);
+                    writeAtomicBytes(dir, genBakFile, healedBak);
+                }
+                return new GenerationReadResult(primaryGen, false, false);
+            } catch (GeneralSecurityException | IOException ignored) {
+                return new GenerationReadResult(Long.MAX_VALUE, true, false);
+            }
+        }
+
+        // No .gen.bak yet: inspect primary .gen
+        if (!genFile.isFile()) {
+            return new GenerationReadResult(Long.MAX_VALUE, true, false);
+        }
+        final long fileLen = genFile.length();
+        try {
+            if (fileLen == GEN_LEGACY_BYTES) {
+                byte[] legacyBuf = readExactBytes(genFile, GEN_LEGACY_BYTES);
+                long legacyVal = ByteBuffer.wrap(legacyBuf).getLong();
+                if (legacyVal <= 0L) {
+                    return new GenerationReadResult(Long.MAX_VALUE, true, false);
+                }
+                // Immediately upgrade legacy 8B .gen to authenticated 44B RGEN v1 + .gen.bak upgrade lock
+                if (!writeAuthenticatedGenerationFloor(dir, slot, legacyVal, key)) {
+                    return new GenerationReadResult(Long.MAX_VALUE, true, false);
+                }
+                return new GenerationReadResult(legacyVal, false, true);
+            }
+            if (fileLen == GEN_AUTH_BYTES) {
+                byte[] primaryBuf = readExactBytes(genFile, GEN_AUTH_BYTES);
+                long primaryVal = decodeStrictAuthenticatedGenerationBlob(slot, primaryBuf, key, GEN_PRIMARY_AAD_PREFIX);
+                // Seal upgrade lock sentinel for pre-Phase-13 RGEN v1 slots
+                byte[] bakEncoded = encodeAuthenticatedGenerationBlobWithPrefix(slot, primaryVal, key, GEN_BACKUP_AAD_PREFIX);
+                if (!writeAtomicBytes(dir, genBakFile, bakEncoded)) {
+                    return new GenerationReadResult(Long.MAX_VALUE, true, false);
+                }
+                return new GenerationReadResult(primaryVal, false, false);
+            }
+            return new GenerationReadResult(Long.MAX_VALUE, true, false);
+        } catch (GeneralSecurityException | IOException ignored) {
+            return new GenerationReadResult(Long.MAX_VALUE, true, false);
+        }
+    }
 
     public static final class LoadResult {
         public final byte[] plaintext;
@@ -230,7 +516,12 @@ public final class KeystoreSaveVault {
         final File genFile = new File(saveDir, slot + ".gen");
 
         try {
-            long nextGeneration = readMonotonicGeneration(genFile) + 1L;
+            SecretKey key = getOrCreateMasterKey();
+            GenerationReadResult genRes = readMonotonicGeneration(slot, genFile, key);
+            long baseGeneration = (genRes.tampered || genRes.generation >= Long.MAX_VALUE - 1L)
+                    ? 0L
+                    : genRes.generation;
+            long nextGeneration = baseGeneration + 1L;
             if (nextGeneration <= 0L) {
                 nextGeneration = 1L;
             }
@@ -239,7 +530,6 @@ public final class KeystoreSaveVault {
             boolean useV3Pqc = (pqcKeyPair != null);
             int targetVersion = useV3Pqc ? 3 : 2;
 
-            SecretKey key = getOrCreateMasterKey();
             Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
             cipher.init(Cipher.ENCRYPT_MODE, key);
             String aadPrefix = useV3Pqc ? "RYOKUEN_V3:" : "RYOKUEN_V2:";
@@ -272,7 +562,7 @@ public final class KeystoreSaveVault {
                     outputBytes = v3Blob.array();
                 } else {
                     // Signing failed unexpectedly; re-encrypt cleanly as Envelope v2
-                    return saveAtomicV2Fallback(slot, nextGeneration, plaintext, primary, backup, tmp, genFile);
+                    return saveAtomicV2Fallback(slot, nextGeneration, plaintext, key, primary, backup, tmp, genFile);
                 }
             } else {
                 // Envelope v2: int version (4B) + long generation (8B) + iv (12B) + ciphertext+tag
@@ -284,7 +574,7 @@ public final class KeystoreSaveVault {
                 outputBytes = v2Blob.array();
             }
 
-            return commitBlobAtomic(outputBytes, nextGeneration, primary, backup, tmp, genFile);
+            return commitBlobAtomic(slot, key, outputBytes, nextGeneration, primary, backup, tmp, genFile);
         } catch (GeneralSecurityException | IOException e) {
             if (tmp.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -294,10 +584,9 @@ public final class KeystoreSaveVault {
         }
     }
 
-    private boolean saveAtomicV2Fallback(String slot, long nextGeneration, byte[] plaintext,
+    private boolean saveAtomicV2Fallback(String slot, long nextGeneration, byte[] plaintext, SecretKey key,
                                          File primary, File backup, File tmp, File genFile)
             throws GeneralSecurityException, IOException {
-        SecretKey key = getOrCreateMasterKey();
         Cipher cipher = Cipher.getInstance(CIPHER_ALGO);
         cipher.init(Cipher.ENCRYPT_MODE, key);
         byte[] aad = ("RYOKUEN_V2:" + slot + ":gen=" + nextGeneration).getBytes(StandardCharsets.UTF_8);
@@ -312,29 +601,43 @@ public final class KeystoreSaveVault {
         v2Blob.putLong(nextGeneration);
         v2Blob.put(iv);
         v2Blob.put(ciphertext);
-        return commitBlobAtomic(v2Blob.array(), nextGeneration, primary, backup, tmp, genFile);
+        return commitBlobAtomic(slot, key, v2Blob.array(), nextGeneration, primary, backup, tmp, genFile);
     }
 
-    private boolean commitBlobAtomic(byte[] blobBytes, long nextGeneration,
+    private boolean commitBlobAtomic(String slot, SecretKey key, byte[] blobBytes, long nextGeneration,
                                      File primary, File backup, File tmp, File genFile) throws IOException {
         try (FileOutputStream fos = new FileOutputStream(tmp, false)) {
             fos.write(blobBytes);
             fos.flush();
             fos.getFD().sync();
         }
-        if (primary.exists()) {
-            if (backup.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                backup.delete();
+        // Crash-consistent backup copy (Q132:A): write primary bytes to backup.tmp -> fsync -> ATOMIC_MOVE -> dir fsync.
+        // Never unlinks primary or backup prior to replacement, eliminating zero-file power-loss windows.
+        if (primary.exists() && primary.isFile()) {
+            long prevLen = primary.length();
+            int maxAllowed = MAX_SAVE_FILE_BYTES + MAX_PQC_SIGNATURE_BYTES + 128;
+            if (prevLen > 0L && prevLen <= maxAllowed) {
+                byte[] prevBytes = readExactBytes(primary, (int) prevLen);
+                File backupTmp = new File(saveDir, backup.getName() + ".tmp");
+                try {
+                    try (FileOutputStream bfos = new FileOutputStream(backupTmp, false)) {
+                        bfos.write(prevBytes);
+                        bfos.flush();
+                        bfos.getFD().sync();
+                    }
+                    moveAtomicReplace(backupTmp, backup);
+                    syncDirectory(saveDir);
+                } finally {
+                    if (backupTmp.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        backupTmp.delete();
+                    }
+                }
             }
-            //noinspection ResultOfMethodCallIgnored
-            primary.renameTo(backup);
         }
-        boolean promoted = tmp.renameTo(primary);
-        if (promoted) {
-            writeMonotonicGeneration(genFile, nextGeneration);
-        }
-        return promoted;
+        moveAtomicReplace(tmp, primary);
+        syncDirectory(saveDir);
+        return writeMonotonicGeneration(slot, genFile, nextGeneration, key);
     }
 
     public byte[] loadWithFallback(String rawSlotName) {
@@ -346,7 +649,21 @@ public final class KeystoreSaveVault {
         final File primary = new File(saveDir, slot + ".ryks");
         final File backup = new File(saveDir, slot + ".ryks.bak");
         final File genFile = new File(saveDir, slot + ".gen");
-        final long recordedGen = readMonotonicGeneration(genFile);
+
+        final SecretKey key;
+        try {
+            key = getOrCreateMasterKey();
+        } catch (GeneralSecurityException | IOException e) {
+            boolean anyExisted = (primary.exists() && primary.isFile()) || (backup.exists() && backup.isFile());
+            return new LoadResult(null, false, anyExisted, 0);
+        }
+
+        final GenerationReadResult genRes = readMonotonicGeneration(slot, genFile, key);
+        if (genRes.tampered) {
+            // Fail-closed: tampered .gen counter rejects both primary & backup to defeat rollback floor erasure (Q110:A)
+            return new LoadResult(null, false, true, 0);
+        }
+        final long recordedGen = genRes.generation;
 
         final boolean primaryExisted = primary.exists() && primary.isFile();
         DecryptedBlob primaryBlob = tryDecryptFile(slot, primary, recordedGen);
@@ -364,36 +681,15 @@ public final class KeystoreSaveVault {
         return new LoadResult(null, false, anyExisted, 0);
     }
 
-    private long readMonotonicGeneration(File genFile) {
-        if (!genFile.exists() || !genFile.isFile() || genFile.length() != 8L) {
-            return 0L;
-        }
-        byte[] buf = new byte[8];
-        try (FileInputStream fis = new FileInputStream(genFile)) {
-            int n = fis.read(buf);
-            if (n != 8) {
-                return 0L;
-            }
-            long val = ByteBuffer.wrap(buf).getLong();
-            return Math.max(val, 0L);
-        } catch (IOException ignored) {
-            return 0L;
-        }
+    private GenerationReadResult readMonotonicGeneration(String slot, File genFile, SecretKey key) {
+        // Delegate to monotonic RGEN v1 upgrade-lock guard (enforces .gen + .gen.bak parity, Q115:A)
+        File parentDir = (genFile != null && genFile.getParentFile() != null) ? genFile.getParentFile() : saveDir;
+        return readAndEnforceGenerationFloor(parentDir, slot, key);
     }
 
-    private void writeMonotonicGeneration(File genFile, long generation) {
-        File tmpGen = new File(saveDir, genFile.getName() + ".tmp");
-        try (FileOutputStream fos = new FileOutputStream(tmpGen, false)) {
-            ByteBuffer bb = ByteBuffer.allocate(8);
-            bb.putLong(generation);
-            fos.write(bb.array());
-            fos.flush();
-            fos.getFD().sync();
-        } catch (IOException ignored) {
-            return;
-        }
-        //noinspection ResultOfMethodCallIgnored
-        tmpGen.renameTo(genFile);
+    private boolean writeMonotonicGeneration(String slot, File genFile, long generation, SecretKey key) {
+        File parentDir = (genFile != null && genFile.getParentFile() != null) ? genFile.getParentFile() : saveDir;
+        return writeAuthenticatedGenerationFloor(parentDir, slot, generation, key);
     }
 
     private DecryptedBlob tryDecryptFile(String slot, File file, long minAcceptedGeneration) {

@@ -23,11 +23,13 @@ static_assert(sizeof(HlodInstanceGpu) == 48U, "HlodInstanceGpu must stay tightly
 
 struct ArenaSlotState {
     bool occupied{false};
+    bool retired{false};
     uint64_t cellKey{0ULL};
     world::CellCoord coord{};
     uint32_t vertexCount{0U};
     uint32_t indexCount{0U};
     uint64_t lastUsedFrame{0ULL};
+    uint64_t retiredAtFrame{0ULL};
 };
 
 struct ArenaUploadJob {
@@ -40,12 +42,13 @@ struct ArenaUploadJob {
     uint64_t indexByteOffset{0ULL};
 };
 
-// Pure host-testable 9-Slot Pre-Allocated GPU Geometry Arena Planner (Q63:A)
+// Pure host-testable 9-Slot Pre-Allocated GPU Geometry Arena Planner (Q63:A, Phase 16 Q130:A)
 // Guarantees zero dynamic vkAllocateMemory during gameplay, bounded 1-cell/frame staging DMA,
-// strict per-slot vertex/index budget enforcement, and deterministic LRU slot eviction.
+// strict per-slot vertex/index budget enforcement, and kFramesInFlight=2 retirement quarantine.
 class GeometryArenaPlanner {
 public:
     static constexpr uint32_t kSlotCount = 9U; // 3x3 active streaming window
+    static constexpr uint64_t kQuarantineFrames = 2ULL; // Matches kFramesInFlight=2 to block in-flight DMA overwrite
     static constexpr uint32_t kMaxVerticesPerSlot = world::WorldStreamer::kMaxVerticesPerCell;
     static constexpr uint32_t kMaxIndicesPerSlot = world::WorldStreamer::kMaxIndicesPerCell;
     static constexpr uint32_t kMaxHlodInstances = 25U;
@@ -62,7 +65,7 @@ public:
     void reset() noexcept;
 
     // Synchronizes resident slots with WorldStreamer active cells, returning up to maxUploadsPerFrame
-    // DMA upload jobs for newly-streamed cells (zero allocations, zero duplicate uploads).
+    // DMA upload jobs for newly-streamed cells (zero allocations, zero duplicate uploads, zero in-flight reuse).
     std::vector<ArenaUploadJob> syncWithStreamer(const world::WorldStreamer& streamer,
                                                  uint64_t frameTick,
                                                  uint32_t maxUploadsPerFrame = 1U);
@@ -73,6 +76,7 @@ public:
 
     [[nodiscard]] const std::array<ArenaSlotState, kSlotCount>& slots() const noexcept { return slots_; }
     [[nodiscard]] uint32_t occupiedSlotCount() const noexcept;
+    [[nodiscard]] uint32_t quarantinedSlotCount() const noexcept;
     [[nodiscard]] uint32_t pendingUploadCount() const noexcept { return pendingUploads_; }
     [[nodiscard]] uint64_t totalUploads() const noexcept { return totalUploads_; }
     [[nodiscard]] uint64_t totalEvictions() const noexcept { return totalEvictions_; }
@@ -164,6 +168,8 @@ private:
     bool buildHlodUnitSkylineMesh(VkPhysicalDevice physDevice, VkDevice device);
 
     GeometryArenaPlanner planner_{};
+    core::MemoryBudgetManager* budgetRef_{nullptr};
+    core::GpuBudgetTracker budgetTracker_{};
     ArenaBuffer vertexArena_{};
     ArenaBuffer indexArena_{};
     std::array<ArenaBuffer, kFramesInFlight> stagingRing_{};

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -32,7 +33,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
                                      const world::WorldStreamer& worldStreamer,
                                      const gameplay::ScannerRenderState& scannerState,
                                      core::FrameTelemetry& telemetry,
-                                     uint64_t usedRamBytes) {
+                                     uint64_t usedRamBytes,
+                                     float lightningFlashIntensity) {
     if (!initialized_ || deviceLost_) return false;
     // Android 17 App Bubbles / PiP minimized surface guard: skip frame cleanly without erroring (Q82:A)
     if (surfaceMinimized_ || swapchain_ == VK_NULL_HANDLE ||
@@ -162,6 +164,12 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     csmUbo.shadowSettings[3] = 0.65f;
     std::memcpy(csmUniformBuffers_[currentFrame_].mapped, &csmUbo, sizeof(csmUbo));
 
+    const float safeLightningFlash = (std::isfinite(lightningFlashIntensity) &&
+                                      thermalState.tier != core::ThermalTier::Severe)
+                                         ? std::clamp(lightningFlashIntensity, 0.0f, 1.0f)
+                                         : 0.0f;
+    const uint32_t lightningFlashBits = std::bit_cast<uint32_t>(safeLightningFlash);
+
     FrameUniformBufferGpu ubo{};
     std::memcpy(ubo.viewProj, vp.m.data(), sizeof(ubo.viewProj));
     std::memcpy(ubo.invViewProj, invVp.m.data(), sizeof(ubo.invViewProj));
@@ -184,6 +192,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ubo.activeLightCount = activeDynamicLightCount_;
     ubo.qualityFlags = static_cast<uint32_t>(thermalState.tier) | 0x100U;
     ubo.frameIndex = totalFrameCounter_;
+    ubo.lightningFlashBits = lightningFlashBits;
     std::memcpy(frameUniformBuffers_[currentFrame_].mapped, &ubo, sizeof(ubo));
 
     auto* instDst = static_cast<world::DynamicInstanceGpu*>(dynamicInstanceBuffers_[currentFrame_].mapped);
@@ -210,7 +219,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     SkyLutUniformsGpu skyU{};
     skyU.sunDirTurbidity[0] = sunDir.x; skyU.sunDirTurbidity[1] = sunDir.y;
     skyU.sunDirTurbidity[2] = sunDir.z; skyU.sunDirTurbidity[3] = 2.2f + rainWetness * 2.5f;
-    skyU.weatherParams[0] = rainWetness; skyU.weatherParams[1] = fogDensity; skyU.weatherParams[2] = elapsedSeconds;
+    skyU.weatherParams[0] = rainWetness; skyU.weatherParams[1] = fogDensity;
+    skyU.weatherParams[2] = elapsedSeconds; skyU.weatherParams[3] = safeLightningFlash;
     skyU.lutSize[0] = skyLutTex_.extent.width; skyU.lutSize[1] = skyLutTex_.extent.height;
     std::memcpy(compBase + 1U * kComputeSlotStride, &skyU, sizeof(skyU));
 
@@ -235,23 +245,37 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     gtaoU.sunDirViewAndContact[3] = contactShadowStrength;
     std::memcpy(compBase + 2U * kComputeSlotStride, &gtaoU, sizeof(gtaoU));
 
-    // Gate 4-CSM volumetric god-rays to Nominal/Light thermal tiers; auto-skip under Moderate/Severe (Q78:A)
+    // Preserve previous-frame camera direction early so Temporal Froxel & Hi-Z guards share clean orientation (Q91:A, Q97:A)
+    const math::Vec3 cleanCamFwd = math::normalize(cameraForward);
+    const bool enableTemporalFroxel = shouldEnableTemporalFroxelHistory({
+        prevFroxelValid_,
+        prevFroxelCameraPos_, cameraPos,
+        prevFroxelCameraForward_, cleanCamFwd,
+        prevFroxelFogMaxDist_, fogMaxDist
+    });
+
+    // Gate 4-CSM volumetric god-rays to Nominal/Light thermal tiers; auto-skip under Moderate/Severe (Q78:A, Q97:A)
     const bool enableShadowedGodRays =
         rgSchedule.enableCsm &&
         (thermalState.tier == core::ThermalTier::Nominal || thermalState.tier == core::ThermalTier::Light);
     FroxelUniformsGpu froxU{};
     std::memcpy(froxU.invViewProj, invVp.m.data(), 64U);
+    std::memcpy(froxU.prevViewProj, prevFroxelViewProj_.m.data(), 64U);
     froxU.cameraPosNear[0] = cameraPos.x; froxU.cameraPosNear[1] = cameraPos.y;
     froxU.cameraPosNear[2] = cameraPos.z; froxU.cameraPosNear[3] = 0.25f;
     froxU.sunDirDensity[0] = sunDir.x; froxU.sunDirDensity[1] = sunDir.y;
     froxU.sunDirDensity[2] = sunDir.z; froxU.sunDirDensity[3] = std::max(fogDensity, 0.002f);
     froxU.weatherParams[0] = rainWetness; froxU.weatherParams[1] = 0.03f;
     froxU.weatherParams[2] = fogMaxDist; froxU.weatherParams[3] = 0.62f;
-    froxU.gridDimsLights[0] = froxelFogTex_.extent.width; froxU.gridDimsLights[1] = froxelFogTex_.extent.height;
-    froxU.gridDimsLights[2] = froxelFogTex_.extent.depth; froxU.gridDimsLights[3] = activeDynamicLightCount_;
+    froxU.temporalParams[0] = enableTemporalFroxel ? 0.18f : 1.0f;
+    froxU.temporalParams[1] = 0.25f;
+    froxU.temporalParams[2] = std::max(prevFroxelFogMaxDist_, 40.0f);
+    froxU.temporalParams[3] = enableTemporalFroxel ? 1.0f : 0.0f;
+    froxU.gridDimsLights[0] = froxelFogA_.extent.width; froxU.gridDimsLights[1] = froxelFogA_.extent.height;
+    froxU.gridDimsLights[2] = froxelFogA_.extent.depth; froxU.gridDimsLights[3] = activeDynamicLightCount_;
     froxU.shadowFlags[0] = enableShadowedGodRays ? 1U : 0U;
     froxU.shadowFlags[1] = totalFrameCounter_;
-    froxU.shadowFlags[2] = 0U;
+    froxU.shadowFlags[2] = lightningFlashBits;
     froxU.shadowFlags[3] = 0U;
     std::memcpy(compBase + 3U * kComputeSlotStride, &froxU, sizeof(froxU));
 
@@ -264,7 +288,27 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ssrU.resRoughness[2] = 0.36f; ssrU.resRoughness[3] = 0.045f;
     std::memcpy(ssrU.drsFullUvBounds, drsFullBounds.data(), sizeof(ssrU.drsFullUvBounds));
     std::memcpy(ssrU.drsHalfUvBounds, drsHalfBounds.data(), sizeof(ssrU.drsHalfUvBounds));
+    ssrU.hizParams[0] = static_cast<float>(hiZMipCount_ > 0U ? (hiZMipCount_ - 1U) : 0U);
+    ssrU.hizParams[1] = static_cast<float>(halfW);
+    ssrU.hizParams[2] = static_cast<float>(halfH);
+    ssrU.hizParams[3] = 48.0f;
+    ssrU.stepParams[0] = std::clamp(rgSchedule.ssrMaxSteps, kMinHiZSsrSteps, kMaxHiZSsrSteps);
     std::memcpy(compBase + 4U * kComputeSlotStride, &ssrU, sizeof(ssrU));
+
+    // Phase 15 (Q122:A): Unified temporal upscaler reset guard (post-resize, SGSR2<->TAAU switch, >8m teleport, snap)
+    const bool resetUpscaleHistory = shouldResetTemporalUpscaleHistory({
+        prevUpscaleHistoryValid_,
+        prevUsedSgsr2_,
+        rgSchedule.useSgsr2Upscaler,
+        prevDisplayWidth_,
+        prevDisplayHeight_,
+        w,
+        h,
+        prevCameraPos_,
+        cameraPos,
+        prevCameraForward_,
+        cleanCamFwd
+    });
 
     Sgsr2UniformsGpu sgsrU{};
     sgsrU.renderSize[0] = renderW; sgsrU.renderSize[1] = renderH;
@@ -275,8 +319,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     std::memcpy(sgsrU.clipToPrevClip, clipToPrevClip.m.data(), 64U);
     sgsrU.preExposure = 1.0f; sgsrU.cameraFovAngleHor = 70.0f * math::kDegToRad * logicalAspect;
     sgsrU.cameraNear = 0.12f; sgsrU.minLerpContribution = 0.08f;
-    sgsrU.sameCameraFrmNum = (totalFrameCounter_ == 0U) ? 0U : 1U;
-    sgsrU.reset = (totalFrameCounter_ == 0U) ? 1U : 0U;
+    sgsrU.sameCameraFrmNum = resetUpscaleHistory ? 0U : 1U;
+    sgsrU.reset = resetUpscaleHistory ? 1U : 0U;
     std::memcpy(compBase + 5U * kComputeSlotStride, &sgsrU, sizeof(sgsrU));
 
     TaauUniformsGpu taauU{};
@@ -285,12 +329,11 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     taauU.invRenderSize[0] = 1.0f / static_cast<float>(renderW); taauU.invRenderSize[1] = 1.0f / static_cast<float>(renderH);
     taauU.invDisplaySize[0] = 1.0f / static_cast<float>(w); taauU.invDisplaySize[1] = 1.0f / static_cast<float>(h);
     taauU.blendAlpha = 0.12f; taauU.varianceGamma = 1.25f;
-    taauU.resetHistory = (totalFrameCounter_ == 0U) ? 1U : 0U;
+    taauU.resetHistory = resetUpscaleHistory ? 1U : 0U;
     std::memcpy(compBase + 6U * kComputeSlotStride, &taauU, sizeof(taauU));
 
     // Preserve previous-frame viewProj & camera motion before overwriting prevViewProj_ (Q91:A, Q93:A)
     const math::Mat4 savedPrevViewProj = prevViewProj_;
-    const math::Vec3 cleanCamFwd = math::normalize(cameraForward);
     const float cameraSpeedMps = (totalFrameCounter_ == 0U)
         ? 0.0f
         : (math::length(cameraPos - prevCameraPos_) / frameDt);
@@ -416,8 +459,9 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ++drawCalls;
     }
 
-    // Always populate Sky LUT on frame 0 (or every 2nd frame) so deferred_lighting & RT always sample valid layout (Q71:A)
-    if (totalFrameCounter_ == 0U || (rgSchedule.enableSkyLut && (totalFrameCounter_ % 2U) == 0U)) {
+    // Always populate Sky LUT on frame 0, every 2nd frame, or immediately on storm lightning flash frames (Q71:A, Q108:A)
+    const bool forceLightningSkyUpdate = (safeLightningFlash > 0.01f);
+    if (totalFrameCounter_ == 0U || (rgSchedule.enableSkyLut && ((totalFrameCounter_ % 2U) == 0U || forceLightningSkyUpdate))) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SkyViewLut", 0.3f, 0.6f, 0.95f);
         const VkAccessFlags prevReadAccess = (skyLutTex_.currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
             ? 0U : VK_ACCESS_SHADER_READ_BIT;
@@ -435,7 +479,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ++drawCalls;
     }
 
-    // [Stage 2] 4-Cascade Stabilized Directional Shadow Maps (Hero Slice + 3x3 Arena + Dynamic Vehicles/Skinned Crowd C0-1, Q85:A)
+    // [Stage 2] 4-Cascade Stabilized Directional Shadow Maps (Hero Slice + GLB Beacon + 3x3 Arena + Dynamic Vehicles/Skinned Crowd C0-1, Q85:A, Q99:A)
     if (rgSchedule.enableCsm || totalFrameCounter_ == 0U) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Shadow_4CascadeCSM_WithDynamic", 0.9f, 0.65f, 0.2f);
         VkClearValue csmClear{};
@@ -452,6 +496,12 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
             vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, cityIndexCount_, 1U, 0U, 0, 0U);
             ++drawCalls;
+            if (beaconIndexCount_ > 0U && beaconVertexBuffer_.buffer != VK_NULL_HANDLE) {
+                vkCmdBindVertexBuffers(cmd, 0U, 1U, &beaconVertexBuffer_.buffer, &vbOffset);
+                vkCmdBindIndexBuffer(cmd, beaconIndexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd, beaconIndexCount_, 1U, 0U, 0, 0U);
+                ++drawCalls;
+            }
             geometryArena_.recordDrawStreamedCells(cmd, drawCalls);
 
             // Dynamic vehicle & 16-bone GPU-skinned pedestrian shadow casters in Cascades 0..1 (0..45m, thermal-gated, Q85:A)
@@ -483,8 +533,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         }
     }
 
-    // [Stage 3] On-Chip TBDR G-Buffer + GPU-Culled 3x3 Arena + 1-Draw HLOD Skyline + Skinned Crowd + Deferred PBR
-    // Shrinks TBDR renderArea/viewport/scissor to active DRS sub-rect [renderW x renderH] with zero image reallocation (Q84:A)
+    // [Stage 3] On-Chip TBDR G-Buffer + Live GLB Beacon + GPU-Culled 3x3 Arena + 1-Draw HLOD Skyline + Skinned Crowd + Deferred PBR
+    // Shrinks TBDR renderArea/viewport/scissor to active DRS sub-rect [renderW x renderH] with zero image reallocation (Q84:A, Q99:A)
     const VkExtent2D renderExtent{renderW, renderH};
     VkViewport renderViewport{0.0f, 0.0f, static_cast<float>(renderW), static_cast<float>(renderH), 0.0f, 1.0f};
     VkRect2D renderScissor{{0, 0}, renderExtent};
@@ -497,6 +547,14 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         vkCmdBindIndexBuffer(cmd, indexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, cityIndexCount_, 1U, 0U, 0, 0U);
         ++drawCalls;
+
+        // Live GPU-uploaded SHA-256-verified GLB Harbor Landmark Beacon (models/ryokuen_beacon.glb, Q99:A)
+        if (beaconIndexCount_ > 0U && beaconVertexBuffer_.buffer != VK_NULL_HANDLE) {
+            vkCmdBindVertexBuffers(cmd, 0U, 1U, &beaconVertexBuffer_.buffer, &vbOffset);
+            vkCmdBindIndexBuffer(cmd, beaconIndexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, beaconIndexCount_, 1U, 0U, 0, 0U);
+            ++drawCalls;
+        }
 
         // 3x3 Streamed 5-District Cells via GPU-driven vkCmdDrawIndexedIndirectCount (or safe CPU fallback, Q73:A)
         if (useGpuIndirectArena) {
@@ -748,19 +806,41 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     }
 
     const uint32_t fogDiv = std::max(rgSchedule.froxelUpdateDivisor, 1U);
-    if ((rgSchedule.enableVolumetricFog && (totalFrameCounter_ % fogDiv) == 0U) || totalFrameCounter_ == 0U) {
-        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_3D_FroxelFog_CsmGodRays", 0.55f, 0.7f, 0.9f);
-        const VkAccessFlags prevFogRead = (froxelFogTex_.currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0U : VK_ACCESS_SHADER_READ_BIT;
-        transitionImage(cmd, froxelFogTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, prevFogRead, VK_ACCESS_SHADER_WRITE_BIT);
-        VkDescriptorSet froxSet = (currentFrame_ == 0U) ? froxelFogPipe_.descSet : froxelFogAltDescSet_;
+    if ((rgSchedule.enableVolumetricFog && ((totalFrameCounter_ % fogDiv) == 0U || safeLightningFlash > 0.05f)) ||
+        totalFrameCounter_ == 0U || !prevFroxelValid_) {
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_3D_FroxelFog_TemporalReproj", 0.55f, 0.7f, 0.9f);
+        const uint32_t dstFroxIdx = prevFroxelValid_ ? (1U - activeFroxelIdx_) : 0U;
+        const uint32_t prevFroxIdx = 1U - dstFroxIdx;
+        GpuImageResource& prevFrox = (prevFroxIdx == 0U) ? froxelFogA_ : froxelFogB_;
+        GpuImageResource& dstFrox = (dstFroxIdx == 0U) ? froxelFogA_ : froxelFogB_;
+        if (prevFrox.currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            transitionImage(cmd, prevFrox, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0U, VK_ACCESS_SHADER_READ_BIT, true);
+        }
+        const VkAccessFlags prevDstRead = (dstFrox.currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0U : VK_ACCESS_SHADER_READ_BIT;
+        transitionImage(cmd, dstFrox, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, prevDstRead, VK_ACCESS_SHADER_WRITE_BIT, true);
+        const uint32_t froxSlotIdx = computeDescriptorPingPongIndex(currentFrame_, dstFroxIdx == 1U, kFramesInFlight);
+        VkDescriptorSet froxSet = (froxSlotIdx == 0U) ? froxelFogPipe_.descSet : froxelFogExtraDescSets_[froxSlotIdx - 1U];
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, froxelFogPipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, froxelFogPipe_.pipelineLayout, 0U, 1U, &froxSet, 0U, nullptr);
-        vkCmdDispatch(cmd, divUp(froxelFogTex_.extent.width, 8U), divUp(froxelFogTex_.extent.height, 8U), 1U);
-        transitionImage(cmd, froxelFogTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        vkCmdDispatch(cmd, divUp(dstFrox.extent.width, 8U), divUp(dstFrox.extent.height, 8U), 1U);
+        transitionImage(cmd, dstFrox, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        activeFroxelIdx_ = dstFroxIdx;
+        prevFroxelViewProj_ = vp;
+        prevFroxelCameraPos_ = cameraPos;
+        prevFroxelCameraForward_ = cleanCamFwd;
+        prevFroxelFogMaxDist_ = fogMaxDist;
+        prevFroxelValid_ = true;
         ++drawCalls;
     }
 
-    // [Stage 5] DRS Half-Res Stochastic SSR + Optional Live Double-Buffered RT + 3x3 Joint-Bilateral Denoiser (Q90:A)
+    // [Stage 5] DRS Half-Res Stochastic SSR + Optional Live Double-Buffered RT + Temporal Variance-Clipped Denoiser (Q90:A, Q96:A)
     if (rgSchedule.enableSsr || totalFrameCounter_ == 0U) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_StochasticSSR", 0.3f, 0.85f, 0.95f);
         transitionImage(cmd, ssrOutTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
@@ -773,19 +853,36 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     }
 
     if (useLiveRayQuery) {
-        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SelectiveRayQuery_ArenaBLAS_Surfel", 0.95f, 0.35f, 0.85f);
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SelectiveRayQuery_ArenaBLAS_GGX_SkyVis", 0.95f, 0.35f, 0.85f);
         transitionImage(cmd, rtReflectionTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
+        const bool enableSkyVisBounce = shouldEnableRtSkyVisibilityBounce(thermalState.tier, true);
         rayQueryCtx_.recordBuildTlasAndDispatch(cmd, currentFrame_, invVp, cameraPos, sunDir, sunColor, rainWetness,
                                                 activeDynamicLightCount_, halfRenderW, halfRenderH,
                                                 drsFullBounds, drsHalfBounds, totalFrameCounter_,
-                                                true, dynamicScene, geometryArena_.slots());
+                                                true, enableSkyVisBounce, dynamicScene, geometryArena_.slots());
         transitionImage(cmd, rtReflectionTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
     }
 
     if (rgSchedule.enableSsr || totalFrameCounter_ == 0U) {
-        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_JointBilateral_ReflDenoise", 0.35f, 0.9f, 0.85f);
-        transitionImage(cmd, denoisedReflTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_Temporal_ReflDenoise", 0.35f, 0.9f, 0.85f);
+        GpuImageResource& prevReflHist = pingPongB ? reflHistoryA_ : reflHistoryB_;
+        GpuImageResource& currReflHist = pingPongB ? reflHistoryB_ : reflHistoryA_;
+        if (prevReflHist.currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            transitionImage(cmd, prevReflHist, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0U, VK_ACCESS_SHADER_READ_BIT, true);
+        }
+        const VkAccessFlags prevCurrReflRead = (currReflHist.currentLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0U : VK_ACCESS_SHADER_READ_BIT;
+        transitionImage(cmd, currReflHist, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        prevCurrReflRead, VK_ACCESS_SHADER_WRITE_BIT, true);
+        transitionImage(cmd, denoisedReflTex_, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
+
+        const uint32_t resetReflHist = (!enablePrevHiZOcclusion || !prevReflHistoryValid_) ? 1U : 0U;
         ReflDenoisePushGpu rdp{
             halfRenderW, halfRenderH,
             1.0f / static_cast<float>(halfRenderW), 1.0f / static_cast<float>(halfRenderH),
@@ -793,15 +890,27 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
             {drs.fullUvScaleX, drs.fullUvScaleY},
             {drs.fullUvMaxX, drs.fullUvMaxY},
             {drs.halfUvScaleX, drs.halfUvScaleY},
-            {drs.halfUvMaxX, drs.halfUvMaxY}
+            {drs.halfUvMaxX, drs.halfUvMaxY},
+            {prevDrsHalfUvBounds_[0], prevDrsHalfUvBounds_[1]},
+            {prevDrsHalfUvBounds_[2], prevDrsHalfUvBounds_[3]},
+            0.14f, 1.35f, resetReflHist, 0.0f
         };
-        VkDescriptorSet denoiseSet = useLiveRayQuery ? reflDenoiseRtDescSet_ : reflDenoisePipe_.descSet;
+        const uint32_t reflSlotIdx = computeDescriptorPingPongIndex(useLiveRayQuery ? 1U : 0U, pingPongB, 2U);
+        VkDescriptorSet denoiseSet = (reflSlotIdx == 0U) ? reflDenoisePipe_.descSet : reflDenoiseExtraDescSets_[reflSlotIdx - 1U];
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reflDenoisePipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reflDenoisePipe_.pipelineLayout, 0U, 1U, &denoiseSet, 0U, nullptr);
         vkCmdPushConstants(cmd, reflDenoisePipe_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(rdp), &rdp);
         vkCmdDispatch(cmd, divUp(halfRenderW, 8U), divUp(halfRenderH, 8U), 1U);
-        transitionImage(cmd, denoisedReflTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        transitionImage(cmd, denoisedReflTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        transitionImage(cmd, currReflHist, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        prevReflHistoryValid_ = true;
         ++drawCalls;
+    } else {
+        prevReflHistoryValid_ = false;
     }
 
     // [Stage 6] Temporal Upscaling: Qualcomm SGSR 2.0 OR TAAU Fallback — BOTH write unified upscaledColor_ (Q90:A)
@@ -927,7 +1036,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         transitionImage(cmd, bloomUpTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, true);
     }
 
-    // [Stage 8] Final Swapchain Post-Process Composite + Context DoF & Rain Lens Optics + Visor Scanner (Q90:A, Q92:A, Q93:A)
+    // [Stage 8] Final Swapchain Post-Process Composite + Context DoF & Rain Lens Optics + Visor Scanner (Q90:A, Q92:A, Q93:A, Q97:A)
     {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Graphics_PostAgxHdr_HorizonScanner", 0.95f, 0.35f, 0.35f);
         VkRenderPassBeginInfo postRpbi{
@@ -938,7 +1047,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         vkCmdSetViewport(cmd, 0U, 1U, &displayViewport);
         vkCmdSetScissor(cmd, 0U, 1U, &displayScissor);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout_, 0U, 1U, &postDescSet_, 0U, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout_, 0U, 1U, &postDescSets_[activeFroxelIdx_], 0U, nullptr);
 
         // Project nearest undecrypted civic relay node into pre-rotated clip/UV space for visor reticle
         float targetU = -1.0f;
@@ -996,14 +1105,18 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     }
     vkEndCommandBuffer(cmd);
 
+    if (imageIndex >= renderFinishedSems_.size() || renderFinishedSems_[imageIndex] == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkSemaphore presentWaitSem = renderFinishedSems_[imageIndex];
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1U, &imageAvailableSems_[currentFrame_], &waitStage, 1U, &cmd, 1U, &renderFinishedSems_[currentFrame_]};
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1U, &imageAvailableSems_[currentFrame_], &waitStage, 1U, &cmd, 1U, &presentWaitSem};
     if (vkQueueSubmit(graphicsQueue_, 1U, &si, inFlightFences_[currentFrame_]) == VK_ERROR_DEVICE_LOST) {
         deviceLost_ = true;
         return false;
     }
 
-    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1U, &renderFinishedSems_[currentFrame_], 1U, &swapchain_, &imageIndex, nullptr};
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1U, &presentWaitSem, 1U, &swapchain_, &imageIndex, nullptr};
     VkResult presRes = vkQueuePresentKHR(graphicsQueue_, &pi);
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR) {
         ++consecutiveOutOfDateCount_;
@@ -1020,7 +1133,11 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     prevDrsRenderHeight_ = renderH;
     prevDrsHalfRenderWidth_ = halfRenderW;
     prevDrsHalfRenderHeight_ = halfRenderH;
+    prevDisplayWidth_ = w;
+    prevDisplayHeight_ = h;
+    prevUsedSgsr2_ = rgSchedule.useSgsr2Upscaler;
     prevHiZValid_ = true;
+    prevUpscaleHistoryValid_ = true;
 
     currentFrame_ = (currentFrame_ + 1U) % kFramesInFlight;
     ++totalFrameCounter_;

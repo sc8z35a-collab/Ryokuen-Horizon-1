@@ -78,6 +78,15 @@ void main() {
         emissive = vec3(1.0, 0.16, 0.12) * beacon * (0.4 + 0.6 * pulse) * step(35.0, inTintHeight.w) * 4.0;
     }
 
+    // Phase 10 (Q98:A): Distance- & altitude-aware horizon aerial perspective continuity into sky_lut.comp
+    float camDist = length(inWorldPos - uFrame.cameraPosTime.xyz);
+    float distT = clamp((camDist - 140.0) / 420.0, 0.0, 1.0);
+    float baseMist = 1.0 - clamp(inWorldPos.y / 32.0, 0.0, 1.0);
+    float horizonFade = clamp(distT * (0.45 + 0.35 * baseMist + 0.20 * rainWetness), 0.0, 0.85);
+    mediump vec3 mistAlbedo = mix(vec3(0.10, 0.14, 0.22), vec3(0.32, 0.38, 0.46), 1.0 - nightFactor);
+    baseAlbedo = mix(baseAlbedo, mistAlbedo, horizonFade * 0.65);
+    emissive *= mix(1.0, 0.42, horizonFade);
+
     vec2 currNdc = inCurrClipPos.xy / max(inCurrClipPos.w, 1e-5);
     vec2 prevNdc = inPrevClipPos.xy / max(inPrevClipPos.w, 1e-5);
     vec2 velocityUv = (currNdc - prevNdc) * 0.5;

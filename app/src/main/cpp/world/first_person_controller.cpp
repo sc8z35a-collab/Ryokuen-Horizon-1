@@ -72,12 +72,31 @@ void FirstPersonController::update(float dtSeconds, const PlayerInputState& inpu
         position_ = candidate;
     }
 
-    // Smooth crouch/vehicle eye height & natural head-bob while walking
+    // Smooth crouch/vehicle eye height & natural head-bob + wet-asphalt footstep cadence (Q109:A)
     const float desiredHeight = inVehicle_ ? 1.24f : (input.crouch ? 1.08f : 1.72f);
     eyeHeight_ += (desiredHeight - eyeHeight_) * std::min(dt * 10.0f, 1.0f);
 
+    footstepTriggered_ = false;
+    footstepIntensity_ = 0.0f;
     if (!inVehicle_ && moveMag > 0.1f) {
-        walkBobPhase_ += dt * (input.sprint ? 11.5f : 7.5f);
+        const float prevPhase = walkBobPhase_;
+        const float cadenceRate = input.crouch ? 5.2f : (input.sprint ? 11.5f : 7.5f);
+        float nextPhase = prevPhase + dt * cadenceRate;
+        const int prevStride = static_cast<int>(std::floor(prevPhase / math::kPi));
+        const int nextStride = static_cast<int>(std::floor(nextPhase / math::kPi));
+        if (nextStride > prevStride) {
+            footstepTriggered_ = true;
+            footstepRightFoot_ = !footstepRightFoot_;
+            footstepIntensity_ = input.crouch ? 0.35f : (input.sprint ? 1.0f : 0.65f);
+        }
+        const float twoPi = 2.0f * math::kPi;
+        if (nextPhase >= twoPi) {
+            nextPhase = std::fmod(nextPhase, twoPi);
+            if (nextPhase < 1e-4f) {
+                nextPhase = 1e-4f;
+            }
+        }
+        walkBobPhase_ = nextPhase;
     } else {
         walkBobPhase_ = 0.0f;
     }
@@ -165,7 +184,7 @@ math::Mat4 FirstPersonController::viewMatrix() const noexcept {
 }
 
 void FirstPersonController::restoreState(const math::Vec3& footPos, float yawRad, float pitchRad,
-                                         float timeOfDay, float rainWetness) noexcept {
+                                         float timeOfDay, float rainWetness, bool inVehicle) noexcept {
     constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
     position_ = {
         std::clamp(sanitizeFinite(footPos.x, 0.0f), -kBound, kBound),
@@ -177,6 +196,8 @@ void FirstPersonController::restoreState(const math::Vec3& footPos, float yawRad
     const float cleanTime = sanitizeFinite(timeOfDay, 20.5f);
     weather_.timeOfDayHours = std::fmod(std::fmod(cleanTime, 24.0f) + 24.0f, 24.0f);
     weather_.rainWetness = std::clamp(sanitizeFinite(rainWetness, 0.82f), 0.0f, 1.0f);
+    inVehicle_ = inVehicle;
+    prevToggleVehicle_ = false;
 }
 
 void FirstPersonController::syncPositionToVehicle(const math::Vec3& vehiclePos, float vehicleYawRad) noexcept {

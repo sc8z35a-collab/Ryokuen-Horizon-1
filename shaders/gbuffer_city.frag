@@ -16,6 +16,9 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     uint pad0;
 } uFrame;
 
+// Live GPU-uploaded 3-mip KTX2 ASTC 4x4 UNORM (or RGBA8 fallback) wet-asphalt detail texture (Phase 10 / Q99:A)
+layout(set = 0, binding = 7) uniform sampler2D uAsphaltDetailTex;
+
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inUv;
@@ -247,15 +250,25 @@ void main() {
     // -----------------------------------------------------------------
     else if (shadingModel == 3) {
         vec2 p = inWorldPos.xz;
+        vec3 astcSample = texture(uAsphaltDetailTex, p * 0.22).rgb;
+        float astcLuma = clamp(dot(astcSample, vec3(0.299, 0.587, 0.114)) * 5.2, 0.72, 1.24);
         float aggregate = valueNoise(p * 18.0);
         float wear = fbm(p * 0.14);
-        albedo *= mix(0.86, 1.12, aggregate) * mix(0.82, 1.06, wear);
+        albedo *= mix(0.86, 1.12, aggregate) * mix(0.82, 1.06, wear) * mix(1.0, astcLuma, 0.55);
+        albedo = mix(albedo, astcSample * 1.15, 0.18);
 
         float nx = valueNoise(p * 16.0 + vec2(0.15, 0.0)) - valueNoise(p * 16.0 - vec2(0.15, 0.0));
         float nz = valueNoise(p * 16.0 + vec2(0.0, 0.15)) - valueNoise(p * 16.0 - vec2(0.0, 0.15));
 
+        // Phase 13 (Q112:A): Concrete highway underpass dry-shelter mask matching rain occlusion & acoustic zone
+        float underpassDry = (inWorldPos.y < 10.5)
+            ? (1.0 - smoothstep(8.2, 10.2, abs(inWorldPos.z + 55.0)))
+            : 0.0;
+        float surfaceWetness = rainWetness * (1.0 - underpassDry * 0.92);
+
         float puddleHeight = fbm(p * 0.09 + vec2(4.2, -2.7));
-        float puddleMask = smoothstep(0.62 - 0.32 * rainWetness, 0.72 - 0.25 * rainWetness, puddleHeight) * rainWetness;
+        float puddleMask = smoothstep(0.62 - 0.32 * surfaceWetness, 0.72 - 0.25 * surfaceWetness, puddleHeight)
+                           * surfaceWetness * (1.0 - underpassDry);
 
         // Phase 5 Urban Street Micro-Details: lane markings, zebra crosswalks & cast-iron manhole covers (Q64:A)
         vec2 roadLocal = mod(p + vec2(150.0), vec2(300.0)) - vec2(150.0);
@@ -282,10 +295,10 @@ void main() {
             float ridge = 0.5 + 0.5 * sin(manholeDist * 42.0);
             albedo = mix(albedo, vec3(0.14, 0.15, 0.17) * (0.8 + 0.25 * ridge), manholeMask);
             metallic = mix(metallic, 0.80, manholeMask);
-            roughness = mix(roughness, mix(0.34, 0.16, rainWetness), manholeMask);
+            roughness = mix(roughness, mix(0.34, 0.16, surfaceWetness), manholeMask);
         }
 
-        float dampFactor = mix(1.0, 0.52, rainWetness * 0.75);
+        float dampFactor = mix(1.0, 0.52, surfaceWetness * 0.75);
         albedo *= mix(dampFactor, 0.36, puddleMask);
 
         float audioRainBoost = 1.0 + clamp(uFrame.audioReactiveParams.x, 0.0, 1.0) * 0.65;
@@ -294,14 +307,14 @@ void main() {
         vec2 rippleLocal = fract(p * (2.6 + audioRumble * 0.45)) - 0.5;
         float phase = fract(time * (1.35 + audioRainBoost * 0.25) + hash12(rippleCell));
         float dist = length(rippleLocal);
-        float ring = sin((dist - phase * 0.45) * 48.0) * exp(-dist * 8.0) * (1.0 - phase) * rainWetness * audioRainBoost;
-        vec2 rippleGrad = normalize(rippleLocal + vec2(1e-4)) * ring * (0.065 + audioRumble * 0.025) * puddleMask;
+        float ring = sin((dist - phase * 0.45) * 48.0) * exp(-dist * 8.0) * (1.0 - phase) * surfaceWetness * audioRainBoost;
+        vec2 rippleGrad = normalize(rippleLocal + vec2(1e-4)) * ring * (0.065 + audioRumble * 0.025) * puddleMask * (1.0 - underpassDry);
 
         vec3 perturbed = normalize(N + vec3(nx * 0.16 * (1.0 - puddleMask) + rippleGrad.x,
                                             0.0,
                                             nz * 0.16 * (1.0 - puddleMask) + rippleGrad.y));
         N = perturbed;
-        roughness = mix(mix(roughness, 0.26, rainWetness * 0.65), 0.04, puddleMask);
+        roughness = mix(mix(roughness, 0.26, surfaceWetness * 0.65), 0.04, puddleMask);
     }
 
     // Subtle lock-free audio-reactive neon micro-pulsation driven by engine/urban low-frequency energy

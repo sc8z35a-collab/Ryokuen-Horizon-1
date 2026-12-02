@@ -23,6 +23,12 @@ struct WheelTelemetry {
     bool grounded{true};
 };
 
+struct DynamicVehicleObstacle {
+    math::Vec3 position{};
+    math::Vec3 velocity{};
+    float radiusMeters{1.55f};
+};
+
 struct CockpitTelemetry {
     float speedKmh{0.0f};
     float engineRpm{850.0f};
@@ -30,6 +36,9 @@ struct CockpitTelemetry {
     float lateralG{0.0f};
     float surfaceGripMu{1.05f};
     bool absOrDriftActive{false};
+    float lastImpactSpeedMs{0.0f};
+    bool hitTrafficVehicle{false};
+    bool brakingActive{false}; // True when brake pedal or handbrake is active (Q117:A)
 };
 
 // Raycast 4-wheel suspension + simplified Pacejka Magic Formula tire model
@@ -43,7 +52,14 @@ public:
     void step(float dtSeconds,
               const VehicleInput& input,
               float rainWetness,
-              std::span<const AabbCollider> colliders) noexcept;
+              std::span<const AabbCollider> colliders,
+              std::span<const DynamicVehicleObstacle> trafficObstacles = {}) noexcept;
+
+    [[nodiscard]] static float computeImpactHapticIntensity01(float impactSpeedMs) noexcept;
+
+    [[nodiscard]] static math::Vec3 resolveSafeSpawnPosition(const math::Vec3& desiredPos,
+                                                               const math::Vec3& fallbackAnchor,
+                                                               std::span<const AabbCollider> colliders) noexcept;
 
     [[nodiscard]] math::Vec3 position() const noexcept { return position_; }
     [[nodiscard]] math::Vec3 velocity() const noexcept { return velocity_; }

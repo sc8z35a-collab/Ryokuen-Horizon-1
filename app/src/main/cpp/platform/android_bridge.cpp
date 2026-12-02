@@ -1,4 +1,5 @@
 #include "../audio/spatial_audio_engine.hpp"
+#include "../core/device_lost_recovery.hpp"
 #include "../core/ecs.hpp"
 #include "../core/memory_budget.hpp"
 #include "../core/render_graph_governor.hpp"
@@ -40,6 +41,7 @@ struct EngineInstance {
     std::unique_ptr<ryokuen::core::MemoryBudgetManager> memoryBudget;
     ryokuen::core::ThermalGovernor thermalGovernor{30U};
     ryokuen::core::RenderGraphGovernor rgGovernor{};
+    ryokuen::core::DeviceLostRecoveryController deviceLostRecovery{};
     ryokuen::core::FrameTelemetry telemetry{};
     ryokuen::ecs::Registry ecsRegistry{};
     ryokuen::world::CityMeshData cityData{};
@@ -51,6 +53,7 @@ struct EngineInstance {
     ryokuen::world::CrowdTrafficSimulation crowdAi{};
     ryokuen::gameplay::MissionDirector missionDirector{};
     ryokuen::audio::SpatialAudioEngine spatialAudio{};
+    ryokuen::graphics::StormLightningScheduler lightningScheduler{};
     ryokuen::world::PlayerInputState pendingInput{};
     ryokuen::graphics::VulkanTbdrRenderer renderer{};
 
@@ -70,6 +73,17 @@ struct EngineInstance {
     uint64_t saveGeneration{1ULL};
     uint32_t tamperRecoveryCount{0U};
     uint32_t lastVehicleGear{1U};
+    uint32_t thunderEventId{0U};
+    float latchedThunderGain{0.0f};
+    float latchedThunderPan{0.0f};
+    uint32_t impactEventId{0U};
+    float latchedImpactIntensity{0.0f};
+    uint32_t footstepEventId{0U};
+    float latchedFootstepIntensity{0.0f};
+    float latchedFootstepPan{0.0f};
+    uint32_t hornEventId{0U};
+    float latchedHornGain{0.0f};
+    float latchedHornPan{0.0f};
     float lastFrameCpuMs{16.6f};
     float smoothedFogDensity{0.0042f};
     float smoothedRainWetness{0.82f};
@@ -133,8 +147,10 @@ Java_com_ryokuen_horizon_MainActivity_nativeCreate(JNIEnv* env, jobject /*thiz*/
         }
     }
 
+    constexpr uint64_t kMinRamBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxRamBytes = 64ULL * 1024ULL * 1024ULL * 1024ULL;
     const uint64_t ramBytes = (totalDeviceRamBytes > 0)
-                                  ? static_cast<uint64_t>(totalDeviceRamBytes)
+                                  ? std::clamp(static_cast<uint64_t>(totalDeviceRamBytes), kMinRamBytes, kMaxRamBytes)
                                   : (12ULL * 1024ULL * 1024ULL * 1024ULL);
     engine->memoryBudget = std::make_unique<ryokuen::core::MemoryBudgetManager>(ramBytes);
     engine->thermalManager = AThermal_acquireManager();
@@ -213,6 +229,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeSetSurface(JNIEnv* env, jobject /*th
                                                 engine->cityData,
                                                 engine->dynamicRigs,
                                                 *engine->memoryBudget);
+    if (ok) {
+        engine->deviceLostRecovery.reset();
+    }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -236,18 +255,35 @@ Java_com_ryokuen_horizon_MainActivity_nativeSetInput(JNIEnv* /*env*/, jobject /*
                                                      jboolean advanceTimeFast) {
     auto* engine = fromHandle(handle);
     if (!engine) return;
+    // Phase 15 (Q125:A): Enforce C++ JNI trust-boundary finite/range sanitization
+    ryokuen::world::PlayerInputState rawIn{};
+    rawIn.moveForward = moveForward;
+    rawIn.moveRight = moveRight;
+    rawIn.lookDeltaYaw = lookDeltaYaw;
+    rawIn.lookDeltaPitch = lookDeltaPitch;
+    rawIn.gyroYawRate = gyroYawRate;
+    rawIn.gyroPitchRate = gyroPitchRate;
+    rawIn.sprint = (sprint == JNI_TRUE);
+    rawIn.crouch = (crouch == JNI_TRUE);
+    rawIn.toggleVehicle = (toggleVehicle == JNI_TRUE);
+    rawIn.cycleWeather = (cycleWeather == JNI_TRUE);
+    rawIn.advanceTimeFast = (advanceTimeFast == JNI_TRUE);
+    const auto cleanIn = ryokuen::world::sanitizePlayerInput(rawIn);
+
     std::scoped_lock lock(engine->mutex);
-    engine->pendingInput.moveForward = moveForward;
-    engine->pendingInput.moveRight = moveRight;
-    engine->pendingInput.lookDeltaYaw += lookDeltaYaw;
-    engine->pendingInput.lookDeltaPitch += lookDeltaPitch;
-    engine->pendingInput.gyroYawRate = gyroYawRate;
-    engine->pendingInput.gyroPitchRate = gyroPitchRate;
-    engine->pendingInput.sprint = (sprint == JNI_TRUE);
-    engine->pendingInput.crouch = (crouch == JNI_TRUE);
-    engine->pendingInput.toggleVehicle = (toggleVehicle == JNI_TRUE);
-    engine->pendingInput.cycleWeather = (cycleWeather == JNI_TRUE);
-    engine->pendingInput.advanceTimeFast = (advanceTimeFast == JNI_TRUE);
+    engine->pendingInput.moveForward = cleanIn.moveForward;
+    engine->pendingInput.moveRight = cleanIn.moveRight;
+    engine->pendingInput.lookDeltaYaw = ryokuen::world::sanitizeFiniteInputFloat(
+        engine->pendingInput.lookDeltaYaw + cleanIn.lookDeltaYaw, -3.14159f, 3.14159f);
+    engine->pendingInput.lookDeltaPitch = ryokuen::world::sanitizeFiniteInputFloat(
+        engine->pendingInput.lookDeltaPitch + cleanIn.lookDeltaPitch, -3.14159f, 3.14159f);
+    engine->pendingInput.gyroYawRate = cleanIn.gyroYawRate;
+    engine->pendingInput.gyroPitchRate = cleanIn.gyroPitchRate;
+    engine->pendingInput.sprint = cleanIn.sprint;
+    engine->pendingInput.crouch = cleanIn.crouch;
+    engine->pendingInput.toggleVehicle = cleanIn.toggleVehicle;
+    engine->pendingInput.cycleWeather = cleanIn.cycleWeather;
+    engine->pendingInput.advanceTimeFast = cleanIn.advanceTimeFast;
 }
 
 JNIEXPORT void JNICALL
@@ -283,20 +319,37 @@ Java_com_ryokuen_horizon_MainActivity_nativeNoteTamperRecovery(JNIEnv* /*env*/, 
 JNIEXPORT jint JNICALL
 Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
     // Returns packed frame status bitmask:
-    //   bit0 (1)  = gear shift haptic
-    //   bit1 (2)  = drift/impact haptic
-    //   bit2 (4)  = civic node decrypted haptic
-    //   bit3 (8)  = streaming/DMA upload busy (drives Android GameManager.setGameState isLoading, Q69:A)
-    //   bit4 (16) = Act 5 three-branch verdict selection pending (Q68:A)
+    //   bit0 (1)      = gear shift haptic
+    //   bit1 (2)      = drift/collision impact haptic
+    //   bit2 (4)      = civic node decrypted haptic
+    //   bit3 (8)      = streaming/DMA upload busy (drives Android GameManager.setGameState isLoading, Q69:A)
+    //   bit4 (16)     = Act 5 three-branch verdict selection pending (Q68:A)
+    //   bits 8..11    = quantized 4-bit impact/drift haptic intensity (1..15 -> 0.067..1.0, Q109:A)
     auto* engine = fromHandle(handle);
     if (!engine) return 0;
     std::scoped_lock lock(engine->mutex);
-    if (!engine->renderer.isInitialized()) return 0;
 
     const auto frameWorkStart = std::chrono::steady_clock::now();
+    const double elapsedSec = std::chrono::duration<double>(frameWorkStart - engine->startTime).count();
+
+    if (!engine->renderer.isInitialized()) {
+        // Phase 15 (Q124:A): Bounded exponential-backoff VK_ERROR_DEVICE_LOST recovery (max 3 attempts, 0.5s/1.5s/4.0s)
+        if (engine->nativeWindow != nullptr && engine->deviceLostRecovery.shouldAttemptRecovery(elapsedSec)) {
+            engine->thermalGovernor.setUserPreferredFps(30U);
+            engine->rgGovernor.notifyMemoryAnomaly();
+            const bool reinitOk = engine->renderer.initialize(engine->nativeWindow,
+                                                              engine->assetManager,
+                                                              engine->cacheDir,
+                                                              engine->cityData,
+                                                              engine->dynamicRigs,
+                                                              *engine->memoryBudget);
+            engine->deviceLostRecovery.recordAttemptResult(reinitOk, elapsedSec);
+        }
+        return 0;
+    }
+
     const float dt = std::clamp(std::chrono::duration<float>(frameWorkStart - engine->lastFrameTime).count(), 0.001f, 0.1f);
     engine->lastFrameCpuMs = dt * 1000.0f;
-    const double elapsedSec = std::chrono::duration<double>(frameWorkStart - engine->startTime).count();
     engine->lastFrameTime = frameWorkStart;
 
     if (engine->thermalManager != nullptr && engine->thermalGovernor.shouldPoll(elapsedSec)) {
@@ -331,8 +384,13 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         engine->memoryBudget->release(
             ryokuen::core::MemoryCategory::StreamingCache,
             engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
-        engine->memoryBudget->tryAllocate(ryokuen::core::MemoryCategory::StreamingCache,
-                                          engine->worldStreamer.totalResidentBytes());
+        if (!engine->memoryBudget->tryAllocate(ryokuen::core::MemoryCategory::StreamingCache,
+                                               engine->worldStreamer.totalResidentBytes())) {
+            // Fail-closed budget sync (Q141:A): evict resident streaming cells so ledger matches actual memory
+            engine->worldStreamer.evictAll();
+            engine->cachedColliderWorldRevision = UINT64_MAX;
+            engine->rgGovernor.notifyMemoryAnomaly();
+        }
     }
 
     // Merge vertical-slice base colliders with resident streamed cell colliders ONLY when worldRevision changes (zero per-frame heap churn, Q77:A)
@@ -351,9 +409,11 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     engine->player.update(dt, tickInput, engine->activeColliders);
     const bool nowInVehicle = engine->player.inVehicle();
     if (!wasInVehicle && nowInVehicle) {
-        // Seamless entry: if the car was left in another district (>18m away), summon it to the player's current curb
+        // Seamless entry: if the car was left in another district (>18m away), summon safely near curb (Q114:A)
         if (ryokuen::math::length(engine->vehicle.position() - engine->player.footPosition()) > 18.0f) {
-            engine->vehicle.reset(engine->player.footPosition(), engine->player.yaw());
+            const auto safeSummon = ryokuen::world::VehiclePhysics::resolveSafeSpawnPosition(
+                engine->player.footPosition(), engine->player.footPosition(), engine->activeColliders);
+            engine->vehicle.reset(safeSummon, engine->player.yaw());
         }
     } else if (wasInVehicle && !nowInVehicle) {
         // Seamless exit: spawn player safely beside the driver-side door with collision push-out (Q77:A)
@@ -380,7 +440,20 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         vIn.brake = std::max(-tickInput.moveForward, 0.0f);
         vIn.steer = tickInput.moveRight;
         vIn.handbrake = tickInput.crouch;
-        engine->vehicle.step(dt, vIn, engine->smoothedRainWetness, engine->activeColliders);
+
+        // Zero-allocation NPC traffic obstacle span for player-vs-traffic collision telemetry (Q109:A)
+        const auto& prevTraffic = engine->crowdAi.trafficVehicles();
+        std::array<ryokuen::world::DynamicVehicleObstacle, 16U> trafficObs{};
+        const size_t obsCount = std::min(prevTraffic.size(), trafficObs.size());
+        for (size_t i = 0U; i < obsCount; ++i) {
+            const auto& tc = prevTraffic[i];
+            const float vz = (tc.laneIndex == 0U) ? -tc.speedMs : tc.speedMs;
+            trafficObs[i] = {tc.position, {0.0f, 0.0f, (tc.stoppedAtSignal || tc.emergencyBraking) ? 0.0f : vz}, 1.55f};
+        }
+
+        engine->vehicle.step(
+            dt, vIn, engine->smoothedRainWetness, engine->activeColliders,
+            std::span<const ryokuen::world::DynamicVehicleObstacle>(trafficObs.data(), obsCount));
         engine->player.syncPositionToVehicle(engine->vehicle.position(), engine->vehicle.yaw());
 
         const auto cockpit = engine->vehicle.cockpit();
@@ -388,36 +461,115 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
             engine->lastVehicleGear = cockpit.gear;
             frameStatusFlags |= 1;
         }
-        if (cockpit.absOrDriftActive && cockpit.speedKmh > 25.0f) {
+        const float impactIntensity =
+            ryokuen::world::VehiclePhysics::computeImpactHapticIntensity01(cockpit.lastImpactSpeedMs);
+        int32_t quantizedImpact = 0;
+        if (impactIntensity > 0.0f) {
+            ++engine->impactEventId;
+            engine->latchedImpactIntensity = impactIntensity;
             frameStatusFlags |= 2;
+            quantizedImpact = std::clamp(static_cast<int32_t>(std::lround(impactIntensity * 15.0f)), 1, 15);
+        } else if (cockpit.absOrDriftActive && cockpit.speedKmh > 25.0f) {
+            frameStatusFlags |= 2;
+            quantizedImpact = 7; // Subtle drift rumble (~0.47)
         }
+        frameStatusFlags |= (quantizedImpact << 8);
 
         camPos = engine->vehicle.cockpitEyePosition();
         const float vYaw = engine->vehicle.yaw();
         camFwd = ryokuen::math::normalize({std::sin(vYaw), -0.03f, -std::cos(vYaw)});
         viewMat = ryokuen::math::lookAt(camPos, camPos + camFwd, {0.0f, 1.0f, 0.0f});
         listenerVel = engine->vehicle.velocity();
+    } else if (engine->player.footstepTriggered()) {
+        ++engine->footstepEventId;
+        engine->latchedFootstepIntensity = engine->player.footstepIntensity();
+        engine->latchedFootstepPan = engine->player.footstepRightFoot() ? 0.18f : -0.18f;
     }
 
-    // Step 5-Act Horizon-Log Mission Director & cryptographic scanner wave (Q58:A, Q68:A)
-    if (engine->missionDirector.update(dt, camPos)) {
+    // Step 5-Act Horizon-Log Mission Director, cryptographic scanner wave & continuous triangulation (Q58:A, Q68:A, Q109:A)
+    if (engine->missionDirector.update(dt, camPos, camFwd)) {
         frameStatusFlags |= 4;
     }
 
-    engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness);
+    const ryokuen::math::Vec3 horizFwd{camFwd.x, 0.0f, camFwd.z};
+    const ryokuen::math::Vec3 normFwd = (ryokuen::math::dot(horizFwd, horizFwd) > 1e-6f)
+        ? ryokuen::math::normalize(horizFwd)
+        : ryokuen::math::Vec3{0.0f, 0.0f, -1.0f};
+    const ryokuen::math::Vec3 camRight = ryokuen::math::normalize(ryokuen::math::cross(normFwd, {0.0f, 1.0f, 0.0f}));
+
+    // Step deterministic Storm Lightning & Physically Delayed (d / 343 m/s) Thunder Scheduler (Q108:A)
+    const auto lightningState = engine->lightningScheduler.update(dt, engine->smoothedRainWetness, tState.tier);
+    if (lightningState.thunderTriggerGain > 0.0f) {
+        ++engine->thunderEventId;
+        engine->latchedThunderGain = lightningState.thunderTriggerGain;
+        const ryokuen::math::Vec3 thunderDir{
+            std::sin(lightningState.thunderAzimuthRad), 0.0f, -std::cos(lightningState.thunderAzimuthRad)
+        };
+        engine->latchedThunderPan = std::clamp(ryokuen::math::dot(thunderDir, camRight), -1.0f, 1.0f);
+    }
+
+    // Step zero-allocation reactive crowd & traffic AI with player vehicle kinematics (Q113:A)
+    const ryokuen::world::PlayerTrafficContext trafficCtx{
+        engine->vehicle.position(),
+        engine->vehicle.velocity(),
+        nowInVehicle,
+        true
+    };
+    engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness, trafficCtx);
+    if (engine->crowdAi.hornTriggered()) {
+        ++engine->hornEventId;
+        const ryokuen::math::Vec3 toHorn = engine->crowdAi.hornWorldPosition() - camPos;
+        const float hornDist = std::max(ryokuen::math::length(toHorn), 1.5f);
+        const float distAtten = 1.0f / (1.0f + 0.008f * hornDist * hornDist);
+        engine->latchedHornGain = std::clamp(engine->crowdAi.hornIntensity() * distAtten, 0.15f, 1.0f);
+        engine->latchedHornPan = std::clamp(ryokuen::math::dot(toHorn * (1.0f / hornDist), camRight), -1.0f, 1.0f);
+    }
     engine->dynamicScene.buildFrameData(engine->vehicle, engine->crowdAi, static_cast<float>(elapsedSec));
 
     // Off-callback AAudio hot-plug disconnect recovery (Android NDK deadlock-safe, Q87:A)
     engine->spatialAudio.pollRecovery(dt);
 
+    const auto audioCockpit = engine->vehicle.cockpit();
     ryokuen::audio::SpatialAudioParams audioParams{};
     audioParams.listenerPos = camPos;
     audioParams.listenerForward = camFwd;
     audioParams.listenerVelocity = listenerVel;
     audioParams.rainWetness = engine->smoothedRainWetness;
     audioParams.inVehicle = nowInVehicle;
-    audioParams.engineRpm = engine->vehicle.cockpit().engineRpm;
+    audioParams.engineRpm = audioCockpit.engineRpm;
+    audioParams.vehicleSpeedKmh = audioCockpit.speedKmh;
+    audioParams.vehicleLateralG = audioCockpit.lateralG;
+    audioParams.absOrDriftActive = audioCockpit.absOrDriftActive;
     audioParams.zone = classifyAcousticZone(camPos);
+    audioParams.thunderEventId = engine->thunderEventId;
+    audioParams.thunderGain = engine->latchedThunderGain;
+    audioParams.thunderPan = engine->latchedThunderPan;
+    audioParams.impactEventId = engine->impactEventId;
+    audioParams.impactIntensity = engine->latchedImpactIntensity;
+    audioParams.footstepEventId = engine->footstepEventId;
+    audioParams.footstepIntensity = engine->latchedFootstepIntensity;
+    audioParams.footstepPan = engine->latchedFootstepPan;
+    audioParams.hornEventId = engine->hornEventId;
+    audioParams.hornGain = engine->latchedHornGain;
+    audioParams.hornPan = engine->latchedHornPan;
+
+    // Zero-allocation nearest-4 moving NPC traffic vehicles -> lock-free SpatialAudioParams (Q104:A, Q105:A)
+    const auto& trafficCars = engine->crowdAi.trafficVehicles();
+    std::array<ryokuen::audio::TrafficAudioCandidate, 16U> trafficCandidates{};
+    const size_t candCount = std::min(trafficCars.size(), trafficCandidates.size());
+    for (size_t i = 0U; i < candCount; ++i) {
+        const auto& car = trafficCars[i];
+        trafficCandidates[i] = {
+            car.position,
+            car.speedMs,
+            (car.laneIndex == 0U) ? 0.0f : ryokuen::math::kPi,
+            car.stoppedAtSignal
+        };
+    }
+    audioParams.activeTrafficEmitterCount = ryokuen::audio::selectNearestTrafficAudioEmitters(
+        camPos,
+        std::span<const ryokuen::audio::TrafficAudioCandidate>(trafficCandidates.data(), candCount),
+        audioParams.trafficEmitters);
     engine->spatialAudio.updateListenerParams(audioParams);
     const auto audioReactive = engine->spatialAudio.latestReactiveSnapshot();
 
@@ -426,7 +578,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         engine->lastFrameCpuMs,
         tState,
         engine->renderer.isRayQueryLive(),
-        true);
+        true,
+        dt,
+        engine->memoryBudget->utilizationRatio());
     if (rgSchedule.requestMipPurge) {
         engine->worldStreamer.evictAll();
         engine->cachedColliderWorldRevision = UINT64_MAX;
@@ -451,7 +605,8 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         engine->worldStreamer,
         engine->missionDirector.scannerRenderState(),
         engine->telemetry,
-        engine->memoryBudget->totalUsedBytes());
+        engine->memoryBudget->totalUsedBytes(),
+        lightningState.flashIntensity);
 
     if (engine->worldStreamer.isStreamingBusy() || engine->renderer.geometryArenaHasPendingUploads()) {
         frameStatusFlags |= 8;
@@ -480,13 +635,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
 
     if (!ok && engine->renderer.isDeviceLost() && engine->nativeWindow != nullptr) {
         engine->renderer.shutdown();
-        engine->thermalGovernor.setUserPreferredFps(30U);
-        engine->renderer.initialize(engine->nativeWindow,
-                                    engine->assetManager,
-                                    engine->cacheDir,
-                                    engine->cityData,
-                                    engine->dynamicRigs,
-                                    *engine->memoryBudget);
+        engine->deviceLostRecovery.notifyDeviceLost(elapsedSec);
     }
 
     ++engine->frameCounter;
@@ -513,17 +662,24 @@ Java_com_ryokuen_horizon_MainActivity_nativeOnTrimMemory(JNIEnv* /*env*/, jobjec
     if (!engine) return;
     std::scoped_lock lock(engine->mutex);
 
-    ryokuen::core::TrimLevel level = ryokuen::core::TrimLevel::None;
-    if (androidTrimLevel >= 15) level = ryokuen::core::TrimLevel::Critical;
-    else if (androidTrimLevel >= 10) level = ryokuen::core::TrimLevel::Low;
-    else if (androidTrimLevel >= 5) level = ryokuen::core::TrimLevel::Moderate;
-
-    const auto action = engine->memoryBudget->evaluateTrim(level);
-    if (action.evictStreamingCache) {
+    // Phase 15 (Q124:A): Android 15-17 two-tier onTrimMemory policy (UI_HIDDEN=20 vs BACKGROUND=40+)
+    const auto trimPolicy = ryokuen::core::evaluateAndroidTrimMemory(androidTrimLevel);
+    const auto budgetAction = engine->memoryBudget->evaluateTrim(trimPolicy.mappedLevel);
+    if (trimPolicy.evictStreamingCache || budgetAction.evictStreamingCache) {
         engine->worldStreamer.evictAll();
         engine->cachedColliderWorldRevision = UINT64_MAX;
         engine->memoryBudget->release(ryokuen::core::MemoryCategory::StreamingCache,
                                       engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
+    }
+    if (trimPolicy.shrinkScratchBuffers) {
+        engine->streamedCollidersScratch.clear();
+        engine->streamedCollidersScratch.shrink_to_fit();
+    }
+    if (trimPolicy.notifyMemoryAnomaly) {
+        engine->rgGovernor.notifyMemoryAnomaly();
+    }
+    if (trimPolicy.flushPsoCache) {
+        engine->renderer.flushPipelineCache();
     }
 }
 
@@ -540,7 +696,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
     const std::string objective = engine->missionDirector.objectiveSummary(pos);
     char buf[1024]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s | %s %.0fkm/h G%u | DRS=%ux%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) AudRec=%u | %s",
+                  "%s | %s | %s %.0fkm/h G%u | DRS=%ux%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) AudRec=%u DevLostRec=%u/%u%s | %s",
                   base.c_str(),
                   ryokuen::world::WorldStreamer::districtName(engine->worldStreamer.currentDistrict()),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
@@ -558,6 +714,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                   engine->renderer.isRayQueryLive() ? 1 : 0,
                   engine->renderer.builtArenaBlasCount(),
                   engine->spatialAudio.reconnectRecoveryCount(),
+                  engine->deviceLostRecovery.attempts(),
+                  ryokuen::core::DeviceLostRecoveryController::kMaxRecoveryAttempts,
+                  engine->deviceLostRecovery.isPermanentlyHalted() ? "!HALT" : "",
                   objective.c_str());
     return env->NewStringUTF(buf);
 }
@@ -587,6 +746,12 @@ Java_com_ryokuen_horizon_MainActivity_nativeSerializeSave(JNIEnv* env, jobject /
     payload.totalScansCompleted = engine->missionDirector.totalScansCompleted();
     payload.verdictChoice = static_cast<uint32_t>(engine->missionDirector.verdictEnding());
     payload.tamperRecoveryCount = engine->tamperRecoveryCount;
+    const auto vehPos = engine->vehicle.position();
+    payload.vehicleX = vehPos.x;
+    payload.vehicleY = vehPos.y;
+    payload.vehicleZ = vehPos.z;
+    payload.vehicleYaw = engine->vehicle.yaw();
+    payload.inVehicle = engine->player.inVehicle() ? 1U : 0U;
 
     const auto bytes = ryokuen::core::SaveSerializer::serialize(payload);
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(bytes.size()));
@@ -621,11 +786,29 @@ Java_com_ryokuen_horizon_MainActivity_nativeRestoreSave(JNIEnv* env, jobject /*t
                                             parsed.scannedNodeMask, parsed.totalScansCompleted,
                                             parsed.verdictChoice);
     engine->thermalGovernor.setUserPreferredFps(parsed.preferredFps);
-    engine->player.restoreState({parsed.playerX, parsed.playerY, parsed.playerZ},
-                                parsed.playerYaw, parsed.playerPitch,
-                                parsed.timeOfDayHours, parsed.rainWetness);
-    engine->vehicle.reset({parsed.playerX + 3.0f, 0.0f, parsed.playerZ}, parsed.playerYaw);
-    engine->cachedColliderWorldRevision = UINT64_MAX;
+
+    const ryokuen::math::Vec3 restoredPlayerPos{parsed.playerX, parsed.playerY, parsed.playerZ};
+    engine->worldStreamer.update(restoredPlayerPos);
+    engine->activeColliders = engine->cityData.colliders;
+    engine->streamedCollidersScratch.clear();
+    engine->worldStreamer.gatherActiveColliders(engine->streamedCollidersScratch);
+    engine->activeColliders.insert(engine->activeColliders.end(),
+                                   engine->streamedCollidersScratch.begin(),
+                                   engine->streamedCollidersScratch.end());
+    engine->cachedColliderWorldRevision = engine->worldStreamer.worldRevision();
+
+    const ryokuen::math::Vec3 safeVehPos = ryokuen::world::VehiclePhysics::resolveSafeSpawnPosition(
+        {parsed.vehicleX, parsed.vehicleY, parsed.vehicleZ},
+        {parsed.playerX, 0.0f, parsed.playerZ},
+        engine->activeColliders);
+    const bool restoreInVehicle = (parsed.inVehicle != 0U);
+    engine->vehicle.reset(safeVehPos, parsed.vehicleYaw);
+    engine->player.restoreState(restoreInVehicle ? safeVehPos : restoredPlayerPos,
+                                restoreInVehicle ? parsed.vehicleYaw : parsed.playerYaw,
+                                parsed.playerPitch,
+                                parsed.timeOfDayHours,
+                                parsed.rainWetness,
+                                restoreInVehicle);
     return JNI_TRUE;
 }
 

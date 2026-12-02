@@ -194,4 +194,209 @@ struct PostOpticsDecision {
                                                              bool hdr10Enabled,
                                                              float elapsedSeconds) noexcept;
 
+// Phase 10 (Q96:A): Temporal Reflection Accumulation + 3x3 Variance Clipping host mirror
+struct TemporalReflectionInput {
+    math::Vec3 spatialRgb{0.0f, 0.0f, 0.0f};
+    float spatialConf{0.0f};
+    math::Vec3 neighborhoodMean{0.0f, 0.0f, 0.0f};
+    math::Vec3 neighborhoodStdDev{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevHistoryRgb{0.0f, 0.0f, 0.0f};
+    float prevHistoryConf{0.0f};
+    math::Vec2 currUv{0.5f, 0.5f};
+    math::Vec2 velocityUv{0.0f, 0.0f};
+    float centerRoughness{0.15f};
+    float spatialWeightSum{1.0f};
+    float temporalAlpha{0.14f};
+    float varianceGamma{1.35f};
+    bool resetHistory{false};
+};
+
+struct TemporalReflectionResult {
+    math::Vec3 rgb{0.0f, 0.0f, 0.0f};
+    float confidence{0.0f};
+    bool usedHistory{false};
+    float effectiveAlpha{1.0f};
+};
+
+[[nodiscard]] TemporalReflectionResult evaluateTemporalReflectionHost(
+    const TemporalReflectionInput& input) noexcept;
+
+// Phase 10 (Q97:A): Temporal 3D Froxel Volumetric Fog reprojection guard & host mirror
+struct FroxelTemporalGuardInput {
+    bool prevFroxelValid{false};
+    math::Vec3 prevCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 currCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevCameraForward{0.0f, 0.0f, -1.0f};
+    math::Vec3 currCameraForward{0.0f, 0.0f, -1.0f};
+    float prevFogMaxDist{180.0f};
+    float currFogMaxDist{180.0f};
+};
+
+[[nodiscard]] bool shouldEnableTemporalFroxelHistory(
+    const FroxelTemporalGuardInput& input) noexcept;
+
+struct FroxelReprojectionResult {
+    bool valid{false};
+    math::Vec3 prevUvw{0.0f, 0.0f, 0.0f};
+    float prevLinearDist{0.0f};
+};
+
+[[nodiscard]] FroxelReprojectionResult evaluateTemporalFroxelReprojectionHost(
+    const math::Mat4& prevViewProj,
+    const math::Vec3& worldSamplePos,
+    float prevFogNear,
+    float prevFogMaxDist) noexcept;
+
+// Phase 10 (Q98:A): Underpass shelter masking, depth-occluded parallax rain & HLOD horizon aerial fade mirrors
+[[nodiscard]] bool isPointInsideUnderpassShelter(const math::Vec3& worldPos) noexcept;
+
+[[nodiscard]] uint32_t evaluateParallaxRainLayerMaskHost(const math::Vec3& camPos,
+                                                         const math::Vec3& rayDir,
+                                                         float sceneDist,
+                                                         float rainWetness) noexcept;
+
+[[nodiscard]] float computeHlodHorizonFadeHost(float cameraDistanceMeters,
+                                               float worldHeightY,
+                                               float rainWetness) noexcept;
+
+// Phase 11 (Q102:A, Q105:A): Hierarchical 5-Mip Reverse-Z Hi-Z SSR Traversal & TDR Step-Cap Host Mirror
+using HiZClosestDepthFn = float (*)(math::Vec2 drsHalfUv, uint32_t mip, const void* userCtx) noexcept;
+
+inline constexpr uint32_t kMaxHiZSsrSteps = 32U;
+inline constexpr uint32_t kMinHiZSsrSteps = 4U;
+
+struct HiZSsrTraversalInput {
+    math::Vec3 rayStartUvZ{0.5f, 0.5f, 0.5f}; // xy=logicalUv [0..1], z=Reverse-Z (0..1]
+    math::Vec3 rayEndUvZ{0.8f, 0.5f, 0.2f};
+    uint32_t halfRenderWidth{640U};
+    uint32_t halfRenderHeight{360U};
+    uint32_t maxHiZMip{4U};
+    float thickness{0.045f};
+    math::Vec2 drsHalfUvScale{1.0f, 1.0f};
+    math::Vec2 drsHalfUvMax{1.0f, 1.0f};
+    float initialJitter{0.5f};
+    HiZClosestDepthFn sampleClosestReverseZ{nullptr};
+    const void* sampleCtx{nullptr};
+    uint32_t maxSteps{kMaxHiZSsrSteps}; // Dynamic budget from RenderGraphSchedule::ssrMaxSteps, clamped [4..32] (Q107:A)
+};
+
+struct HiZSsrTraversalResult {
+    bool hit{false};
+    math::Vec2 hitLogicalUv{0.0f, 0.0f};
+    float hitT{1.0f};
+    uint32_t stepsExecuted{0U};
+    uint32_t maxMipReached{0U};
+    bool clampedToDrsBounds{true};
+};
+
+[[nodiscard]] HiZSsrTraversalResult evaluateHiZSsrTraversalHost(
+    const HiZSsrTraversalInput& input) noexcept;
+
+[[nodiscard]] float computeSsrRoughnessConeRadiusHost(float hitScreenDist,
+                                                      float roughness) noexcept;
+
+// Phase 11 (Q103:A): Instance-Tagged GGX Roughness-Cone Ray Query & Thermal-Gated Sky-Visibility Bounce
+enum class RtInstanceMaterialClass : uint8_t {
+    HeroCity = 0,
+    DynamicVehicle = 1,
+    DynamicPedestrian = 2,
+    StreamedArenaCell = 3
+};
+
+struct RtInstanceSurfelPolicy {
+    RtInstanceMaterialClass materialClass{RtInstanceMaterialClass::HeroCity};
+    uint32_t districtMod{0U};
+    float specBoost{1.0f};
+    bool allowArchitecturalWindows{true};
+};
+
+[[nodiscard]] RtInstanceSurfelPolicy classifyRtInstanceCustomIndexHost(uint32_t customIdx) noexcept;
+
+[[nodiscard]] bool shouldEnableRtSkyVisibilityBounce(core::ThermalTier tier,
+                                                     bool rtEnabled) noexcept;
+
+[[nodiscard]] math::Vec3 computeRtGgxReflectionRayHost(const math::Vec3& V,
+                                                       const math::Vec3& N,
+                                                       float roughness,
+                                                       math::Vec2 xi) noexcept;
+
+// Phase 12 (Q107:A): Bit-depth-aware Triangular-PDF OLED dithering host mirror of shaders/post_agx_hdr.frag
+// Returns symmetric Triangular-PDF offset strictly within [-1/255, +1/255] (8-bit sRGB) or [-1/1023, +1/1023] (10-bit PQ).
+[[nodiscard]] float computeTriangularOledDitherHost(float pixelX,
+                                                    float pixelY,
+                                                    uint32_t framePhase,
+                                                    bool hdr10Pq) noexcept;
+
+// Phase 12 (Q108:A): Deterministic Storm Lightning & Physically Delayed (d / 343 m/s) Thunder Scheduler
+struct StormLightningState {
+    float flashIntensity{0.0f};        // [0..1] fed to SkyLutUniformsGpu::weatherParams[3]
+    float thunderTriggerGain{0.0f};    // [0..1] one-shot impulse when acoustic wave arrives (t >= d / 343 m/s)
+    float thunderAzimuthRad{0.0f};     // world azimuth [-pi..pi]
+    float thunderDistanceMeters{0.0f}; // [350..1400] m
+    bool strikePendingThunder{false};
+    uint32_t totalStrikes{0U};
+};
+
+class StormLightningScheduler {
+public:
+    static constexpr float kRainTriggerThreshold = 0.72f;
+    static constexpr float kSpeedOfSoundMps = 343.0f; // 20 C air acoustic propagation (~2.92 s/km)
+
+    StormLightningScheduler() noexcept = default;
+    explicit StormLightningScheduler(uint32_t seed) noexcept : rngState_(seed != 0U ? seed : 0x51A7F00DU) {}
+
+    void reset(uint32_t seed = 0x51A7F00DU) noexcept;
+
+    [[nodiscard]] StormLightningState update(float dtSeconds,
+                                             float rainWetness,
+                                             core::ThermalTier tier) noexcept;
+
+    [[nodiscard]] float currentFlashIntensity() const noexcept { return flashIntensity_; }
+    [[nodiscard]] bool hasPendingThunder() const noexcept { return pendingThunder_; }
+    [[nodiscard]] float pendingThunderDelaySeconds() const noexcept { return pendingThunderDelaySec_; }
+    [[nodiscard]] uint32_t totalStrikes() const noexcept { return totalStrikes_; }
+
+private:
+    float nextUnitFloat() noexcept;
+
+    uint32_t rngState_{0x51A7F00DU};
+    float nextStrikeCooldownSec_{5.5f};
+    float flashIntensity_{0.0f};
+    bool pendingThunder_{false};
+    float pendingThunderDelaySec_{0.0f};
+    float pendingThunderDistMeters_{0.0f};
+    float pendingThunderAzimuthRad_{0.0f};
+    uint32_t totalStrikes_{0U};
+};
+
+// Phase 13 (Q112:A): Concrete underpass dry-asphalt shelter & zero-UBO storm lightning surface irradiance mirrors
+[[nodiscard]] float computeUnderpassDryShelterHost(const math::Vec3& worldPos) noexcept;
+
+[[nodiscard]] float computeEffectiveAsphaltWetnessHost(const math::Vec3& worldPos,
+                                                       float rainWetness) noexcept;
+
+[[nodiscard]] float computeLightningSurfaceIrradianceHost(float flashIntensity,
+                                                          const math::Vec3& worldPos,
+                                                          float normalY,
+                                                          float rainWetness) noexcept;
+
+// Phase 15 (Q122:A): Unified SGSR 2.0 / TAAU temporal history reset guard
+// Forces history reset after swapchain resize/recreation, SGSR2 <-> TAAU fallback switch,
+// save-restore / vehicle-summon camera teleports (>8m), sharp camera cuts, or non-finite poses.
+struct TemporalUpscaleResetInput {
+    bool prevHistoryValid{false};
+    bool prevUsedSgsr2{true};
+    bool currUsedSgsr2{true};
+    uint32_t prevDisplayWidth{0U};
+    uint32_t prevDisplayHeight{0U};
+    uint32_t currDisplayWidth{0U};
+    uint32_t currDisplayHeight{0U};
+    math::Vec3 prevCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 currCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevCameraForward{0.0f, 0.0f, -1.0f};
+    math::Vec3 currCameraForward{0.0f, 0.0f, -1.0f};
+};
+
+[[nodiscard]] bool shouldResetTemporalUpscaleHistory(const TemporalUpscaleResetInput& input) noexcept;
+
 } // namespace ryokuen::graphics

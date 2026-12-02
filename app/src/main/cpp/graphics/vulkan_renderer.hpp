@@ -5,6 +5,7 @@
 #include "../core/asset_integrity.hpp"
 #include "../core/math.hpp"
 #include "../core/memory_budget.hpp"
+#include "../core/pso_cache_envelope.hpp"
 #include "../core/render_graph_governor.hpp"
 #include "../core/telemetry.hpp"
 #include "../core/thermal_governor.hpp"
@@ -46,8 +47,9 @@ struct FrameUniformBufferGpu {
     uint32_t activeLightCount;
     uint32_t qualityFlags;        // bit 0x100 = RenderGraph linear HDR post path
     uint32_t frameIndex;
-    uint32_t pad0;
+    uint32_t lightningFlashBits;  // IEEE-754 float bits of safeLightningFlash [0..1] (zero-UBO expansion, Q112:A)
 };
+static_assert(sizeof(FrameUniformBufferGpu) == 304U, "FrameUniformBufferGpu must match FrameUniforms std140");
 
 struct LightUniformBufferGpu {
     world::CityLightGpu lights[32];
@@ -88,6 +90,7 @@ struct GpuImageResource {
     VkExtent3D extent{1U, 1U, 1U};
     VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
     VkImageLayout currentLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDeviceSize allocatedBytes{0ULL};
     uint32_t mipLevels{1U};
     bool is3D{false};
     bool aliased{false};
@@ -132,6 +135,8 @@ public:
 
     bool resize(uint32_t width, uint32_t height);
 
+    void flushPipelineCache() const;
+
     bool renderFrame(const math::Mat4& view,
                      const math::Vec3& cameraPos,
                      const math::Vec3& cameraForward,
@@ -147,7 +152,8 @@ public:
                      const world::WorldStreamer& worldStreamer,
                      const gameplay::ScannerRenderState& scannerState,
                      core::FrameTelemetry& telemetry,
-                     uint64_t usedRamBytes);
+                     uint64_t usedRamBytes,
+                     float lightningFlashIntensity = 0.0f);
 
     [[nodiscard]] bool isInitialized() const noexcept { return initialized_; }
     [[nodiscard]] bool isDeviceLost() const noexcept { return deviceLost_; }
@@ -168,8 +174,13 @@ public:
     [[nodiscard]] bool geometryArenaHasPendingUploads() const noexcept { return geometryArena_.hasPendingUploads(); }
     [[nodiscard]] uint64_t physicalAliasedPoolBytes() const noexcept { return aliasedMemoryPool_.allocatedBytes(); }
     [[nodiscard]] uint64_t physicalUnaliasedBytes() const noexcept { return physicalAliasPlan_.unaliasedBytes; }
+    [[nodiscard]] uint64_t trackedRenderTargetBytes() const noexcept {
+        return swapchainBudgetTracker_.trackedCategoryBytes(core::MemoryCategory::RenderTargets);
+    }
     [[nodiscard]] uint32_t lastDrsRenderWidth() const noexcept { return lastRenderWidth_; }
     [[nodiscard]] uint32_t lastDrsRenderHeight() const noexcept { return lastRenderHeight_; }
+    [[nodiscard]] bool isAstcDetailTextureLive() const noexcept { return asphaltDetailIsAstc_; }
+    [[nodiscard]] uint32_t bundledBeaconIndexCount() const noexcept { return beaconIndexCount_; }
 
 private:
     bool loadIntegrityManifest();
@@ -183,6 +194,8 @@ private:
     bool createStaticCityBuffers(const world::CityMeshData& cityData,
                                  const world::DynamicRigAssets& dynamicRigs,
                                  core::MemoryBudgetManager& budget);
+    bool createBundledAssetGpuResources(core::MemoryBudgetManager& budget);
+    void destroyBundledAssetGpuResources();
     bool createCsmResources(core::MemoryBudgetManager& budget);
     bool createDynamicCsmPipeline();
     void destroyCsmResources();
@@ -249,6 +262,9 @@ private:
     ANativeWindow* window_{nullptr};
     AAssetManager* assetManager_{nullptr};
     std::string cacheDir_;
+    core::MemoryBudgetManager* budgetRef_{nullptr};
+    core::GpuBudgetTracker budgetTracker_{};
+    core::GpuBudgetTracker swapchainBudgetTracker_{};
     security::AssetIntegrityManifest integrityManifest_{};
     VulkanCapabilityDecision caps_{};
     CompiledRenderGraph compiledGraph_{};
@@ -285,6 +301,7 @@ private:
     VkSampler linearClampSampler_{VK_NULL_HANDLE};
     VkSampler nearestClampSampler_{VK_NULL_HANDLE};
     VkSampler skyLutSampler_{VK_NULL_HANDLE};
+    VkSampler repeatLinearSampler_{VK_NULL_HANDLE};
 
     // TBDR G-Buffer + Motion Vector + Reverse-Z Depth + Linear HDR Scene
     GpuImageResource gbuf0_;
@@ -294,16 +311,19 @@ private:
     GpuImageResource depth_;
     GpuImageResource hdrScene_;
 
-    // Phase 4-9 Render Graph Compute Targets (hiZTex_ is persistent multi-mip RG32F for prev-frame occlusion, Q91:A)
+    // Phase 4-10 Render Graph Compute Targets (hiZTex_, froxelFogA_/B_, reflHistoryA_/B_ persistent outside PhysicalAliasPool, Q91:A, Q96:A, Q97:A, Q100:A)
     GpuImageResource hiZTex_;
     std::array<VkImageView, kMaxHiZMips> hiZMipViews_{};
     uint32_t hiZMipCount_{1U};
     GpuImageResource gtaoTex_;
     GpuImageResource skyLutTex_;
-    GpuImageResource froxelFogTex_;
+    GpuImageResource froxelFogA_;
+    GpuImageResource froxelFogB_;
     GpuImageResource ssrOutTex_;
     GpuImageResource rtReflectionTex_;
     GpuImageResource denoisedReflTex_;
+    GpuImageResource reflHistoryA_;
+    GpuImageResource reflHistoryB_;
     GpuImageResource sgsrMdaTex_;
     GpuImageResource sgsrYcocgTex_;
     GpuImageResource historyA_;
@@ -312,6 +332,17 @@ private:
     GpuImageResource bloomMip0_;
     GpuImageResource bloomMip1_;
     GpuImageResource bloomUpTex_;
+
+    // Phase 10 (Q99:A, Q100:A): Live GPU-uploaded verified GLB beacon mesh & 3-mip KTX2 ASTC 4x4 (or RGBA8 fallback) detail texture
+    assets::LoadedGltfMesh bundledBeaconMesh_{};
+    std::vector<std::byte> bundledAsphaltKtx2Bytes_;
+    assets::ParsedKtx2Image bundledAsphaltKtx2_{};
+    GpuBufferResource beaconVertexBuffer_{};
+    GpuBufferResource beaconIndexBuffer_{};
+    uint32_t beaconVertexCount_{0U};
+    uint32_t beaconIndexCount_{0U};
+    GpuImageResource asphaltDetailTex_{};
+    bool asphaltDetailIsAstc_{false};
 
     // 4-Cascade Stabilized Shadow Map Array
     VkImage csmImage_{VK_NULL_HANDLE};
@@ -339,7 +370,7 @@ private:
     VkDescriptorPool computeDescPool_{VK_NULL_HANDLE};
     std::array<VkDescriptorSet, kFramesInFlight> frameDescSets_{};
     VkDescriptorSet inputDescSet_{VK_NULL_HANDLE};
-    VkDescriptorSet postDescSet_{VK_NULL_HANDLE};
+    std::array<VkDescriptorSet, 2> postDescSets_{};
 
     VkPipelineCache pipelineCache_{VK_NULL_HANDLE};
     VkPipelineLayout gbufferPipelineLayout_{VK_NULL_HANDLE};
@@ -368,18 +399,18 @@ private:
     ComputePassPipeline autoExposurePipe_{};
     ComputePassPipeline autoExposureReducePipe_{};
 
-    // Phase 9 (Q90:A, Q91:A): Per-frame, multi-mip & 2x2 frame*pingPong compute descriptor sets (zero CPU/GPU races)
+    // Phase 9-10 (Q90:A, Q91:A, Q96:A, Q97:A, Q100:A): Static per-frame, multi-mip & 2x2 ping-pong compute descriptor sets
     VkDescriptorSet skinningAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet gpuCullAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet skyLutAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet gtaoAltDescSet_{VK_NULL_HANDLE};
-    VkDescriptorSet froxelFogAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet ssrAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet sgsr2ConvertAltDescSet_{VK_NULL_HANDLE};
-    VkDescriptorSet reflDenoiseRtDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomDown1DescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomUpDescSet_{VK_NULL_HANDLE};
     std::array<VkDescriptorSet, kMaxHiZMips - 1U> hiZExtraMipDescSets_{};
+    std::array<VkDescriptorSet, 3> froxelFogExtraDescSets_{};
+    std::array<VkDescriptorSet, 3> reflDenoiseExtraDescSets_{};
     std::array<VkDescriptorSet, 3> sgsr2UpscaleExtraDescSets_{};
     std::array<VkDescriptorSet, 3> taauExtraDescSets_{};
 
@@ -422,9 +453,10 @@ private:
     VkCommandPool commandPool_{VK_NULL_HANDLE};
     std::array<VkCommandBuffer, kFramesInFlight> commandBuffers_{};
     std::array<VkSemaphore, kFramesInFlight> imageAvailableSems_{};
-    std::array<VkSemaphore, kFramesInFlight> renderFinishedSems_{};
+    std::vector<VkSemaphore> renderFinishedSems_; // Per-swapchain-image (Khronos Swapchain Semaphore Reuse, Q122:A)
     std::array<VkFence, kFramesInFlight> inFlightFences_{};
     VkQueryPool timestampQueryPool_{VK_NULL_HANDLE};
+    security::VulkanDeviceCacheIdentity deviceCacheId_{};
 
     math::Mat4 prevViewProj_{};
     math::Vec2 prevJitter_{0.0f, 0.0f};
@@ -435,7 +467,18 @@ private:
     uint32_t prevDrsRenderHeight_{0U};
     uint32_t prevDrsHalfRenderWidth_{0U};
     uint32_t prevDrsHalfRenderHeight_{0U};
+    uint32_t prevDisplayWidth_{0U};
+    uint32_t prevDisplayHeight_{0U};
     bool prevHiZValid_{false};
+    bool prevReflHistoryValid_{false};
+    bool prevFroxelValid_{false};
+    bool prevUpscaleHistoryValid_{false};
+    bool prevUsedSgsr2_{true};
+    uint32_t activeFroxelIdx_{0U};
+    math::Mat4 prevFroxelViewProj_{};
+    math::Vec3 prevFroxelCameraPos_{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevFroxelCameraForward_{0.0f, 0.0f, -1.0f};
+    float prevFroxelFogMaxDist_{180.0f};
     uint32_t currentFrame_{0U};
     uint32_t totalFrameCounter_{0U};
     uint32_t consecutiveOutOfDateCount_{0U};

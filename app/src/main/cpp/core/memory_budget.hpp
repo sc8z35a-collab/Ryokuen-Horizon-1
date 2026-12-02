@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 
 namespace ryokuen::core {
 
@@ -97,5 +98,119 @@ private:
     uint64_t hardCapBytes_{0ULL};
     std::array<uint64_t, static_cast<size_t>(MemoryCategory::Count)> usageBytes_{};
 };
+
+// Phase 16 (Q129:A): Idempotent per-subsystem GPU budget ledger ensuring zero MemoryBudgetManager
+// accounting leaks across renderer/arena shutdown, surface recreation, and partial init rollback.
+class GpuBudgetTracker {
+public:
+    GpuBudgetTracker() noexcept {
+        allocated_.fill(0ULL);
+    }
+
+    bool tryAllocate(MemoryBudgetManager& budget, MemoryCategory cat, uint64_t bytes) noexcept {
+        const size_t idx = static_cast<size_t>(cat);
+        if (idx >= allocated_.size()) {
+            return false;
+        }
+        if (bytes == 0ULL) {
+            return true;
+        }
+        if (bytes > (std::numeric_limits<uint64_t>::max() - allocated_[idx])) {
+            return false;
+        }
+        if (!budget.tryAllocate(cat, bytes)) {
+            return false;
+        }
+        allocated_[idx] += bytes;
+        return true;
+    }
+
+    void releaseCategory(MemoryBudgetManager& budget, MemoryCategory cat) noexcept {
+        const size_t idx = static_cast<size_t>(cat);
+        if (idx >= allocated_.size()) {
+            return;
+        }
+        const uint64_t bytes = allocated_[idx];
+        if (bytes > 0ULL) {
+            budget.release(cat, bytes);
+            allocated_[idx] = 0ULL;
+        }
+    }
+
+    void releaseAll(MemoryBudgetManager& budget) noexcept {
+        for (size_t i = 0U; i < allocated_.size(); ++i) {
+            if (allocated_[i] > 0ULL) {
+                budget.release(static_cast<MemoryCategory>(i), allocated_[i]);
+                allocated_[i] = 0ULL;
+            }
+        }
+    }
+
+    [[nodiscard]] uint64_t trackedCategoryBytes(MemoryCategory cat) const noexcept {
+        const size_t idx = static_cast<size_t>(cat);
+        return (idx < allocated_.size()) ? allocated_[idx] : 0ULL;
+    }
+
+    [[nodiscard]] uint64_t trackedTotalBytes() const noexcept {
+        uint64_t sum = 0ULL;
+        for (uint64_t v : allocated_) {
+            sum += v;
+        }
+        return sum;
+    }
+
+private:
+    std::array<uint64_t, static_cast<size_t>(MemoryCategory::Count)> allocated_{};
+};
+
+struct AndroidTrimPolicyAction {
+    TrimLevel mappedLevel{TrimLevel::None};
+    bool evictStreamingCache{false};
+    bool flushPsoCache{false};
+    bool notifyMemoryAnomaly{false};
+    bool shrinkScratchBuffers{false};
+};
+
+// Android 15-17 (API 35-37) ComponentCallbacks2.onTrimMemory constants:
+// - TRIM_MEMORY_UI_HIDDEN (20): UI no longer visible -> evict reconstructible streaming cache &
+//   persist PSO cache while preserving warm resume quality tier (no forced anomaly downgrade).
+// - TRIM_MEMORY_BACKGROUND (40+): Background LMK / Android 17 Memory Limiter candidate ->
+//   aggressive eviction, PSO persistence, scratch shrink, and RenderGraphGovernor anomaly step-down.
+// - Legacy < 20 (RUNNING_MODERATE=5, RUNNING_LOW=10, RUNNING_CRITICAL=15) remain safely mapped.
+[[nodiscard]] inline AndroidTrimPolicyAction evaluateAndroidTrimMemory(int32_t androidTrimLevel) noexcept {
+    AndroidTrimPolicyAction out{};
+    if (androidTrimLevel >= 40) {
+        out.mappedLevel = TrimLevel::Critical;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = true;
+        out.notifyMemoryAnomaly = true;
+        out.shrinkScratchBuffers = true;
+    } else if (androidTrimLevel >= 20) {
+        out.mappedLevel = TrimLevel::Moderate;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = true;
+        out.notifyMemoryAnomaly = false;
+        out.shrinkScratchBuffers = false;
+    } else if (androidTrimLevel >= 15) {
+        out.mappedLevel = TrimLevel::Critical;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = true;
+        out.notifyMemoryAnomaly = true;
+        out.shrinkScratchBuffers = true;
+    } else if (androidTrimLevel >= 10) {
+        out.mappedLevel = TrimLevel::Low;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = false;
+        out.notifyMemoryAnomaly = false;
+        out.shrinkScratchBuffers = false;
+    } else if (androidTrimLevel >= 5) {
+        out.mappedLevel = TrimLevel::Moderate;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = false;
+        out.notifyMemoryAnomaly = false;
+        out.shrinkScratchBuffers = false;
+    }
+    return out;
+}
 
 } // namespace ryokuen::core

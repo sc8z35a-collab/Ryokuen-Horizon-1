@@ -89,6 +89,14 @@ vec3 linearToPQ(vec3 linearNit) {
     return pow((c1 + c2 * Ym1) / (1.0 + c3 * Ym1), vec3(m2));
 }
 
+mediump vec3 safeFiniteRgb(mediump vec3 v) {
+    return (any(isnan(v)) || any(isinf(v))) ? vec3(0.0) : clamp(v, vec3(0.0), vec3(4096.0));
+}
+
+mediump vec4 safeFiniteRgba(mediump vec4 v) {
+    return (any(isnan(v)) || any(isinf(v))) ? vec4(0.0) : clamp(v, vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+}
+
 void main() {
     highp vec2 sampleUv = inUv;
     mediump float rainRimSpec = 0.0;
@@ -114,18 +122,18 @@ void main() {
         }
     }
 
-    mediump vec3 c = clamp(textureLod(uHdrScene, sampleUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 n = clamp(textureLod(uHdrScene, sampleUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 s = clamp(textureLod(uHdrScene, sampleUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 e = clamp(textureLod(uHdrScene, sampleUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 w = clamp(textureLod(uHdrScene, sampleUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 c = safeFiniteRgb(textureLod(uHdrScene, sampleUv, 0.0).rgb);
+    mediump vec3 n = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb);
+    mediump vec3 s = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb);
+    mediump vec3 e = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb);
+    mediump vec3 w = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb);
 
     // Contrast-adaptive sharpening (CAS) in selective FP16
     mediump vec3 minRGB = min(c, min(min(n, s), min(e, w)));
     mediump vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
     mediump vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
     mediump vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
-    mediump vec3 scene = clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0), vec3(4096.0));
+    mediump vec3 scene = safeFiniteRgb((c + (n + s + e + w) * weight) / max(1.0 + 4.0 * weight, vec3(1e-4)));
 
     // Map full-screen display UV to active Zero-Reallocation DRS sub-rects for pre-upscale targets (Q84:A)
     highp vec2 fullSubUv = clamp(sampleUv * uPost.drsFullUvBounds.xy, vec2(0.0), uPost.drsFullUvBounds.zw);
@@ -134,38 +142,49 @@ void main() {
     // Keep Reverse-Z depth read in highp FP32
     highp float depth = textureLod(uDepthTex, fullSubUv, 0.0).r;
     if (depth > 1e-6) {
-        mediump vec2 aoContact = textureLod(uGtaoTex, halfSubUv, 0.0).rg;
+        // Phase 17 (Q134:A): Gate aliased compute target fetches behind >0.005 weights so thermally skipped
+        // passes (whose physical VkDeviceMemory may be overwritten by earlier aliased stages) are never sampled.
         mediump float aoWeight = clamp(uPost.gtaoStrength, 0.0, 1.0);
-        scene *= mix(1.0, clamp(aoContact.r, 0.25, 1.0), aoWeight);
-        // Reverse-Z Screen-Space Contact Shadows packed in channel G (Q92:A)
-        scene *= mix(1.0, clamp(aoContact.g, 0.35, 1.0), aoWeight);
-
-        // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A)
-        mediump vec4 refl = clamp(textureLod(uReflectionTex, halfSubUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
-        if (refl.a > 0.005 && uPost.reflectionBlend > 0.005) {
-            vec4 g1 = textureLod(uGbuf1, fullSubUv, 0.0);
-            vec3 worldN = octDecode(g1.rg);
-            mediump float roughness = clamp(g1.b, 0.0, 1.0);
-            bool isClearCoat = (int(round(g1.a * 3.0)) == 1);
-            vec3 viewDir = normalize(-uPost.cameraForward.xyz);
-            mediump float nDotV = clamp(dot(worldN, viewDir), 0.05, 1.0);
-            mediump float f0 = isClearCoat ? 0.08 : 0.04;
-            mediump float oneMinusNv = 1.0 - nDotV;
-            mediump float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
-            mediump float fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow5;
-            mediump float specWeight = clamp(refl.a * uPost.reflectionBlend * mix(0.28, 1.0, fresnel) * (1.0 - roughness * 0.75), 0.0, 0.85);
-            scene = clamp(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight, vec3(0.0), vec3(4096.0));
+        if (aoWeight > 0.005) {
+            mediump vec2 aoContact = textureLod(uGtaoTex, halfSubUv, 0.0).rg;
+            if (!any(isnan(aoContact)) && !any(isinf(aoContact))) {
+                scene *= mix(1.0, clamp(aoContact.r, 0.25, 1.0), aoWeight);
+                // Reverse-Z Screen-Space Contact Shadows packed in channel G (Q92:A)
+                scene *= mix(1.0, clamp(aoContact.g, 0.35, 1.0), aoWeight);
+            }
         }
 
-        // Exact inverse-exponential Froxel Z coordinate matching volumetric_fog.comp (Q78:A)
+        // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A, gated Q134:A)
+        if (uPost.reflectionBlend > 0.005) {
+            mediump vec4 refl = safeFiniteRgba(textureLod(uReflectionTex, halfSubUv, 0.0));
+            if (refl.a > 0.005) {
+                vec4 g1 = textureLod(uGbuf1, fullSubUv, 0.0);
+                vec3 worldN = octDecode(g1.rg);
+                mediump float roughness = clamp(g1.b, 0.0, 1.0);
+                bool isClearCoat = (int(round(g1.a * 3.0)) == 1);
+                vec3 viewDir = normalize(-uPost.cameraForward.xyz);
+                mediump float nDotV = clamp(dot(worldN, viewDir), 0.05, 1.0);
+                mediump float f0 = isClearCoat ? 0.08 : 0.04;
+                mediump float oneMinusNv = 1.0 - nDotV;
+                mediump float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
+                mediump float fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow5;
+                mediump float specWeight = clamp(refl.a * uPost.reflectionBlend * mix(0.28, 1.0, fresnel) * (1.0 - roughness * 0.75), 0.0, 0.85);
+                scene = safeFiniteRgb(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight);
+            }
+        }
+
+        // Exact inverse-exponential Froxel Z coordinate matching volumetric_fog.comp (Q78:A, gated Q134:A)
         highp float camNear = max(uPost.fogRangeParams.x, 0.01);
-        highp float fogNear = max(uPost.fogRangeParams.y, 0.05);
-        highp float fogMax = max(uPost.fogRangeParams.z, fogNear + 1.0);
         highp float linearDist = camNear / max(depth, 1e-5);
-        highp float sliceZ = clamp(log(clamp(linearDist, fogNear, fogMax) / fogNear) / log(fogMax / fogNear), 0.0, 1.0);
-        mediump vec4 froxel = clamp(textureLod(uFroxelFogTex, vec3(sampleUv, sliceZ), 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
-        mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
-        scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
+        mediump float fogWeight = clamp(uPost.fogBlend, 0.0, 1.0);
+        if (fogWeight > 0.005) {
+            highp float fogNear = max(uPost.fogRangeParams.y, 0.05);
+            highp float fogMax = max(uPost.fogRangeParams.z, fogNear + 1.0);
+            highp float sliceZ = clamp(log(clamp(linearDist, fogNear, fogMax) / fogNear) / log(fogMax / fogNear), 0.0, 1.0);
+            mediump vec4 froxel = safeFiniteRgba(textureLod(uFroxelFogTex, vec3(sampleUv, sliceZ), 0.0));
+            mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
+            scene = mix(scene, fogged, fogWeight);
+        }
 
         // Diegetic "Horizon-Log" Cryptographic Visor Scanner (zero extra render passes, Q58:A)
         mediump float scanIntensity = clamp(uPost.scannerParams.x, 0.0, 1.0);
@@ -193,31 +212,49 @@ void main() {
         if (coc > 0.18) {
             highp vec2 off = uPost.invResolution * coc;
             mediump vec3 blur = (scene
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))) * 0.2;
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)) * 0.2;
             scene = mix(scene, blur, clamp(coc * 0.20, 0.0, 0.45));
         }
     }
 
     scene += vec3(0.75, 0.86, 1.0) * rainRimSpec;
 
-    mediump vec3 bloom = clamp(textureLod(uBloomTex, sampleUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
-
-    // Closed-loop GPU auto-exposure SSBO with safe CPU fallback blend (Q79:A, Q90:A unified SGSR2 & TAAU)
-    highp float gpuExposure = clamp(uExposure.adaptedExposure, 0.25, 4.0);
-    if (isnan(gpuExposure) || isinf(gpuExposure)) {
-        gpuExposure = uPost.exposureScale;
+    mediump vec3 combined = scene;
+    mediump float bloomWeight = clamp(uPost.bloomStrength, 0.0, 0.35);
+    if (bloomWeight > 0.005) {
+        mediump vec3 bloom = safeFiniteRgb(textureLod(uBloomTex, sampleUv, 0.0).rgb);
+        combined = mix(scene, bloom, bloomWeight);
     }
-    highp float effectiveExposure = mix(uPost.exposureScale, gpuExposure, clamp(uPost.fogRangeParams.w, 0.0, 1.0));
-    mediump vec3 exposed = clamp(combined * effectiveExposure, vec3(0.0), vec3(4096.0));
+
+    // Closed-loop GPU auto-exposure SSBO with pre-clamp NaN/Inf firewall & safe CPU fallback (Q79:A, Q90:A, Phase 16 Q131:A)
+    highp float safeCpuExposure = (isnan(uPost.exposureScale) || isinf(uPost.exposureScale))
+        ? 1.0
+        : clamp(uPost.exposureScale, 0.25, 4.0);
+    highp float rawGpuExposure = uExposure.adaptedExposure;
+    highp float gpuExposure = (isnan(rawGpuExposure) || isinf(rawGpuExposure))
+        ? safeCpuExposure
+        : clamp(rawGpuExposure, 0.25, 4.0);
+    highp float effectiveExposure = mix(safeCpuExposure, gpuExposure, clamp(uPost.fogRangeParams.w, 0.0, 1.0));
+    mediump vec3 exposed = safeFiniteRgb(combined * effectiveExposure);
+
+    // Bit-depth-aware Triangular-PDF OLED dithering (8-bit sRGB: +/-1/255, 10-bit ST.2084 PQ: +/-1/1023, Q107:A)
+    highp float framePhase = float((uPost.hdrOutputMode >> 8u) & 0xFFFFu);
+    highp float phaseShift = fract(framePhase * 0.61803398875) * 64.0;
+    highp vec2 ditherCoord0 = gl_FragCoord.xy + vec2(phaseShift, phaseShift * 0.73);
+    highp vec2 ditherCoord1 = gl_FragCoord.xy + vec2(phaseShift * 0.73 + 17.0, phaseShift + 31.0);
+    highp float ign0 = fract(52.9829189 * fract(dot(ditherCoord0, vec2(0.06711056, 0.00583715))));
+    highp float ign1 = fract(52.9829189 * fract(dot(ditherCoord1, vec2(0.06711056, 0.00583715))));
+    highp float triDither = ign0 - ign1; // Symmetric Triangular PDF in [-1, +1] with zero mean bias
 
     if ((uPost.hdrOutputMode & 1u) == 1u) {
         vec3 mapped = vec3(agxToneMap(exposed * 0.55)) * max(uPost.maxNits, 1000.0);
-        outColor = vec4(linearToPQ(mapped), 1.0);
+        vec3 pqOut = clamp(linearToPQ(mapped) + vec3(triDither * (1.0 / 1023.0)), vec3(0.0), vec3(1.0));
+        outColor = vec4(pqOut, 1.0);
     } else {
-        outColor = vec4(agxToneMap(exposed), 1.0);
+        vec3 sdrOut = clamp(vec3(agxToneMap(exposed)) + vec3(triDither * (1.0 / 255.0)), vec3(0.0), vec3(1.0));
+        outColor = vec4(sdrOut, 1.0);
     }
 }

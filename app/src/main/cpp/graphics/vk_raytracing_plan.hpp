@@ -92,15 +92,18 @@ struct ArenaBlasBuildJob {
 
 struct ArenaBlasSlotRecord {
     bool built{false};
+    bool retired{false};
     uint64_t cellKey{0ULL};
     uint32_t indexCount{0U};
     uint64_t estimatedAsBytes{0ULL};
     uint64_t lastBuiltFrame{0ULL};
+    uint64_t retiredAtFrame{0ULL};
 };
 
 class ArenaBlasBudgetPlanner {
 public:
     static constexpr uint32_t kSlotCount = GeometryArenaPlanner::kSlotCount;
+    static constexpr uint64_t kQuarantineFrames = 2ULL; // Matches kFramesInFlight=2 to protect in-flight TLAS reads
     static constexpr uint64_t kMaxArenaBlasTotalBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB cap
 
     void reset() noexcept {
@@ -118,7 +121,15 @@ public:
         uint32_t maxSupportedSlots = kSlotCount) {
         const uint32_t slotLimit = std::min(maxSupportedSlots, kSlotCount);
 
-        // 1. Invalidate any BLAS slot whose GeometryArena cell was evicted or replaced
+        // 0. Graduate retired BLAS slots once kQuarantineFrames have elapsed since invalidation
+        for (auto& r : records_) {
+            if (r.retired && frameTick >= r.retiredAtFrame &&
+                (frameTick - r.retiredAtFrame) >= kQuarantineFrames) {
+                r = ArenaBlasSlotRecord{};
+            }
+        }
+
+        // 1. Invalidate any BLAS slot whose GeometryArena cell was evicted or replaced into quarantine
         uint64_t residentBytes = 0ULL;
         for (uint32_t i = 0U; i < kSlotCount; ++i) {
             const auto& a = arenaSlots[i];
@@ -127,13 +138,15 @@ public:
                                  r.built && (r.cellKey == a.cellKey) && (r.indexCount == a.indexCount);
             if (r.built && !matches) {
                 r = ArenaBlasSlotRecord{};
+                r.retired = true;
+                r.retiredAtFrame = frameTick;
                 ++totalInvalidations_;
             } else if (r.built) {
                 residentBytes += r.estimatedAsBytes;
             }
         }
 
-        // 2. Gather unbuilt resident arena slots sorted by distance to camera (closest first)
+        // 2. Gather unbuilt, non-quarantined resident arena slots sorted by distance to camera (closest first)
         struct Pending {
             uint32_t slot;
             float dist;
@@ -143,7 +156,8 @@ public:
         pending.reserve(slotLimit);
         for (uint32_t i = 0U; i < slotLimit; ++i) {
             const auto& a = arenaSlots[i];
-            if (!a.occupied || a.vertexCount == 0U || a.indexCount < 3U || records_[i].built) {
+            if (!a.occupied || a.vertexCount == 0U || a.indexCount < 3U ||
+                records_[i].built || records_[i].retired) {
                 continue;
             }
             const math::Vec3 center{
@@ -182,10 +196,12 @@ public:
             job.distanceMeters = p.dist;
 
             records_[p.slot].built = true;
+            records_[p.slot].retired = false;
             records_[p.slot].cellKey = a.cellKey;
             records_[p.slot].indexCount = a.indexCount;
             records_[p.slot].estimatedAsBytes = p.estBytes;
             records_[p.slot].lastBuiltFrame = frameTick;
+            records_[p.slot].retiredAtFrame = 0ULL;
             residentBytes += p.estBytes;
             ++totalBuilds_;
             jobs.push_back(job);
@@ -198,6 +214,13 @@ public:
         uint32_t n = 0U;
         for (const auto& r : records_) {
             if (r.built) ++n;
+        }
+        return n;
+    }
+    [[nodiscard]] uint32_t quarantinedSlotCount() const noexcept {
+        uint32_t n = 0U;
+        for (const auto& r : records_) {
+            if (r.retired) ++n;
         }
         return n;
     }
@@ -216,5 +239,103 @@ private:
     uint64_t totalBuilds_{0ULL};
     uint64_t totalInvalidations_{0ULL};
 };
+
+// Phase 18 (Q139:A / Idea 2): Host-Testable Vulkan VK_KHR_acceleration_structure Scratch Alignment Contract.
+// Satisfies VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03804 (minAccelerationStructureScratchOffsetAlignment)
+// with overflow-safe 64-bit arithmetic verified under host ASan/UBSan across arbitrary power-of-two alignments.
+struct RtAlignedScratchPlan {
+    bool valid{false};
+    uint64_t requiredBytes{0ULL};
+    uint64_t alignmentBytes{256ULL};
+    uint64_t allocBytes{0ULL};
+};
+
+[[nodiscard]] inline uint64_t normalizePowerOfTwoAlignment(uint64_t align) noexcept {
+    if (align <= 1ULL) {
+        return 1ULL;
+    }
+    if ((align & (align - 1ULL)) == 0ULL) {
+        return align;
+    }
+    uint64_t p = 1ULL;
+    while (p < align) {
+        if (p > (UINT64_MAX / 2ULL)) {
+            return 0ULL; // Overflow
+        }
+        p <<= 1ULL;
+    }
+    return p;
+}
+
+[[nodiscard]] inline uint64_t alignDeviceAddressUp(uint64_t baseAddress, uint64_t alignmentBytes) noexcept {
+    if (baseAddress == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t align = normalizePowerOfTwoAlignment(alignmentBytes);
+    if (align == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t mask = align - 1ULL;
+    if (baseAddress > (UINT64_MAX - mask)) {
+        return 0ULL;
+    }
+    return (baseAddress + mask) & ~mask;
+}
+
+[[nodiscard]] inline RtAlignedScratchPlan computeAlignedScratchPlan(uint64_t requiredBytes,
+                                                                    uint64_t minScratchAlignment) noexcept {
+    RtAlignedScratchPlan out{};
+    const uint64_t req = std::max<uint64_t>(requiredBytes, 256ULL);
+    const uint64_t align = normalizePowerOfTwoAlignment(std::max<uint64_t>(minScratchAlignment, 1ULL));
+    if (align == 0ULL) {
+        return out;
+    }
+    const uint64_t pad = align - 1ULL;
+    if (req > (UINT64_MAX - pad)) {
+        return out;
+    }
+    out.valid = true;
+    out.requiredBytes = req;
+    out.alignmentBytes = align;
+    out.allocBytes = req + pad;
+    return out;
+}
+
+struct BoundedArenaBlasPoolPlan {
+    bool valid{false};
+    uint32_t slotCount{0U};
+    uint64_t totalScratchBytes{0ULL};
+    uint64_t totalPoolBytes{0ULL};
+};
+
+[[nodiscard]] inline BoundedArenaBlasPoolPlan computeBoundedArenaBlasBudget(
+    uint64_t perSlotAsBytes,
+    uint64_t perFrameScratchAllocBytes,
+    uint32_t framesInFlight,
+    uint32_t maxSlots,
+    uint64_t budgetCapBytes) noexcept {
+    BoundedArenaBlasPoolPlan out{};
+    if (perSlotAsBytes == 0ULL || perFrameScratchAllocBytes == 0ULL || framesInFlight == 0U || maxSlots == 0U) {
+        return out;
+    }
+    if (perFrameScratchAllocBytes > (UINT64_MAX / static_cast<uint64_t>(framesInFlight))) {
+        return out;
+    }
+    const uint64_t totalScratch = perFrameScratchAllocBytes * static_cast<uint64_t>(framesInFlight);
+    if (totalScratch > budgetCapBytes) {
+        return out;
+    }
+    const uint64_t remaining = budgetCapBytes - totalScratch;
+    const uint64_t fitSlots = remaining / perSlotAsBytes;
+    if (fitSlots == 0ULL) {
+        return out;
+    }
+    const uint32_t chosenSlots = static_cast<uint32_t>(std::min<uint64_t>(fitSlots, maxSlots));
+    out.valid = true;
+    out.slotCount = chosenSlots;
+    out.totalScratchBytes = totalScratch;
+    out.totalPoolBytes = totalScratch + static_cast<uint64_t>(chosenSlots) * perSlotAsBytes;
+    return out;
+}
 
 } // namespace ryokuen::graphics

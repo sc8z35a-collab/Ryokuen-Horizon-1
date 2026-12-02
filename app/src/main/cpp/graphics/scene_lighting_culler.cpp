@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <vector>
 
 namespace ryokuen::graphics {
 
@@ -167,19 +166,39 @@ uint32_t buildDynamicUrbanLightList(
     const float wetBoost = 1.0f + std::clamp(rainWetness, 0.0f, 1.0f) * 0.35f;
     const float urbanScale = (0.42f + 0.88f * nightFactor) * wetBoost;
 
-    std::vector<RankedLight> candidates;
-    candidates.reserve(heroLights.size() + vehicleInstances.size() * 2U + 40U);
+    std::array<RankedLight, 32> topLights{};
+    uint32_t topCount = 0U;
+
+    auto isBetterRank = [](const RankedLight& a, const RankedLight& b) noexcept -> bool {
+        if (a.score != b.score) {
+            return a.score < b.score;
+        }
+        return a.tieKey < b.tieKey;
+    };
 
     auto pushCandidate = [&](const math::Vec3& pos, float radius,
                              float r, float g, float b, float intensity,
                              const math::Vec3& spotDir, float cosOuterHalfAngle,
-                             float priorityWeight, uint64_t tieKey) {
+                             float priorityWeight, uint64_t tieKey) noexcept {
         const float dist = math::length(pos - cameraPos);
-        if (dist > radius + 165.0f) {
+        if (!std::isfinite(dist) || dist > radius + 165.0f) {
             return;
         }
         const bool visible = sphereIntersectsFrustum(frustum, pos, radius);
         const float visWeight = visible ? 0.45f : 1.0f;
+        const float score = (dist + 1.0f) * visWeight * priorityWeight;
+        if (!std::isfinite(score)) {
+            return;
+        }
+
+        // Fast reject before building CityLightGpu if stack Top-K buffer is full and worse than tail
+        if (topCount == cap) {
+            const auto& worst = topLights[topCount - 1U];
+            if (score > worst.score || (score == worst.score && tieKey >= worst.tieKey)) {
+                return;
+            }
+        }
+
         world::CityLightGpu cl{};
         cl.posRadius[0] = pos.x;
         cl.posRadius[1] = pos.y;
@@ -194,10 +213,24 @@ uint32_t buildDynamicUrbanLightList(
         cl.spotDirCosAngle[1] = nSpot.y;
         cl.spotDirCosAngle[2] = nSpot.z;
         cl.spotDirCosAngle[3] = cosOuterHalfAngle;
-        candidates.push_back({cl, (dist + 1.0f) * visWeight * priorityWeight, tieKey});
+
+        const RankedLight item{cl, score, tieKey};
+        uint32_t insertPos = topCount;
+        while (insertPos > 0U && isBetterRank(item, topLights[insertPos - 1U])) {
+            if (insertPos < cap) {
+                topLights[insertPos] = topLights[insertPos - 1U];
+            }
+            --insertPos;
+        }
+        if (insertPos < cap) {
+            topLights[insertPos] = item;
+            if (topCount < cap) {
+                ++topCount;
+            }
+        }
     };
 
-    // 1. Player (index 0) and NPC vehicle directional headlights (-Z forward cone) & crimson taillights (+Z rear cone, Q86:A)
+    // 1. Player (index 0) and NPC vehicle directional headlights (-Z forward cone) & crimson taillights (+Z rear cone, Q86:A, Q117:A)
     constexpr float kHeadlightCosOuter = 0.898794f; // cos(26 deg) focused forward beam
     constexpr float kTaillightCosOuter = 0.573576f; // cos(55 deg) broad crimson rear glow
     constexpr math::Vec3 kIsotropicDir{0.0f, -1.0f, 0.0f};
@@ -209,8 +242,12 @@ uint32_t buildDynamicUrbanLightList(
         const math::Vec3 rearDir = math::normalize({v.currModel[8], v.currModel[9], v.currModel[10]});
         const math::Vec3 fwdDir = -rearDir;
         const bool isPlayer = (i == 0U);
+        const bool isBraking = ((v.meta[1] & 4U) != 0U);
         const float headIntensity = (isPlayer ? 28.0f : 18.0f) * (0.65f + 0.75f * nightFactor) * wetBoost;
-        const float tailIntensity = (isPlayer ? 13.0f : 8.5f) * (0.70f + 0.65f * nightFactor) * wetBoost;
+        const float baseTail = (isPlayer ? 13.0f : 8.5f) * (0.70f + 0.65f * nightFactor) * wetBoost;
+        const float tailIntensity = isBraking ? std::min(baseTail * 2.35f, 48.0f) : baseTail;
+        const float tailRadius = (isPlayer ? 14.0f : 9.5f) + (isBraking ? 4.5f : 0.0f);
+        const float tailPriority = (isPlayer ? 0.22f : 0.85f) * (isBraking ? 0.78f : 1.0f);
 
         // Place emitter right at bumper lens and tilt beam slightly downward toward wet asphalt
         const math::Vec3 headPos = pos + fwdDir * 2.35f + math::Vec3{0.0f, 0.78f, 0.0f};
@@ -222,10 +259,10 @@ uint32_t buildDynamicUrbanLightList(
                       0.94f, 0.96f, 1.00f, headIntensity,
                       headBeamDir, kHeadlightCosOuter,
                       isPlayer ? 0.12f : 0.65f, 0x10000ULL + static_cast<uint64_t>(i) * 2ULL);
-        pushCandidate(tailPos, isPlayer ? 14.0f : 9.5f,
-                      1.00f, 0.08f, 0.12f, tailIntensity,
+        pushCandidate(tailPos, tailRadius,
+                      1.00f, isBraking ? 0.12f : 0.08f, isBraking ? 0.09f : 0.12f, tailIntensity,
                       tailBeamDir, kTaillightCosOuter,
-                      isPlayer ? 0.22f : 0.85f, 0x10001ULL + static_cast<uint64_t>(i) * 2ULL);
+                      tailPriority, 0x10001ULL + static_cast<uint64_t>(i) * 2ULL);
     }
 
     // 2. Active 3x3 streamed district streetlamps & neon beacons (isotropic point lights)
@@ -270,19 +307,10 @@ uint32_t buildDynamicUrbanLightList(
                       0.85f, 0x20000ULL + static_cast<uint64_t>(i));
     }
 
-    std::sort(candidates.begin(), candidates.end(),
-              [](const RankedLight& a, const RankedLight& b) {
-                  if (a.score != b.score) {
-                      return a.score < b.score;
-                  }
-                  return a.tieKey < b.tieKey;
-              });
-
-    const uint32_t outCount = static_cast<uint32_t>(std::min<size_t>(candidates.size(), cap));
-    for (uint32_t i = 0U; i < outCount; ++i) {
-        outLights[i] = candidates[i].light;
+    for (uint32_t i = 0U; i < topCount; ++i) {
+        outLights[i] = topLights[i].light;
     }
-    return outCount;
+    return topCount;
 }
 
 float computeSpotConeAttenuation(const math::Vec3& lightPos,
@@ -696,6 +724,495 @@ PostOpticsDecision computePostOpticsPolicyHost(core::ThermalTier tier,
         out.dofAperture = 12.0f * speedT;
     }
     return out;
+}
+
+TemporalReflectionResult evaluateTemporalReflectionHost(
+    const TemporalReflectionInput& input) noexcept {
+    auto clampHdr = [](float v) noexcept -> float {
+        return std::isfinite(v) ? std::clamp(v, 0.0f, 4096.0f) : 0.0f;
+    };
+    TemporalReflectionResult out{};
+    out.rgb = {
+        clampHdr(input.spatialRgb.x),
+        clampHdr(input.spatialRgb.y),
+        clampHdr(input.spatialRgb.z)
+    };
+    out.confidence = std::isfinite(input.spatialConf) ? std::clamp(input.spatialConf, 0.0f, 1.0f) : 0.0f;
+    out.usedHistory = false;
+    out.effectiveAlpha = 1.0f;
+
+    if (input.resetHistory || input.spatialWeightSum <= 0.15f) {
+        return out;
+    }
+
+    const float prevU = input.currUv.x - input.velocityUv.x;
+    const float prevV = input.currUv.y - input.velocityUv.y;
+    if (!std::isfinite(prevU) || !std::isfinite(prevV) ||
+        prevU < 0.002f || prevU > 0.998f || prevV < 0.002f || prevV > 0.998f) {
+        return out;
+    }
+
+    const float gamma = std::clamp(input.varianceGamma, 0.5f, 3.0f);
+    const float minR = std::clamp(input.neighborhoodMean.x - gamma * std::max(input.neighborhoodStdDev.x, 0.0f), 0.0f, 4096.0f);
+    const float minG = std::clamp(input.neighborhoodMean.y - gamma * std::max(input.neighborhoodStdDev.y, 0.0f), 0.0f, 4096.0f);
+    const float minB = std::clamp(input.neighborhoodMean.z - gamma * std::max(input.neighborhoodStdDev.z, 0.0f), 0.0f, 4096.0f);
+    const float maxR = std::clamp(input.neighborhoodMean.x + gamma * std::max(input.neighborhoodStdDev.x, 0.0f), minR, 4096.0f);
+    const float maxG = std::clamp(input.neighborhoodMean.y + gamma * std::max(input.neighborhoodStdDev.y, 0.0f), minG, 4096.0f);
+    const float maxB = std::clamp(input.neighborhoodMean.z + gamma * std::max(input.neighborhoodStdDev.z, 0.0f), minB, 4096.0f);
+
+    const float histR = std::clamp(clampHdr(input.prevHistoryRgb.x), minR, maxR);
+    const float histG = std::clamp(clampHdr(input.prevHistoryRgb.y), minG, maxG);
+    const float histB = std::clamp(clampHdr(input.prevHistoryRgb.z), minB, maxB);
+    const float histConf = std::isfinite(input.prevHistoryConf) ? std::clamp(input.prevHistoryConf, 0.0f, 1.0f) : 0.0f;
+
+    const float velMag = std::sqrt(input.velocityUv.x * input.velocityUv.x +
+                                   input.velocityUv.y * input.velocityUv.y);
+    const float smoothMirrorBoost = (1.0f - std::clamp(input.centerRoughness / 0.35f, 0.0f, 1.0f)) * 0.06f;
+    const float alpha = std::clamp(input.temporalAlpha + velMag * 5.0f + smoothMirrorBoost, 0.08f, 0.92f);
+    const float confAlpha = std::max(alpha, 0.25f);
+
+    out.rgb = {
+        clampHdr(histR + (out.rgb.x - histR) * alpha),
+        clampHdr(histG + (out.rgb.y - histG) * alpha),
+        clampHdr(histB + (out.rgb.z - histB) * alpha)
+    };
+    out.confidence = std::clamp(histConf + (out.confidence - histConf) * confAlpha, 0.0f, 1.0f);
+    out.usedHistory = true;
+    out.effectiveAlpha = alpha;
+    return out;
+}
+
+bool shouldEnableTemporalFroxelHistory(const FroxelTemporalGuardInput& input) noexcept {
+    if (!input.prevFroxelValid) {
+        return false;
+    }
+    if (std::fabs(input.currFogMaxDist - input.prevFogMaxDist) > 1.0f) {
+        return false;
+    }
+    // Fail-open on camera teleport (> 8 m between froxel updates)
+    const math::Vec3 delta = input.currCameraPos - input.prevCameraPos;
+    if (math::dot(delta, delta) > 64.0f) {
+        return false;
+    }
+    // Fail-open on sharp camera snap turn (> ~18 deg between froxel updates, cos(18 deg) ~= 0.951)
+    const math::Vec3 prevF = math::normalize(input.prevCameraForward);
+    const math::Vec3 currF = math::normalize(input.currCameraForward);
+    if (math::dot(prevF, currF) < 0.951f) {
+        return false;
+    }
+    return true;
+}
+
+FroxelReprojectionResult evaluateTemporalFroxelReprojectionHost(
+    const math::Mat4& prevViewProj,
+    const math::Vec3& worldSamplePos,
+    float prevFogNear,
+    float prevFogMaxDist) noexcept {
+    FroxelReprojectionResult res{};
+    const float fNear = std::max(prevFogNear, 0.05f);
+    const float fMax = std::max(prevFogMaxDist, fNear + 1.0f);
+
+    const math::Vec4 clip = math::multiply(
+        prevViewProj, math::Vec4{worldSamplePos.x, worldSamplePos.y, worldSamplePos.z, 1.0f});
+    if (!std::isfinite(clip.w) || clip.w <= fNear || clip.w > fMax) {
+        return res;
+    }
+    const float invW = 1.0f / clip.w;
+    const float u = (clip.x * invW) * 0.5f + 0.5f;
+    const float v = (clip.y * invW) * 0.5f + 0.5f;
+    if (!std::isfinite(u) || !std::isfinite(v) ||
+        u < 0.005f || u > 0.995f || v < 0.005f || v > 0.995f) {
+        return res;
+    }
+
+    const float sliceZ = std::clamp(std::log(clip.w / fNear) / std::log(fMax / fNear), 0.0f, 1.0f);
+    res.valid = true;
+    res.prevUvw = {u, v, sliceZ};
+    res.prevLinearDist = clip.w;
+    return res;
+}
+
+bool isPointInsideUnderpassShelter(const math::Vec3& worldPos) noexcept {
+    return (std::fabs(worldPos.z + 55.0f) < 9.5f) && (worldPos.y < 10.5f);
+}
+
+uint32_t evaluateParallaxRainLayerMaskHost(const math::Vec3& camPos,
+                                           const math::Vec3& rayDir,
+                                           float sceneDist,
+                                           float rainWetness) noexcept {
+    if (!std::isfinite(rainWetness) || rainWetness < 0.20f) {
+        return 0U;
+    }
+    const math::Vec3 dir = math::normalize(rayDir);
+    // Suppress upward rain lookup while player stands directly under the concrete highway overpass
+    if (isPointInsideUnderpassShelter(camPos) && dir.y > 0.15f) {
+        return 0U;
+    }
+    static constexpr std::array<float, 3> kLayerDists{3.8f, 9.5f, 17.5f};
+    uint32_t mask = 0U;
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        if (sceneDist < kLayerDists[i]) {
+            continue;
+        }
+        const math::Vec3 samplePos = camPos + dir * kLayerDists[i];
+        if (isPointInsideUnderpassShelter(samplePos)) {
+            continue;
+        }
+        mask |= (1U << i);
+    }
+    return mask;
+}
+
+float computeHlodHorizonFadeHost(float cameraDistanceMeters,
+                                 float worldHeightY,
+                                 float rainWetness) noexcept {
+    const float d = std::max(cameraDistanceMeters, 0.0f);
+    const float rain = std::clamp(rainWetness, 0.0f, 1.0f);
+    const float distT = std::clamp((d - 140.0f) / 420.0f, 0.0f, 1.0f);
+    const float baseMist = 1.0f - std::clamp(worldHeightY / 32.0f, 0.0f, 1.0f);
+    return std::clamp(distT * (0.45f + 0.35f * baseMist + 0.20f * rain), 0.0f, 0.85f);
+}
+
+namespace {
+
+float computeHiZCellAdvanceDtHost(math::Vec2 curUv, math::Vec2 rayDeltaUv, math::Vec2 mipDims) noexcept {
+    const float cellX = std::floor(curUv.x * mipDims.x);
+    const float cellY = std::floor(curUv.y * mipDims.y);
+    float tx = 1e6f;
+    float ty = 1e6f;
+    if (std::fabs(rayDeltaUv.x) > 1e-6f) {
+        const float nextEdgeX = ((rayDeltaUv.x > 0.0f) ? (cellX + 1.0f) : cellX) / mipDims.x;
+        const float nudgeX = ((rayDeltaUv.x > 0.0f) ? 0.015f : -0.015f) / mipDims.x;
+        tx = (nextEdgeX + nudgeX - curUv.x) / rayDeltaUv.x;
+    }
+    if (std::fabs(rayDeltaUv.y) > 1e-6f) {
+        const float nextEdgeY = ((rayDeltaUv.y > 0.0f) ? (cellY + 1.0f) : cellY) / mipDims.y;
+        const float nudgeY = ((rayDeltaUv.y > 0.0f) ? 0.015f : -0.015f) / mipDims.y;
+        ty = (nextEdgeY + nudgeY - curUv.y) / rayDeltaUv.y;
+    }
+    const float dt = std::min(std::max(tx, 0.0f), std::max(ty, 0.0f));
+    return std::max(dt, 2.5e-4f);
+}
+
+} // namespace
+
+HiZSsrTraversalResult evaluateHiZSsrTraversalHost(const HiZSsrTraversalInput& input) noexcept {
+    HiZSsrTraversalResult res{};
+    if (input.sampleClosestReverseZ == nullptr ||
+        input.halfRenderWidth == 0U || input.halfRenderHeight == 0U) {
+        return res;
+    }
+
+    const math::Vec3 rayDelta = input.rayEndUvZ - input.rayStartUvZ;
+    const float rayLen2D = std::sqrt(rayDelta.x * rayDelta.x + rayDelta.y * rayDelta.y);
+    if (!std::isfinite(rayLen2D) || rayLen2D < 1e-5f) {
+        return res;
+    }
+
+    const float baseW = static_cast<float>(std::max(input.halfRenderWidth, 1U));
+    const float baseH = static_cast<float>(std::max(input.halfRenderHeight, 1U));
+    const float invMaxDim = 1.0f / std::max(baseW, baseH);
+    const float jitter = std::clamp(std::isfinite(input.initialJitter) ? input.initialJitter : 0.5f, 0.0f, 1.0f);
+    float t = std::clamp((1.5f + jitter * 0.75f) * invMaxDim / rayLen2D, 5e-4f, 0.04f);
+
+    const uint32_t maxMip = std::min(input.maxHiZMip, 4U);
+    uint32_t mip = 0U;
+    const float thickness = std::max(std::isfinite(input.thickness) ? input.thickness : 0.045f, 0.015f);
+    const uint32_t dynamicMaxSteps = std::clamp(input.maxSteps, kMinHiZSsrSteps, kMaxHiZSsrSteps);
+
+    for (uint32_t step = 0U; step < dynamicMaxSteps; ++step) {
+        if (t >= 1.0f) {
+            break;
+        }
+        res.stepsExecuted = step + 1U;
+        const math::Vec3 cur = input.rayStartUvZ + rayDelta * t;
+        if (!std::isfinite(cur.x) || !std::isfinite(cur.y) || !std::isfinite(cur.z) ||
+            cur.x < 0.0f || cur.x > 1.0f || cur.y < 0.0f || cur.y > 1.0f ||
+            cur.z <= 1e-6f || cur.z > 1.0f) {
+            break;
+        }
+
+        const math::Vec2 drsUv{
+            std::clamp(cur.x * input.drsHalfUvScale.x, 0.0f, input.drsHalfUvMax.x),
+            std::clamp(cur.y * input.drsHalfUvScale.y, 0.0f, input.drsHalfUvMax.y)
+        };
+        if (drsUv.x > input.drsHalfUvMax.x + 1e-6f || drsUv.y > input.drsHalfUvMax.y + 1e-6f) {
+            res.clampedToDrsBounds = false;
+        }
+
+        const float cellClosestZ = input.sampleClosestReverseZ(drsUv, mip, input.sampleCtx);
+        if (cur.z > cellClosestZ) {
+            const float div = static_cast<float>(1U << mip);
+            const math::Vec2 mipDims{
+                std::max(std::floor(baseW / div), 1.0f),
+                std::max(std::floor(baseH / div), 1.0f)
+            };
+            t += computeHiZCellAdvanceDtHost({cur.x, cur.y}, {rayDelta.x, rayDelta.y}, mipDims);
+            mip = std::min(mip + 1U, maxMip);
+            res.maxMipReached = std::max(res.maxMipReached, mip);
+        } else if (mip > 0U) {
+            mip -= 1U;
+        } else {
+            const float diff = cellClosestZ - cur.z;
+            if (cellClosestZ > 1e-6f && diff >= 0.0f && diff < thickness) {
+                res.hit = true;
+                res.hitLogicalUv = {cur.x, cur.y};
+                res.hitT = t;
+                break;
+            }
+            t += computeHiZCellAdvanceDtHost({cur.x, cur.y}, {rayDelta.x, rayDelta.y}, {baseW, baseH});
+        }
+    }
+    return res;
+}
+
+float computeSsrRoughnessConeRadiusHost(float hitScreenDist, float roughness) noexcept {
+    if (!std::isfinite(hitScreenDist) || !std::isfinite(roughness)) {
+        return 0.0f;
+    }
+    const float d = std::max(hitScreenDist, 0.0f);
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    return std::clamp(d * r * r * 0.45f, 0.0f, 0.018f);
+}
+
+RtInstanceSurfelPolicy classifyRtInstanceCustomIndexHost(uint32_t customIdx) noexcept {
+    RtInstanceSurfelPolicy pol{};
+    if (customIdx == 1U) {
+        pol.materialClass = RtInstanceMaterialClass::DynamicVehicle;
+        pol.specBoost = 1.65f;
+        pol.allowArchitecturalWindows = false;
+    } else if (customIdx == 2U) {
+        pol.materialClass = RtInstanceMaterialClass::DynamicPedestrian;
+        pol.specBoost = 0.65f;
+        pol.allowArchitecturalWindows = false;
+    } else if (customIdx >= 16U) {
+        pol.materialClass = RtInstanceMaterialClass::StreamedArenaCell;
+        pol.districtMod = (customIdx - 16U) % 5U;
+        pol.specBoost = 1.0f;
+        pol.allowArchitecturalWindows = true;
+    } else {
+        pol.materialClass = RtInstanceMaterialClass::HeroCity;
+        pol.specBoost = 1.0f;
+        pol.allowArchitecturalWindows = true;
+    }
+    return pol;
+}
+
+bool shouldEnableRtSkyVisibilityBounce(core::ThermalTier tier, bool rtEnabled) noexcept {
+    if (!rtEnabled) {
+        return false;
+    }
+    return tier == core::ThermalTier::Nominal || tier == core::ThermalTier::Light;
+}
+
+math::Vec3 computeRtGgxReflectionRayHost(const math::Vec3& V,
+                                         const math::Vec3& N,
+                                         float roughness,
+                                         math::Vec2 xi) noexcept {
+    const math::Vec3 nUnit = math::normalize(N);
+    const math::Vec3 vUnit = math::normalize(V);
+    const math::Vec3 mirrorR = math::normalize(nUnit * (2.0f * math::dot(vUnit, nUnit)) - vUnit);
+    const float r = std::clamp(std::isfinite(roughness) ? roughness : 0.0f, 0.0f, 1.0f);
+    if (r <= 0.045f) {
+        return mirrorR;
+    }
+    const float effRough = r * 0.72f;
+    const float a = std::max(effRough * effRough, 0.002f);
+    const float u0 = std::clamp(std::isfinite(xi.x) ? xi.x : 0.5f, 0.0f, 0.9999f);
+    const float u1 = std::clamp(std::isfinite(xi.y) ? xi.y : 0.5f, 0.0f, 0.9999f);
+    const float phi = 2.0f * math::kPi * u0;
+    const float cosTheta = std::sqrt((1.0f - u1) / (1.0f + (a * a - 1.0f) * u1));
+    const float sinTheta = std::sqrt(std::max(1.0f - cosTheta * cosTheta, 0.0f));
+    const math::Vec3 hLocal{std::cos(phi) * sinTheta, std::sin(phi) * sinTheta, cosTheta};
+    const math::Vec3 up = (std::fabs(nUnit.y) < 0.999f)
+        ? math::Vec3{0.0f, 1.0f, 0.0f}
+        : math::Vec3{1.0f, 0.0f, 0.0f};
+    const math::Vec3 tangent = math::normalize(math::cross(up, nUnit));
+    const math::Vec3 bitangent = math::cross(nUnit, tangent);
+    const math::Vec3 H = math::normalize(tangent * hLocal.x + bitangent * hLocal.y + nUnit * hLocal.z);
+    const math::Vec3 rCone = math::normalize(H * (2.0f * math::dot(vUnit, H)) - vUnit);
+    return (math::dot(rCone, nUnit) > 0.02f) ? rCone : mirrorR;
+}
+
+float computeTriangularOledDitherHost(float pixelX,
+                                      float pixelY,
+                                      uint32_t framePhase,
+                                      bool hdr10Pq) noexcept {
+    if (!std::isfinite(pixelX) || !std::isfinite(pixelY)) {
+        return 0.0f;
+    }
+    auto fractF = [](float v) noexcept -> float {
+        return v - std::floor(v);
+    };
+    const float phaseShift = fractF(static_cast<float>(framePhase & 0xFFFFU) * 0.61803398875f) * 64.0f;
+    const float x0 = pixelX + phaseShift;
+    const float y0 = pixelY + phaseShift * 0.73f;
+    const float x1 = pixelX + phaseShift * 0.73f + 17.0f;
+    const float y1 = pixelY + phaseShift + 31.0f;
+    const float ign0 = fractF(52.9829189f * fractF(x0 * 0.06711056f + y0 * 0.00583715f));
+    const float ign1 = fractF(52.9829189f * fractF(x1 * 0.06711056f + y1 * 0.00583715f));
+    const float tri = std::clamp(ign0 - ign1, -1.0f, 1.0f);
+    const float lsbScale = hdr10Pq ? (1.0f / 1023.0f) : (1.0f / 255.0f);
+    return tri * lsbScale;
+}
+
+void StormLightningScheduler::reset(uint32_t seed) noexcept {
+    rngState_ = (seed != 0U) ? seed : 0x51A7F00DU;
+    nextStrikeCooldownSec_ = 5.5f;
+    flashIntensity_ = 0.0f;
+    pendingThunder_ = false;
+    pendingThunderDelaySec_ = 0.0f;
+    pendingThunderDistMeters_ = 0.0f;
+    pendingThunderAzimuthRad_ = 0.0f;
+    totalStrikes_ = 0U;
+}
+
+float StormLightningScheduler::nextUnitFloat() noexcept {
+    uint32_t x = rngState_;
+    x ^= x << 13U;
+    x ^= x >> 17U;
+    x ^= x << 5U;
+    rngState_ = (x != 0U) ? x : 0x51A7F00DU;
+    return static_cast<float>(rngState_ & 0x00FFFFFFU) / static_cast<float>(0x01000000U);
+}
+
+StormLightningState StormLightningScheduler::update(float dtSeconds,
+                                                    float rainWetness,
+                                                    core::ThermalTier tier) noexcept {
+    const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
+    const float rain = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+
+    StormLightningState out{};
+
+    // Decay active optical flash smoothly; under Severe thermal tier, suppress immediately so odd-frame Sky LUT never forces extra work
+    if (tier == core::ThermalTier::Severe) {
+        flashIntensity_ = 0.0f;
+    } else if (flashIntensity_ > 0.0f) {
+        flashIntensity_ *= std::exp(-dt * 7.5f);
+        if (flashIntensity_ < 0.005f) {
+            flashIntensity_ = 0.0f;
+        }
+    }
+
+    // Advance acoustic thunder wave propagation (t = d / 343 m/s)
+    if (pendingThunder_) {
+        pendingThunderDelaySec_ -= dt;
+        if (pendingThunderDelaySec_ <= 0.0f) {
+            pendingThunder_ = false;
+            pendingThunderDelaySec_ = 0.0f;
+            const float distGain = std::clamp(1.0f - (pendingThunderDistMeters_ - 350.0f) / 1450.0f, 0.35f, 1.0f);
+            out.thunderTriggerGain = distGain;
+            out.thunderAzimuthRad = pendingThunderAzimuthRad_;
+            out.thunderDistanceMeters = pendingThunderDistMeters_;
+        }
+    }
+
+    // Schedule next lightning strike ONLY during heavy rain (>= 0.72) and non-Severe thermal headroom
+    if (rain >= kRainTriggerThreshold && tier != core::ThermalTier::Severe) {
+        nextStrikeCooldownSec_ -= dt;
+        if (nextStrikeCooldownSec_ <= 0.0f) {
+            const float uDist = nextUnitFloat();
+            const float uAz = nextUnitFloat();
+            const float uNext = nextUnitFloat();
+            const float distMeters = 350.0f + uDist * 1050.0f; // [350..1400] m
+            const float azimuthRad = (uAz * 2.0f - 1.0f) * math::kPi;
+
+            flashIntensity_ = 1.0f;
+            pendingThunder_ = true;
+            pendingThunderDistMeters_ = distMeters;
+            pendingThunderAzimuthRad_ = azimuthRad;
+            pendingThunderDelaySec_ = distMeters / kSpeedOfSoundMps;
+            nextStrikeCooldownSec_ = 7.0f + uNext * 9.0f;
+            ++totalStrikes_;
+        }
+    }
+
+    out.flashIntensity = flashIntensity_;
+    out.strikePendingThunder = pendingThunder_;
+    out.totalStrikes = totalStrikes_;
+    if (pendingThunder_ && out.thunderTriggerGain <= 0.0f) {
+        out.thunderAzimuthRad = pendingThunderAzimuthRad_;
+        out.thunderDistanceMeters = pendingThunderDistMeters_;
+    }
+    return out;
+}
+
+float computeUnderpassDryShelterHost(const math::Vec3& worldPos) noexcept {
+    if (!std::isfinite(worldPos.y) || !std::isfinite(worldPos.z) || worldPos.y >= 10.5f) {
+        return 0.0f;
+    }
+    const float zDist = std::fabs(worldPos.z + 55.0f);
+    if (zDist <= 8.2f) {
+        return 1.0f;
+    }
+    if (zDist >= 10.2f) {
+        return 0.0f;
+    }
+    const float t = (zDist - 8.2f) / (10.2f - 8.2f);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return 1.0f - smooth;
+}
+
+float computeEffectiveAsphaltWetnessHost(const math::Vec3& worldPos,
+                                         float rainWetness) noexcept {
+    const float rain = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+    const float dry = computeUnderpassDryShelterHost(worldPos);
+    return std::clamp(rain * (1.0f - dry * 0.92f), 0.0f, 1.0f);
+}
+
+float computeLightningSurfaceIrradianceHost(float flashIntensity,
+                                            const math::Vec3& worldPos,
+                                            float normalY,
+                                            float rainWetness) noexcept {
+    if (!std::isfinite(flashIntensity) || flashIntensity <= 0.005f) {
+        return 0.0f;
+    }
+    const float safeFlash = std::clamp(flashIntensity, 0.0f, 1.5f);
+    const float safeRain = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+    const float safeNy = std::isfinite(normalY) ? std::clamp(normalY, -1.0f, 1.0f) : 1.0f;
+    const float shelter = computeUnderpassDryShelterHost(worldPos);
+    const float skyExpose = std::clamp(1.0f - shelter * 0.85f, 0.15f, 1.0f);
+    const float upVis = std::clamp(safeNy * 0.5f + 0.5f, 0.15f, 1.0f);
+    const float diffTerm = safeFlash * 0.58f * upVis * skyExpose;
+    const float specTerm = safeFlash * (0.45f + 0.75f * safeRain * (1.0f - shelter)) * skyExpose * 0.35f;
+    return std::clamp(diffTerm + specTerm, 0.0f, 12.0f);
+}
+
+bool shouldResetTemporalUpscaleHistory(const TemporalUpscaleResetInput& input) noexcept {
+    if (!input.prevHistoryValid) {
+        return true;
+    }
+    if (input.prevUsedSgsr2 != input.currUsedSgsr2) {
+        return true;
+    }
+    if (input.currDisplayWidth == 0U || input.currDisplayHeight == 0U ||
+        input.prevDisplayWidth != input.currDisplayWidth ||
+        input.prevDisplayHeight != input.currDisplayHeight) {
+        return true;
+    }
+    auto finiteVec3 = [](const math::Vec3& v) noexcept {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    if (!finiteVec3(input.prevCameraPos) || !finiteVec3(input.currCameraPos) ||
+        !finiteVec3(input.prevCameraForward) || !finiteVec3(input.currCameraForward)) {
+        return true;
+    }
+    const math::Vec3 delta = input.currCameraPos - input.prevCameraPos;
+    const float distSq = math::dot(delta, delta);
+    if (!std::isfinite(distSq) || distSq > (8.0f * 8.0f)) {
+        return true; // Save restore, vehicle summon (>18m), or discontinuous teleport
+    }
+    const float prevLenSq = math::dot(input.prevCameraForward, input.prevCameraForward);
+    const float currLenSq = math::dot(input.currCameraForward, input.currCameraForward);
+    if (prevLenSq <= 1e-6f || currLenSq <= 1e-6f) {
+        return true;
+    }
+    const math::Vec3 prevDir = input.prevCameraForward * (1.0f / std::sqrt(prevLenSq));
+    const math::Vec3 currDir = input.currCameraForward * (1.0f / std::sqrt(currLenSq));
+    if (math::dot(prevDir, currDir) < 0.35f) {
+        return true; // Abrupt >~70 deg camera cut invalidating temporal reprojection
+    }
+    return false;
 }
 
 } // namespace ryokuen::graphics

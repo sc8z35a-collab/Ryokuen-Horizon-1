@@ -39,12 +39,15 @@ static_assert(sizeof(GtaoUniformsGpu) <= 512U, "GtaoUniformsGpu must fit within 
 
 struct alignas(16) FroxelUniformsGpu {
     float invViewProj[16];
+    float prevViewProj[16];    // Q97:A previous froxel-update VP for 3D temporal reprojection
     float cameraPosNear[4];
     float sunDirDensity[4];
     float weatherParams[4];
+    float temporalParams[4];   // x=blendAlpha(0.15..1.0), y=prevFogNear, z=prevFogMaxDist, w=enableTemporal(0/1)
     uint32_t gridDimsLights[4];
-    uint32_t shadowFlags[4]; // x=enableCsmGodRays(0/1), y=frameIndex, z/w=reserved (Q78:A)
+    uint32_t shadowFlags[4];   // x=enableCsmGodRays(0/1), y=frameIndex, z=bit_cast<u32>(lightningFlash), w=reserved (Q78:A, Q112:A)
 };
+static_assert(sizeof(FroxelUniformsGpu) == 224U, "FroxelUniformsGpu must match volumetric_fog.comp");
 static_assert(sizeof(FroxelUniformsGpu) <= 512U, "FroxelUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) SsrUniformsGpu {
@@ -54,7 +57,10 @@ struct alignas(16) SsrUniformsGpu {
     float resRoughness[4];
     float drsFullUvBounds[4]; // xy=fullUvScale, zw=fullUvMax (Q84:A)
     float drsHalfUvBounds[4]; // xy=halfUvScale, zw=halfUvMax (Q84:A)
+    float hizParams[4];       // x=maxHiZMip, y=halfAllocW, z=halfAllocH, w=maxTraceDist (Q102:A)
+    uint32_t stepParams[4];   // x=dynamicMaxSteps [4..32] from RenderGraphSchedule::ssrMaxSteps, yzw=reserved (Q107:A)
 };
+static_assert(sizeof(SsrUniformsGpu) == 224U, "SsrUniformsGpu must match ssr_stochastic.comp");
 static_assert(sizeof(SsrUniformsGpu) <= 512U, "SsrUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) Sgsr2UniformsGpu {
@@ -147,7 +153,7 @@ struct alignas(16) ExposureStateGpu {
 };
 static_assert(sizeof(ExposureStateGpu) == 16U, "ExposureStateGpu must match std430 layout");
 
-// 3x3 depth/normal/roughness-aware Joint-Bilateral reflection denoiser push constants (Q80:A, Q84:A, 64B <= 128B)
+// 3x3 Joint-Bilateral + Temporal Variance-Clipped Reflection Denoiser push constants (Q80:A, Q84:A, Q96:A, 96B <= 128B)
 struct ReflDenoisePushGpu {
     uint32_t width;
     uint32_t height;
@@ -161,8 +167,14 @@ struct ReflDenoisePushGpu {
     float fullUvMax[2];
     float halfUvScale[2];
     float halfUvMax[2];
+    float prevHalfUvScale[2];
+    float prevHalfUvMax[2];
+    float temporalAlpha;
+    float varianceGamma;
+    uint32_t resetHistory;
+    float pad0;
 };
-static_assert(sizeof(ReflDenoisePushGpu) == 64U, "ReflDenoisePushGpu must match reflection_denoise.comp");
+static_assert(sizeof(ReflDenoisePushGpu) == 96U, "ReflDenoisePushGpu must match reflection_denoise.comp");
 
 // Dynamic vehicle & 16-bone skinned pedestrian CSM shadow caster push constants (Q85:A, 80B <= 128B)
 struct ShadowDynamicPushGpu {

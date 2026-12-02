@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/math.hpp"
+#include "../core/memory_budget.hpp"
 #include "../world/dynamic_entities.hpp"
 #include "vk_geometry_arena.hpp"
 #include "vk_raytracing_plan.hpp"
@@ -19,14 +20,17 @@ struct RtBufferSlice {
     VkBuffer buffer{VK_NULL_HANDLE};
     VkDeviceMemory memory{VK_NULL_HANDLE};
     VkDeviceAddress deviceAddress{0ULL};
+    VkDeviceAddress alignedDeviceAddress{0ULL};
     void* mapped{nullptr};
     VkDeviceSize size{0ULL};
+    VkDeviceSize allocatedBytes{0ULL};
 };
 
-// Live Vulkan 1.3 VK_KHR_ray_query + VK_KHR_acceleration_structure manager (Q55:A, Q74:A)
+// Live Vulkan 1.3 VK_KHR_ray_query + VK_KHR_acceleration_structure manager (Q55:A, Q74:A, Q139:A)
 // Maintains static hero-city BLAS + vehicle BLAS + up to 9 pre-allocated per-slot async Arena BLAS
-// (1-cell/frame closest-first GPU build, zero gameplay vkAllocateMemory) and refits the bounded
-// 35m TLAS per frame, dispatching shaders/rt_reflections_rq.comp with unified Sky LUT & dynamic uLights.
+// (1-cell/frame closest-first GPU build, zero gameplay vkAllocateMemory), enforces
+// minAccelerationStructureScratchOffsetAlignment, tracks all RT VRAM in GpuBudgetTracker,
+// and refits the bounded 35m TLAS per frame.
 class VulkanRayQueryContext {
 public:
     static constexpr uint32_t kFramesInFlight = 2U;
@@ -58,7 +62,8 @@ public:
                     VkBuffer vehicleIndexBuffer,
                     uint32_t vehicleIndexCount,
                     VkBuffer arenaVertexBuffer = VK_NULL_HANDLE,
-                    VkBuffer arenaIndexBuffer = VK_NULL_HANDLE);
+                    VkBuffer arenaIndexBuffer = VK_NULL_HANDLE,
+                    core::MemoryBudgetManager* budget = nullptr);
 
     void updateDescriptorSet(VkDevice device,
                              VkSampler linearSampler,
@@ -86,6 +91,7 @@ public:
                                     const std::array<float, 4>& drsHalfUvBounds,
                                     uint32_t frameIndex,
                                     bool enableRayQuery,
+                                    bool enableSkyVisBounce,
                                     const world::DynamicEntitySceneSync& dynamicScene,
                                     const std::array<ArenaSlotState, kMaxArenaBlasSlots>& arenaSlots);
 
@@ -95,6 +101,8 @@ public:
     [[nodiscard]] uint32_t lastBubbleInstanceCount() const noexcept { return lastInstanceCount_; }
     [[nodiscard]] uint32_t builtArenaBlasCount() const noexcept { return arenaBlasPlanner_.builtSlotCount(); }
     [[nodiscard]] uint32_t allocatedArenaBlasSlots() const noexcept { return allocatedArenaBlasSlots_; }
+    [[nodiscard]] uint64_t trackedRtVramBytes() const noexcept { return rtBudgetTracker_.trackedTotalBytes(); }
+    [[nodiscard]] VkDeviceSize minScratchOffsetAlignment() const noexcept { return minScratchAlign_; }
 
 private:
     uint32_t findMemoryType(VkPhysicalDevice physDevice,
@@ -106,7 +114,9 @@ private:
                         VkBufferUsageFlags usage,
                         VkMemoryPropertyFlags properties,
                         bool keepMapped,
-                        RtBufferSlice& out);
+                        RtBufferSlice& out,
+                        VkDeviceSize requiredDeviceAddressAlign = 1ULL,
+                        bool trackInPersistentBudget = true);
     void destroyRtBuffer(VkDevice device, RtBufferSlice& buf) noexcept;
     bool buildStaticBlas(VkPhysicalDevice physDevice,
                          VkDevice device,
@@ -125,6 +135,10 @@ private:
                                  VkBuffer arenaVertexBuffer,
                                  VkBuffer arenaIndexBuffer,
                                  uint32_t vertexStride);
+
+    core::MemoryBudgetManager* budgetRef_{nullptr};
+    core::GpuBudgetTracker rtBudgetTracker_{};
+    VkDeviceSize minScratchAlign_{256ULL};
 
     PFN_vkGetBufferDeviceAddress pfnGetBufferDeviceAddress_{nullptr};
     PFN_vkCreateAccelerationStructureKHR pfnCreateAs_{nullptr};
@@ -149,7 +163,7 @@ private:
     std::array<VkAccelerationStructureKHR, kMaxArenaBlasSlots> arenaBlas_{};
     std::array<RtBufferSlice, kMaxArenaBlasSlots> arenaBlasBufs_{};
     std::array<VkDeviceAddress, kMaxArenaBlasSlots> arenaBlasAddrs_{};
-    RtBufferSlice arenaBlasScratchBuf_{};
+    std::array<RtBufferSlice, kFramesInFlight> arenaBlasScratchBufs_{};
     ArenaBlasBudgetPlanner arenaBlasPlanner_{};
 
     // Phase 9 (Q90:A): Full kFramesInFlight double-buffering eliminates CPU/GPU WRITE_AFTER_READ hazards

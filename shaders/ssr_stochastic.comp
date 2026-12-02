@@ -1,7 +1,7 @@
 #version 460
 
-// Half-resolution Stochastic Screen-Space Reflections (SSR) with GGX importance sampling
-// Designed for wet asphalt puddles, glass curtain towers, and clearcoat car paint.
+// Half-resolution Hierarchical 5-Mip Reverse-Z Hi-Z Stochastic SSR + Roughness-Aware Glossy Cone Sampling (Phase 11 / Q102:A, Q105:A)
+// Traverses existing RG32F Hi-Z pyramid (.r = closest max Reverse-Z per cell) with zero extra VRAM and strict 32-step TDR cap.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -12,6 +12,8 @@ layout(set = 0, binding = 0) uniform SsrParams {
     vec4 resRoughness;     // xy=halfRenderSize, z=maxRoughness, w=thickness
     vec4 drsFullUvBounds;  // xy=fullUvScale, zw=fullUvMax (Q84:A)
     vec4 drsHalfUvBounds;  // xy=halfUvScale, zw=halfUvMax (Q84:A)
+    vec4 hizParams;        // x=maxHiZMip, y=halfAllocW, z=halfAllocH, w=maxTraceDist (Q102:A)
+    uvec4 stepParams;      // x=dynamicMaxSteps [4..32] from RenderGraphSchedule::ssrMaxSteps (Q107:A)
 } uSsr;
 
 layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
@@ -20,6 +22,7 @@ layout(set = 0, binding = 3) uniform sampler2D uGbuf1;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uSsrOut;
 
 const float PI = 3.14159265359;
+const int kMaxHiZSteps = 32;
 
 vec2 toDrsFullUv(vec2 logicalUv) {
     return clamp(logicalUv * uSsr.drsFullUvBounds.xy, vec2(0.0), uSsr.drsFullUvBounds.zw);
@@ -57,13 +60,57 @@ vec3 sampleGGXHalfVector(vec2 xi, vec3 N, float roughness) {
     return normalize(tangent * H.x + bitangent * H.y + N * H.z);
 }
 
+// Safe cell-boundary crossing dt with explicit axis-parallel zero-division guard & cross-edge nudge (Q102:A, Q105:A)
+highp float computeCellAdvanceDt(highp vec2 curUv, highp vec2 rayDeltaUv, highp vec2 mipDims) {
+    highp vec2 cellIdx = floor(curUv * mipDims);
+    highp float tx = 1e6;
+    highp float ty = 1e6;
+    if (abs(rayDeltaUv.x) > 1e-6) {
+        highp float nextEdgeX = ((rayDeltaUv.x > 0.0) ? (cellIdx.x + 1.0) : cellIdx.x) / mipDims.x;
+        highp float nudgeX = (rayDeltaUv.x > 0.0 ? 0.015 : -0.015) / mipDims.x;
+        tx = (nextEdgeX + nudgeX - curUv.x) / rayDeltaUv.x;
+    }
+    if (abs(rayDeltaUv.y) > 1e-6) {
+        highp float nextEdgeY = ((rayDeltaUv.y > 0.0) ? (cellIdx.y + 1.0) : cellIdx.y) / mipDims.y;
+        highp float nudgeY = (rayDeltaUv.y > 0.0 ? 0.015 : -0.015) / mipDims.y;
+        ty = (nextEdgeY + nudgeY - curUv.y) / rayDeltaUv.y;
+    }
+    highp float dt = min(max(tx, 0.0), max(ty, 0.0));
+    return max(dt, 2.5e-4);
+}
+
+// Roughness-aware glossy cone filter over DRS-clamped scene color (4 rotated taps around center)
+mediump vec3 sampleRoughnessConeColor(vec2 hitUv, float coneRadius, float angleSeed) {
+    mediump vec3 centerCol = clamp(textureLod(uSceneColor, toDrsFullUv(hitUv), 0.0).rgb, vec3(0.0), vec3(4096.0));
+    if (coneRadius <= 0.0008) {
+        return centerCol;
+    }
+    const vec2 kOffsets[4] = vec2[4](
+        vec2( 0.866,  0.500),
+        vec2(-0.500,  0.866),
+        vec2(-0.866, -0.500),
+        vec2( 0.500, -0.866)
+    );
+    float c = cos(angleSeed);
+    float s = sin(angleSeed);
+    mat2 rot = mat2(c, -s, s, c);
+
+    mediump vec3 accum = centerCol * 0.40;
+    for (int i = 0; i < 4; ++i) {
+        vec2 tapUv = clamp(hitUv + (rot * kOffsets[i]) * coneRadius, vec2(0.001), vec2(0.999));
+        accum += clamp(textureLod(uSceneColor, toDrsFullUv(tapUv), 0.0).rgb, vec3(0.0), vec3(4096.0)) * 0.15;
+    }
+    return clamp(accum, vec3(0.0), vec3(4096.0));
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= uint(uSsr.resRoughness.x) || gid.y >= uint(uSsr.resRoughness.y)) {
         return;
     }
 
-    vec2 uv = (vec2(gid) + 0.5) / uSsr.resRoughness.xy;
+    vec2 baseDims = max(uSsr.resRoughness.xy, vec2(1.0));
+    vec2 uv = (vec2(gid) + 0.5) / baseDims;
     float depth = textureLod(uHiZDepth, toDrsHalfUv(uv), 0.0).r;
     if (depth <= 1e-6) {
         imageStore(uSsrOut, ivec2(gid), vec4(0.0));
@@ -79,7 +126,7 @@ void main() {
 
     vec2 ndc = uv * 2.0 - 1.0;
     vec4 worldH = uSsr.invViewProj * vec4(ndc, depth, 1.0);
-    vec3 worldPos = worldH.xyz / worldH.w;
+    vec3 worldPos = worldH.xyz / max(worldH.w, 1e-5);
     vec3 N = octDecode(g1.rg);
     vec3 V = normalize(uSsr.cameraPosFrame.xyz - worldPos);
 
@@ -91,36 +138,90 @@ void main() {
         return;
     }
 
-    // Ray march in world space projected to screen space with adaptive step growth
-    const int kMaxSteps = 28;
-    highp float stepSize = 0.45;
-    highp float t = 0.25 + xi.x * 0.35;
-    mediump vec3 hitColor = vec3(0.0);
-    mediump float confidence = 0.0;
-
-    for (int i = 0; i < kMaxSteps; ++i) {
-        highp vec3 sampleWorld = worldPos + R * t;
-        highp vec4 clip = uSsr.viewProj * vec4(sampleWorld, 1.0);
-        if (clip.w <= 0.01) break;
-        highp vec3 sampleNdc = clip.xyz / clip.w;
-        highp vec2 sampleUv = sampleNdc.xy * 0.5 + 0.5;
-        if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
-            break;
-        }
-
-        highp float sceneDepth = textureLod(uHiZDepth, toDrsHalfUv(sampleUv), 0.0).r;
-        highp float diff = sceneDepth - sampleNdc.z;
-        if (sceneDepth > 1e-6 && diff > 0.0 && diff < uSsr.resRoughness.w) {
-            hitColor = textureLod(uSceneColor, toDrsFullUv(sampleUv), 0.0).rgb;
-            mediump vec2 edgeDist = vec2(min(sampleUv, 1.0 - sampleUv));
-            mediump float edgeFade = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
-            mediump float roughFade = 1.0 - smoothstep(uSsr.resRoughness.z * 0.65, uSsr.resRoughness.z, roughness);
-            confidence = edgeFade * roughFade;
-            break;
-        }
-        t += stepSize;
-        stepSize *= 1.14;
+    // Project start and clipped endpoint into perspective-linear (logicalUv, Reverse-Z) space
+    highp float maxTraceDist = max(uSsr.hizParams.w, 16.0);
+    highp vec4 startClip = uSsr.viewProj * vec4(worldPos + N * 0.04, 1.0);
+    highp vec4 endClip = uSsr.viewProj * vec4(worldPos + N * 0.04 + R * maxTraceDist, 1.0);
+    if (startClip.w <= 0.05) {
+        imageStore(uSsrOut, ivec2(gid), vec4(0.0));
+        return;
+    }
+    // Clip rays heading toward camera cleanly against near clip w = 0.15
+    if (endClip.w < 0.15) {
+        highp float denom = startClip.w - endClip.w;
+        highp float s = (abs(denom) > 1e-5) ? clamp((startClip.w - 0.15) / denom, 0.01, 0.99) : 0.01;
+        endClip = mix(startClip, endClip, s);
     }
 
-    imageStore(uSsrOut, ivec2(gid), vec4(hitColor, confidence));
+    highp vec3 startNdc = startClip.xyz / max(startClip.w, 1e-5);
+    highp vec3 endNdc = endClip.xyz / max(endClip.w, 1e-5);
+    highp vec3 rayStart = vec3(startNdc.xy * 0.5 + 0.5, startNdc.z);
+    highp vec3 rayEnd = vec3(endNdc.xy * 0.5 + 0.5, endNdc.z);
+    highp vec3 rayDelta = rayEnd - rayStart;
+    highp float rayLen2D = length(rayDelta.xy);
+    if (rayLen2D < 1e-5) {
+        imageStore(uSsrOut, ivec2(gid), vec4(0.0));
+        return;
+    }
+
+    highp float invMaxDim = 1.0 / max(baseDims.x, baseDims.y);
+    highp float t = clamp((1.5 + xi.x * 0.75) * invMaxDim / rayLen2D, 5e-4, 0.04);
+    int maxMip = clamp(int(round(uSsr.hizParams.x)), 0, 4);
+    int mip = 0;
+
+    bool foundHit = false;
+    highp vec2 hitUv = vec2(0.0);
+    highp float hitT = 1.0;
+    highp float thickness = max(uSsr.resRoughness.w, 0.015);
+
+    // Hierarchical Reverse-Z Hi-Z cell-skipping traversal bounded dynamically by RenderGraphSchedule::ssrMaxSteps <= kMaxHiZSteps (Q102:A, Q107:A)
+    int dynamicMaxSteps = clamp(int(uSsr.stepParams.x), 4, kMaxHiZSteps);
+    for (int step = 0; step < dynamicMaxSteps; ++step) {
+        if (t >= 1.0) {
+            break;
+        }
+        highp vec3 cur = rayStart + rayDelta * t;
+        if (any(lessThan(cur.xy, vec2(0.0))) || any(greaterThan(cur.xy, vec2(1.0))) ||
+            cur.z <= 1e-6 || cur.z > 1.0) {
+            break;
+        }
+
+        highp float cellClosestZ = textureLod(uHiZDepth, toDrsHalfUv(cur.xy), float(mip)).r;
+        if (cur.z > cellClosestZ) {
+            // Reverse-Z: ray is strictly in front of ALL geometry in this cell -> advance across cell & ascend mip
+            highp vec2 mipDims = max(floor(baseDims / exp2(float(mip))), vec2(1.0));
+            t += computeCellAdvanceDt(cur.xy, rayDelta.xy, mipDims);
+            mip = min(mip + 1, maxMip);
+        } else if (mip > 0) {
+            // Potential intersection inside coarse cell -> descend to finer mip without advancing t
+            mip -= 1;
+        } else {
+            // Mip 0 fine intersection test
+            highp float diff = cellClosestZ - cur.z;
+            if (cellClosestZ > 1e-6 && diff >= 0.0 && diff < thickness) {
+                foundHit = true;
+                hitUv = cur.xy;
+                hitT = t;
+                break;
+            }
+            // Passed behind a foreground occluder thicker than thickness -> advance past mip-0 texel
+            t += computeCellAdvanceDt(cur.xy, rayDelta.xy, baseDims);
+        }
+    }
+
+    mediump vec3 hitColor = vec3(0.0);
+    mediump float confidence = 0.0;
+    if (foundHit) {
+        highp float hitScreenDist = length(hitUv - uv);
+        float coneRadius = clamp(float(hitScreenDist) * roughness * roughness * 0.45, 0.0, 0.018);
+        hitColor = sampleRoughnessConeColor(hitUv, coneRadius, xi.y * 2.0 * PI);
+
+        mediump vec2 edgeDist = min(hitUv, 1.0 - hitUv);
+        mediump float edgeFade = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
+        mediump float roughFade = 1.0 - smoothstep(uSsr.resRoughness.z * 0.65, uSsr.resRoughness.z, roughness);
+        mediump float distFade = 1.0 - smoothstep(0.75, 1.0, float(hitT));
+        confidence = edgeFade * roughFade * distFade;
+    }
+
+    imageStore(uSsrOut, ivec2(gid), vec4(clamp(hitColor, vec3(0.0), vec3(4096.0)), clamp(confidence, 0.0, 1.0)));
 }

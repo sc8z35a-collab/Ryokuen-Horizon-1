@@ -9,11 +9,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/cpp ${CMAKE_CURRENT_BINARY_DIR}/engine_core)
 
+find_package(Threads REQUIRED)
+
 add_executable(test_engine_core
     test_engine_core.cpp
 )
 
-target_link_libraries(test_engine_core PRIVATE ryokuen_core)
+target_link_libraries(test_engine_core PRIVATE ryokuen_core Threads::Threads)
 target_compile_options(test_engine_core PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
     -fno-rtti

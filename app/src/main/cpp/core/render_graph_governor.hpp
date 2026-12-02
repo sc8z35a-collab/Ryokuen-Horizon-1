@@ -3,6 +3,7 @@
 #include "thermal_governor.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace ryokuen::core {
@@ -34,10 +35,15 @@ struct RenderGraphSchedule {
 // complementing the 10.5s ADPF thermal headroom polling loop.
 class RenderGraphGovernor {
 public:
+    static constexpr float kRecoveryLeaseSeconds = 60.0f;
+    static constexpr float kLeaseMaxMemoryUtilization = 0.72f;
+
     RenderGraphGovernor() noexcept = default;
 
     void notifyMemoryAnomaly() noexcept {
         memoryAnomalyPending_ = true;
+        anomalyLeaseActive_ = true;
+        stableLeaseSeconds_ = 0.0f;
         ++anomalyCount_;
         if (qualityStep_ < 2U) {
             qualityStep_ = 2U;
@@ -50,9 +56,33 @@ public:
                                  float lastFrameMs,
                                  const QualityControlState& thermalState,
                                  bool hasRayQueryHardware,
-                                 bool preferSgsr2) noexcept {
+                                 bool preferSgsr2,
+                                 float dtSeconds = 0.016f,
+                                 float memoryUtilizationRatio = 0.0f) noexcept {
         const float budgetMs = (thermalState.targetFps >= 60U) ? 16.66f : 33.33f;
         const float measuredMs = (lastGpuMs > 0.1f) ? lastGpuMs : lastFrameMs;
+        const float safeDt = (std::isfinite(dtSeconds) && dtSeconds > 0.0f) ? std::min(dtSeconds, 0.25f) : 0.016f;
+        const float safeMemUtil = std::isfinite(memoryUtilizationRatio) ? std::clamp(memoryUtilizationRatio, 0.0f, 1.0f) : 1.0f;
+
+        // Time-Bounded ExitInfo Recovery Lease (Phase 18 Idea 1):
+        // Hold safe-mode floor until 60s of stable Nominal frames with <72% memory utilization, then release automatically.
+        if (anomalyLeaseActive_) {
+            if (thermalState.tier == ThermalTier::Nominal &&
+                measuredMs <= budgetMs * 0.85f &&
+                safeMemUtil < kLeaseMaxMemoryUtilization) {
+                stableLeaseSeconds_ += safeDt;
+                if (stableLeaseSeconds_ >= kRecoveryLeaseSeconds) {
+                    anomalyLeaseActive_ = false;
+                    stableLeaseSeconds_ = 0.0f;
+                    if (qualityStep_ > 0U) {
+                        --qualityStep_;
+                    }
+                    underBudgetStreak_ = 0U;
+                }
+            } else {
+                stableLeaseSeconds_ = 0.0f;
+            }
+        }
 
         // Fast 2-frame step-down on GPU spike; 30-frame hysteresis step-up to prevent oscillation
         if (measuredMs > budgetMs * 0.92f) {
@@ -65,7 +95,7 @@ public:
         } else if (measuredMs > 0.0f && measuredMs < budgetMs * 0.72f) {
             ++underBudgetStreak_;
             overBudgetStreak_ = 0U;
-            if (underBudgetStreak_ >= 30U && qualityStep_ > 0U &&
+            if (!anomalyLeaseActive_ && underBudgetStreak_ >= 30U && qualityStep_ > 0U &&
                 thermalState.tier == ThermalTier::Nominal) {
                 --qualityStep_;
                 underBudgetStreak_ = 0U;
@@ -163,12 +193,16 @@ public:
 
     [[nodiscard]] uint32_t qualityStep() const noexcept { return qualityStep_; }
     [[nodiscard]] uint32_t anomalyCount() const noexcept { return anomalyCount_; }
+    [[nodiscard]] bool isAnomalyLeaseActive() const noexcept { return anomalyLeaseActive_; }
+    [[nodiscard]] float stableLeaseSeconds() const noexcept { return stableLeaseSeconds_; }
 
 private:
     uint32_t qualityStep_{0U};
     uint32_t overBudgetStreak_{0U};
     uint32_t underBudgetStreak_{0U};
     bool memoryAnomalyPending_{false};
+    bool anomalyLeaseActive_{false};
+    float stableLeaseSeconds_{0.0f};
     uint32_t anomalyCount_{0U};
 };
 

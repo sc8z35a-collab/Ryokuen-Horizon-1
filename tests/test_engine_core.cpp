@@ -2,13 +2,16 @@
 #include "audio/spatial_audio_engine.hpp"
 #include "core/asset_integrity.hpp"
 #include "core/checked_reader.hpp"
+#include "core/device_lost_recovery.hpp"
 #include "core/ecs.hpp"
 #include "core/math.hpp"
 #include "core/memory_budget.hpp"
+#include "core/pso_cache_envelope.hpp"
 #include "core/render_graph_governor.hpp"
 #include "core/save_format.hpp"
 #include "core/telemetry.hpp"
 #include "core/thermal_governor.hpp"
+#include "core/triple_buffer.hpp"
 #include "gameplay/mission_director.hpp"
 #include "graphics/csm_calculator.hpp"
 #include "graphics/render_graph.hpp"
@@ -25,6 +28,7 @@
 #include "world/world_streamer.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +37,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -740,7 +745,7 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     RYK_CHECK(dir.verdictEnding() == VerdictEnding::SyndicateBargain);
     RYK_CHECK(!dir.selectAct5Verdict(VerdictEnding::QuietBurial)); // Immutable once sealed
 
-    // Save Schema v1 -> v3 automatic forward migration test
+    // Save Schema v1 -> v4 automatic forward migration test
     SaveStatePayload legacy{};
     legacy.activeChapter = 3U;
     legacy.playerX = -12.5f;
@@ -752,11 +757,11 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
 
     SaveStatePayload migratedV1{};
     RYK_CHECK(SaveSerializer::deserialize(v1Blob, migratedV1));
-    RYK_CHECK(migratedV1.schemaVersion == 3U);
-    RYK_CHECK(migratedV1.saveGeneration == 1ULL && migratedV1.verdictChoice == 0U);
+    RYK_CHECK(migratedV1.schemaVersion == SaveSerializer::kCurrentSchemaVersion);
+    RYK_CHECK(migratedV1.saveGeneration == 1ULL && migratedV1.verdictChoice == 0U && migratedV1.inVehicle == 0U);
     RYK_CHECK(migratedV1.activeChapter == 3U && migratedV1.preferredFps == 60U);
 
-    // Save Schema v2 -> v3 automatic forward migration test
+    // Save Schema v2 -> v4 automatic forward migration test
     SaveStatePayload legacyV2{};
     legacyV2.activeChapter = 4U;
     legacyV2.preferredFps = 30U;
@@ -768,11 +773,11 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
 
     SaveStatePayload migratedV2{};
     RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v2Blob, 5ULL, migratedV2));
-    RYK_CHECK(migratedV2.schemaVersion == 3U && migratedV2.saveGeneration == 5ULL);
+    RYK_CHECK(migratedV2.schemaVersion == SaveSerializer::kCurrentSchemaVersion && migratedV2.saveGeneration == 5ULL);
     RYK_CHECK(migratedV2.scannedNodeMask == 0x1FU && migratedV2.verdictChoice == 0U);
     RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v2Blob, 6ULL, migratedV2));
 
-    // Save Schema v3 (80B) with Act 5 verdict & tamper recovery count + anti-rollback enforcement
+    // Save Schema v3 (80B) -> v4 automatic forward migration + Schema v4 (124B SHA-256) anti-rollback enforcement
     SaveStatePayload v3{};
     v3.activeChapter = dir.activeAct();
     v3.missionFlags = dir.missionFlags();
@@ -781,16 +786,24 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     v3.saveGeneration = 7ULL;
     v3.verdictChoice = static_cast<uint32_t>(dir.verdictEnding());
     v3.tamperRecoveryCount = 2U;
-    const auto v3Blob = SaveSerializer::serialize(v3);
-    RYK_CHECK(v3Blob.size() == SaveSerializer::kV3SerializedSize);
+    const auto legacyV3Blob = SaveSerializer::serializeLegacyV3(v3);
+    RYK_CHECK(legacyV3Blob.size() == SaveSerializer::kV3SerializedSize);
+    SaveStatePayload migratedV3{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(legacyV3Blob, 7ULL, migratedV3));
+    RYK_CHECK(migratedV3.schemaVersion == SaveSerializer::kCurrentSchemaVersion);
+    RYK_CHECK(migratedV3.verdictChoice == static_cast<uint32_t>(VerdictEnding::SyndicateBargain));
+    RYK_CHECK(migratedV3.tamperRecoveryCount == 2U);
+
+    const auto v4Blob = SaveSerializer::serialize(v3);
+    RYK_CHECK(v4Blob.size() == SaveSerializer::kV4SerializedSize);
 
     SaveStatePayload restored{};
-    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v3Blob, 7ULL, restored));
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(v4Blob, 7ULL, restored));
     RYK_CHECK(restored.saveGeneration == 7ULL && restored.scannedNodeMask == 0x3FU);
     RYK_CHECK(restored.verdictChoice == static_cast<uint32_t>(VerdictEnding::SyndicateBargain));
     RYK_CHECK(restored.tamperRecoveryCount == 2U);
     // Reject rolled-back save whose generation (7) < minimum expected floor (8)
-    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v3Blob, 8ULL, restored));
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(v4Blob, 8ULL, restored));
 
     // Reject out-of-range tampered verdictChoice (99) fail-closed
     SaveStatePayload badVerdict = v3;
@@ -798,7 +811,7 @@ void testMissionDirectorFiveActsVerdictAndSaveV3AntiRollback() {
     const auto badBlob = SaveSerializer::serialize(badVerdict);
     RYK_CHECK(!SaveSerializer::deserialize(badBlob, restored));
 
-    // Verify MissionDirector restore from v3 save preserves completed ending
+    // Verify MissionDirector restore from v4 save preserves completed ending
     MissionDirector restoredDir{};
     restoredDir.restoreFromSave(restored.activeChapter, restored.missionFlags,
                                 restored.scannedNodeMask, restored.totalScansCompleted,
@@ -1696,6 +1709,2182 @@ void testContextOpticsDofRainLensClampingAndPhasePacking() {
     RYK_CHECK(((longSession.packedHdrModeAndRainPhase >> 8U) & 0xFFFFU) < 65536U);
 }
 
+void testPhase10TemporalReflectionAccumulationAndVarianceClip() {
+    using namespace ryokuen::graphics;
+
+    static_assert(sizeof(ReflDenoisePushGpu) == 96U);
+    static_assert(sizeof(FroxelUniformsGpu) == 224U);
+
+    // 1. Steady pixel with extreme outlier previous history -> clamped strictly inside 3x3 variance box (ghost suppression, Q96:A)
+    TemporalReflectionInput in{};
+    in.spatialRgb = {1.0f, 1.2f, 1.4f};
+    in.spatialConf = 0.85f;
+    in.neighborhoodMean = {1.0f, 1.2f, 1.4f};
+    in.neighborhoodStdDev = {0.2f, 0.2f, 0.2f};
+    in.prevHistoryRgb = {80.0f, 90.0f, 100.0f}; // Ghost highlight from fast-passing vehicle
+    in.prevHistoryConf = 0.90f;
+    in.currUv = {0.5f, 0.5f};
+    in.velocityUv = {0.0f, 0.0f};
+    in.centerRoughness = 0.10f;
+    in.spatialWeightSum = 0.85f;
+    in.temporalAlpha = 0.14f;
+    in.varianceGamma = 1.35f;
+    in.resetHistory = false;
+
+    const TemporalReflectionResult clamped = evaluateTemporalReflectionHost(in);
+    RYK_CHECK(clamped.usedHistory);
+    RYK_CHECK(clamped.rgb.x <= 1.0f + 1.35f * 0.2f + 1e-3f);
+    RYK_CHECK(clamped.rgb.y <= 1.2f + 1.35f * 0.2f + 1e-3f);
+    RYK_CHECK(clamped.rgb.z <= 1.4f + 1.35f * 0.2f + 1e-3f);
+    RYK_CHECK(clamped.effectiveAlpha >= 0.08f && clamped.effectiveAlpha <= 0.92f);
+
+    // 2. Rapid motion increases effective alpha (faster adaptation, reduced smearing)
+    TemporalReflectionInput fastMove = in;
+    fastMove.velocityUv = {0.06f, 0.04f};
+    const TemporalReflectionResult moved = evaluateTemporalReflectionHost(fastMove);
+    RYK_CHECK(moved.usedHistory);
+    RYK_CHECK(moved.effectiveAlpha > clamped.effectiveAlpha + 0.15f);
+
+    // 3. Out-of-bounds reprojected UV -> rejects history cleanly
+    TemporalReflectionInput oob = in;
+    oob.currUv = {0.01f, 0.5f};
+    oob.velocityUv = {0.05f, 0.0f}; // prevU = -0.04 < 0.002
+    const TemporalReflectionResult oobRes = evaluateTemporalReflectionHost(oob);
+    RYK_CHECK(!oobRes.usedHistory && oobRes.effectiveAlpha == 1.0f);
+    RYK_CHECK(std::fabs(oobRes.rgb.x - in.spatialRgb.x) < 1e-4f);
+
+    // 4. Fail-open resetHistory OR low spatial weightSum (silhouette disocclusion) -> bypasses history
+    TemporalReflectionInput resetIn = in;
+    resetIn.resetHistory = true;
+    const TemporalReflectionResult resetRes = evaluateTemporalReflectionHost(resetIn);
+    RYK_CHECK(!resetRes.usedHistory && resetRes.effectiveAlpha == 1.0f);
+
+    TemporalReflectionInput disocc = in;
+    disocc.spatialWeightSum = 0.05f;
+    const TemporalReflectionResult disoccRes = evaluateTemporalReflectionHost(disocc);
+    RYK_CHECK(!disoccRes.usedHistory && disoccRes.effectiveAlpha == 1.0f);
+
+    // 5. Non-finite / overflow radiance values clamped cleanly to FP16-safe <= 4096.0
+    TemporalReflectionInput badIn = in;
+    badIn.prevHistoryRgb = {std::numeric_limits<float>::infinity(), 99999.0f, -10.0f};
+    const TemporalReflectionResult safeRes = evaluateTemporalReflectionHost(badIn);
+    RYK_CHECK(std::isfinite(safeRes.rgb.x) && safeRes.rgb.x >= 0.0f && safeRes.rgb.x <= 4096.0f);
+    RYK_CHECK(std::isfinite(safeRes.rgb.y) && safeRes.rgb.y >= 0.0f && safeRes.rgb.y <= 4096.0f);
+    RYK_CHECK(std::isfinite(safeRes.rgb.z) && safeRes.rgb.z >= 0.0f && safeRes.rgb.z <= 4096.0f);
+}
+
+void testPhase10TemporalFroxelReprojectionAndPreRotation() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Temporal Froxel fail-open guard: valid small step vs invalid/teleport/snap-turn/range-change (Q97:A)
+    FroxelTemporalGuardInput ok{};
+    ok.prevFroxelValid = true;
+    ok.prevCameraPos = {0.0f, 2.0f, 0.0f};
+    ok.currCameraPos = {0.4f, 2.0f, -0.8f};
+    ok.prevCameraForward = {0.0f, 0.0f, -1.0f};
+    ok.currCameraForward = normalize({0.05f, 0.0f, -1.0f});
+    ok.prevFogMaxDist = 180.0f;
+    ok.currFogMaxDist = 180.0f;
+    RYK_CHECK(shouldEnableTemporalFroxelHistory(ok));
+
+    FroxelTemporalGuardInput firstFrame = ok;
+    firstFrame.prevFroxelValid = false;
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(firstFrame));
+
+    FroxelTemporalGuardInput teleport = ok;
+    teleport.currCameraPos = {0.0f, 2.0f, -25.0f}; // > 8m jump
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(teleport));
+
+    FroxelTemporalGuardInput snapTurn = ok;
+    snapTurn.currCameraForward = normalize({0.65f, 0.0f, -1.0f}); // > 18 deg turn
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(snapTurn));
+
+    FroxelTemporalGuardInput rangeShift = ok;
+    rangeShift.currFogMaxDist = 140.0f;
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(rangeShift));
+
+    // 2. Exact 3D Froxel world-to-UVW reprojection across all 4 Vulkan Pre-Rotation transforms (0/90/180/270 deg)
+    const Vec3 camPos{0.0f, 2.0f, 0.0f};
+    const Mat4 view = lookAt(camPos, {0.0f, 2.0f, -10.0f}, {0.0f, 1.0f, 0.0f});
+    const float fogNear = 0.25f;
+    const float fogMax = 180.0f;
+    for (uint32_t preRot : {0x01U, 0x02U, 0x04U, 0x08U}) {
+        const Mat4 rawProj = perspectiveReverseZ(70.0f * kDegToRad, 16.0f / 9.0f, 0.12f, 600.0f);
+        const Mat4 proj = multiply(preRotationClipMatrix(preRot), rawProj);
+        const Mat4 prevVp = multiply(proj, view);
+
+        // World point straight ahead at distance = 25.0m -> clip.w == 25.0 regardless of pre-rotation
+        const Vec3 samplePt{0.0f, 2.0f, -25.0f};
+        const FroxelReprojectionResult r = evaluateTemporalFroxelReprojectionHost(prevVp, samplePt, fogNear, fogMax);
+        RYK_CHECK(r.valid);
+        RYK_CHECK(std::fabs(r.prevUvw.x - 0.5f) < 1e-3f);
+        RYK_CHECK(std::fabs(r.prevUvw.y - 0.5f) < 1e-3f);
+        RYK_CHECK(std::fabs(r.prevLinearDist - 25.0f) < 1e-2f);
+
+        const float expectedZ = std::log(25.0f / fogNear) / std::log(fogMax / fogNear);
+        RYK_CHECK(std::fabs(r.prevUvw.z - expectedZ) < 1e-4f);
+
+        // Behind camera or beyond fogMax -> rejected cleanly
+        const FroxelReprojectionResult behind = evaluateTemporalFroxelReprojectionHost(prevVp, {0.0f, 2.0f, 5.0f}, fogNear, fogMax);
+        RYK_CHECK(!behind.valid);
+        const FroxelReprojectionResult tooFar = evaluateTemporalFroxelReprojectionHost(prevVp, {0.0f, 2.0f, -240.0f}, fogNear, fogMax);
+        RYK_CHECK(!tooFar.valid);
+    }
+}
+
+void testPhase10StrictKtx2MultiMipAndBoundsSecurity() {
+    using namespace ryokuen::assets;
+
+    auto readBinFile = [](const char* path, std::vector<std::byte>& out) -> bool {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) return false;
+        const auto sz = ifs.tellg();
+        if (sz <= 0) return false;
+        out.resize(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(out.data()), sz);
+        return static_cast<bool>(ifs);
+    };
+
+    // 1. Live on-disk 3-mip ASTC 4x4 KTX2 passes strict multi-mip extraction (Q99:A, Q100:A)
+    std::vector<std::byte> ktxBytes;
+    RYK_CHECK(readBinFile("app/src/main/assets/textures/asphalt_wet_astc4x4.ktx2", ktxBytes));
+    ParsedKtx2Image parsed{};
+    RYK_CHECK(parseKtx2ImageStrict(ktxBytes, parsed));
+    RYK_CHECK(parsed.header.isAstcLdr && parsed.header.vkFormat == 157U);
+    RYK_CHECK(parsed.header.pixelWidth == 16U && parsed.header.pixelHeight == 16U);
+    RYK_CHECK(parsed.mips.size() == 3U);
+    RYK_CHECK(parsed.mips[0].width == 16U && parsed.mips[0].byteLength == 256U);
+    RYK_CHECK(parsed.mips[1].width == 8U && parsed.mips[1].byteLength == 64U);
+    RYK_CHECK(parsed.mips[2].width == 4U && parsed.mips[2].byteLength == 16U);
+    RYK_CHECK(parsed.totalPayloadBytes == 336U);
+
+    // 2. Truncated payload -> fail-closed rejection
+    std::vector<std::byte> truncated(ktxBytes.begin(), ktxBytes.end() - 4);
+    ParsedKtx2Image bad{};
+    RYK_CHECK(!parseKtx2ImageStrict(truncated, bad));
+
+    // 3. Tampered mip0 byteOffset pointing inside header/level table (< 152) -> fail-closed rejection
+    std::vector<std::byte> badOffset = ktxBytes;
+    const uint64_t illegalOff = 40ULL;
+    std::memcpy(badOffset.data() + 80U, &illegalOff, sizeof(illegalOff));
+    RYK_CHECK(!parseKtx2ImageStrict(badOffset, bad));
+
+    // 4. Tampered mip1 overlapping mip0 payload -> fail-closed rejection
+    std::vector<std::byte> overlap = ktxBytes;
+    const uint64_t mip0Start = 160ULL;
+    std::memcpy(overlap.data() + 80U + 24U, &mip0Start, sizeof(mip0Start));
+    RYK_CHECK(!parseKtx2ImageStrict(overlap, bad));
+
+    // 5. Tampered uncompressedByteLength mismatch -> fail-closed rejection
+    std::vector<std::byte> badUncomp = ktxBytes;
+    const uint64_t wrongLen = 512ULL;
+    std::memcpy(badUncomp.data() + 80U + 16U, &wrongLen, sizeof(wrongLen));
+    RYK_CHECK(!parseKtx2ImageStrict(badUncomp, bad));
+
+    // 6. Unsupported supercompressionScheme (e.g. BasisLZ=1) -> fail-closed rejection
+    std::vector<std::byte> badSuper = ktxBytes;
+    const uint32_t superComp = 1U;
+    std::memcpy(badSuper.data() + 44U, &superComp, sizeof(superComp));
+    RYK_CHECK(!parseKtx2ImageStrict(badSuper, bad));
+
+    // 7. Strict payload budget cap rejection (maxTotalPayloadBytes = 200 < 336)
+    RYK_CHECK(!parseKtx2ImageStrict(ktxBytes, bad, 200U));
+}
+
+void testPhase10DepthOccludedParallaxRainAndHlodAerial() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Open sky in rain passes all 3 parallax depth layers (mask == 0b111, Q98:A)
+    const Vec3 openStreet{0.0f, 1.7f, 0.0f};
+    const Vec3 fwd{0.0f, 0.0f, -1.0f};
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 500.0f, 0.85f) == 0b111U);
+
+    // 2. Close foreground wall at 2.0m occludes ALL 3 rain layers (mask == 0)
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 2.0f, 0.85f) == 0U);
+
+    // 3. Mid-distance building at 7.0m passes only near layer 0 (3.8m), occludes layers 1 & 2 (9.5m, 17.5m)
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 7.0f, 0.85f) == 0b001U);
+
+    // 4. Dry weather disables all rain layers
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 500.0f, 0.05f) == 0U);
+
+    // 5. Underpass shelter at z=-55m, y<10.5m masks out rain layers inside the covered concrete overpass
+    const Vec3 underpassCenter{0.0f, 2.0f, -55.0f};
+    RYK_CHECK(isPointInsideUnderpassShelter(underpassCenter));
+    RYK_CHECK(!isPointInsideUnderpassShelter({0.0f, 15.0f, -55.0f})); // Above overpass deck is open sky
+    // Looking up inside overpass -> completely masked (0)
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(underpassCenter, normalize({0.0f, 0.45f, -0.89f}), 500.0f, 0.9f) == 0U);
+    // Looking horizontally out of overpass -> near 3.8m layer inside overpass (-58.8m) is masked, outer 9.5m/17.5m visible
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(underpassCenter, fwd, 500.0f, 0.9f) == 0b110U);
+
+    // 6. HLOD horizon aerial fade increases monotonically with distance and is stronger near street base & in rain
+    const float nearFade = computeHlodHorizonFadeHost(140.0f, 10.0f, 0.0f);
+    const float midFade = computeHlodHorizonFadeHost(320.0f, 10.0f, 0.0f);
+    const float farBaseFade = computeHlodHorizonFadeHost(560.0f, 4.0f, 0.8f);
+    const float farCrownFade = computeHlodHorizonFadeHost(560.0f, 60.0f, 0.8f);
+    RYK_CHECK(nearFade == 0.0f);
+    RYK_CHECK(midFade > nearFade && farBaseFade > midFade);
+    RYK_CHECK(farBaseFade > farCrownFade && farBaseFade <= 0.85f);
+}
+
+void testPhase11HierarchicalHiZSsrAndTdrBounds() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Hierarchical Reverse-Z Hi-Z skipping across open space -> hits distant wall at mip 0 cleanly (Q102:A)
+    struct SceneCtx {
+        float wallUvX;
+        float wallRevZ;
+        bool observedOutOfDrs;
+        float maxDrsU;
+        float maxDrsV;
+    };
+    auto sampleWall = [](Vec2 drsUv, uint32_t mip, const void* rawCtx) noexcept -> float {
+        const auto* ctx = static_cast<const SceneCtx*>(rawCtx);
+        // Coarse mip conservatively stores the max (closest) Reverse-Z across its footprint
+        const float cellSpan = static_cast<float>(1U << mip) / 640.0f;
+        const float logicalU = drsUv.x / std::max(ctx->maxDrsU, 1e-4f);
+        if (logicalU + cellSpan >= ctx->wallUvX && logicalU - cellSpan <= ctx->wallUvX + 0.03f) {
+            return ctx->wallRevZ;
+        }
+        return 0.05f; // Distant sky/floor background in Reverse-Z
+    };
+
+    SceneCtx wallCtx{0.72f, 0.36f, false, 0.80f, 0.80f};
+    HiZSsrTraversalInput hitIn{};
+    hitIn.rayStartUvZ = {0.20f, 0.50f, 0.50f};
+    hitIn.rayEndUvZ = {0.90f, 0.50f, 0.30f};
+    hitIn.halfRenderWidth = 640U;
+    hitIn.halfRenderHeight = 360U;
+    hitIn.maxHiZMip = 4U;
+    hitIn.thickness = 0.045f;
+    hitIn.drsHalfUvScale = {0.80f, 0.80f};
+    hitIn.drsHalfUvMax = {0.799f, 0.799f};
+    hitIn.sampleClosestReverseZ = sampleWall;
+    hitIn.sampleCtx = &wallCtx;
+
+    const auto hitRes = evaluateHiZSsrTraversalHost(hitIn);
+    RYK_CHECK(hitRes.hit);
+    RYK_CHECK(hitRes.stepsExecuted <= kMaxHiZSsrSteps);
+    RYK_CHECK(hitRes.maxMipReached >= 2U); // Ascended Hi-Z hierarchy across open space
+    RYK_CHECK(hitRes.clampedToDrsBounds);
+    RYK_CHECK(hitRes.hitLogicalUv.x >= 0.70f && hitRes.hitLogicalUv.x <= 0.77f);
+
+    // 2. Axis-parallel vertical ray (delta.x == 0) & negative-X horizontal ray (delta.y == 0) immunity (zero-div guard, Q105:A)
+    auto sampleEmpty = [](Vec2 /*drsUv*/, uint32_t /*mip*/, const void* /*ctx*/) noexcept -> float {
+        return 0.01f;
+    };
+    HiZSsrTraversalInput vertIn = hitIn;
+    vertIn.rayStartUvZ = {0.50f, 0.15f, 0.60f};
+    vertIn.rayEndUvZ = {0.50f, 0.95f, 0.10f};
+    vertIn.sampleClosestReverseZ = sampleEmpty;
+    const auto vertRes = evaluateHiZSsrTraversalHost(vertIn);
+    RYK_CHECK(!vertRes.hit);
+    RYK_CHECK(vertRes.stepsExecuted > 0U && vertRes.stepsExecuted <= kMaxHiZSsrSteps);
+
+    HiZSsrTraversalInput negXIn = vertIn;
+    negXIn.rayStartUvZ = {0.85f, 0.50f, 0.60f};
+    negXIn.rayEndUvZ = {0.05f, 0.50f, 0.10f};
+    const auto negXRes = evaluateHiZSsrTraversalHost(negXIn);
+    RYK_CHECK(!negXRes.hit);
+    RYK_CHECK(negXRes.stepsExecuted > 0U && negXRes.stepsExecuted <= kMaxHiZSsrSteps);
+
+    // 3. Adversarial solid foreground occluder (always thicker than thickness) MUST terminate strictly within kMaxHiZSsrSteps (GPU TDR guard)
+    auto sampleSolidClose = [](Vec2 /*drsUv*/, uint32_t /*mip*/, const void* /*ctx*/) noexcept -> float {
+        return 0.99f;
+    };
+    HiZSsrTraversalInput tdrIn = hitIn;
+    tdrIn.rayStartUvZ = {0.10f, 0.50f, 0.20f};
+    tdrIn.rayEndUvZ = {0.95f, 0.50f, 0.15f};
+    tdrIn.sampleClosestReverseZ = sampleSolidClose;
+    const auto tdrRes = evaluateHiZSsrTraversalHost(tdrIn);
+    RYK_CHECK(!tdrRes.hit);
+    RYK_CHECK(tdrRes.stepsExecuted <= kMaxHiZSsrSteps);
+
+    // 4. Roughness-aware glossy cone radius monotonicity & finite/bounds clamping
+    const float mirrorCone = computeSsrRoughnessConeRadiusHost(0.25f, 0.02f);
+    const float glossyCone = computeSsrRoughnessConeRadiusHost(0.25f, 0.30f);
+    const float extremeCone = computeSsrRoughnessConeRadiusHost(10.0f, 1.0f);
+    const float nanCone = computeSsrRoughnessConeRadiusHost(std::numeric_limits<float>::quiet_NaN(), 0.2f);
+    RYK_CHECK(mirrorCone < glossyCone);
+    RYK_CHECK(extremeCone <= 0.018f + 1e-6f);
+    RYK_CHECK(nanCone == 0.0f);
+}
+
+void testPhase11InstanceAwareRtReflectionsAndSkyVisGate() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+    using namespace ryokuen::math;
+
+    // 1. TLAS instanceCustomIndex material routing (0=hero, 1=vehicle, 2=pedestrian, 16..24=arena cells, Q103:A)
+    const auto heroPol = classifyRtInstanceCustomIndexHost(0U);
+    RYK_CHECK(heroPol.materialClass == RtInstanceMaterialClass::HeroCity);
+    RYK_CHECK(heroPol.allowArchitecturalWindows);
+
+    const auto vehPol = classifyRtInstanceCustomIndexHost(1U);
+    RYK_CHECK(vehPol.materialClass == RtInstanceMaterialClass::DynamicVehicle);
+    RYK_CHECK(!vehPol.allowArchitecturalWindows);
+    RYK_CHECK(vehPol.specBoost > heroPol.specBoost);
+
+    const auto pedPol = classifyRtInstanceCustomIndexHost(2U);
+    RYK_CHECK(pedPol.materialClass == RtInstanceMaterialClass::DynamicPedestrian);
+    RYK_CHECK(!pedPol.allowArchitecturalWindows);
+    RYK_CHECK(pedPol.specBoost < heroPol.specBoost);
+
+    const auto arenaPol = classifyRtInstanceCustomIndexHost(19U);
+    RYK_CHECK(arenaPol.materialClass == RtInstanceMaterialClass::StreamedArenaCell);
+    RYK_CHECK(arenaPol.districtMod == 3U);
+    RYK_CHECK(arenaPol.allowArchitecturalWindows);
+
+    // Unknown/unassigned custom index (e.g. 9) safely defaults to HeroCity
+    RYK_CHECK(classifyRtInstanceCustomIndexHost(9U).materialClass == RtInstanceMaterialClass::HeroCity);
+
+    // 2. Thermal-gated 1-ray sky-visibility bounce policy (Nominal/Light ON, Moderate/Severe/RT-off OFF)
+    RYK_CHECK(shouldEnableRtSkyVisibilityBounce(ThermalTier::Nominal, true));
+    RYK_CHECK(shouldEnableRtSkyVisibilityBounce(ThermalTier::Light, true));
+    RYK_CHECK(!shouldEnableRtSkyVisibilityBounce(ThermalTier::Moderate, true));
+    RYK_CHECK(!shouldEnableRtSkyVisibilityBounce(ThermalTier::Severe, true));
+    RYK_CHECK(!shouldEnableRtSkyVisibilityBounce(ThermalTier::Nominal, false));
+
+    // 3. GGX roughness-cone perturbation stays strictly in upper hemisphere & converges to mirror for low roughness
+    const Vec3 V = normalize({0.0f, 0.5f, 0.866f});
+    const Vec3 N = {0.0f, 1.0f, 0.0f};
+    const Vec3 mirrorR = computeRtGgxReflectionRayHost(V, N, 0.02f, {0.35f, 0.72f});
+    const Vec3 glossyR = computeRtGgxReflectionRayHost(V, N, 0.16f, {0.35f, 0.72f});
+    RYK_CHECK(dot(mirrorR, N) > 0.45f);
+    RYK_CHECK(dot(glossyR, N) > 0.02f);
+    RYK_CHECK(length(glossyR - mirrorR) > 1e-4f); // Non-trivial roughness cone perturbation
+    // Grazing angle + extreme xi must still produce valid finite upper-hemisphere ray
+    const Vec3 grazingR = computeRtGgxReflectionRayHost(normalize({0.0f, 0.08f, 0.996f}), N, 0.35f, {0.99f, 0.99f});
+    RYK_CHECK(std::isfinite(grazingR.x) && std::isfinite(grazingR.y) && std::isfinite(grazingR.z));
+    RYK_CHECK(dot(grazingR, N) > 0.02f);
+}
+
+void testPhase11MultiEmitterDopplerAndWetTireAudioDsp() {
+    using namespace ryokuen::audio;
+    using namespace ryokuen::math;
+
+    static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+                  "SpatialAudioParams must remain lock-free trivially copyable POD");
+
+    // 1. Zero-allocation nearest-4 moving traffic emitter selection filters stopped & out-of-range vehicles (Q104:A)
+    const std::array<TrafficAudioCandidate, 6> candidates{{
+        {{0.0f, 0.0f, -60.0f}, 12.0f, 0.0f, false},   // 60m moving
+        {{0.0f, 0.0f, -8.0f}, 14.0f, 0.0f, true},     // stopped at signal -> excluded
+        {{3.6f, 0.0f, -15.0f}, 11.0f, kPi, false},    // 15.4m moving (nearest #1)
+        {{-3.6f, 0.0f, -25.0f}, 13.0f, 0.0f, false},  // 25.2m moving (#2)
+        {{3.6f, 0.0f, -40.0f}, 10.0f, kPi, false},    // 40.1m moving (#3)
+        {{0.0f, 0.0f, -110.0f}, 15.0f, 0.0f, false}   // 110m > 75m maxRange -> excluded
+    }};
+    std::array<TrafficAudioEmitter, kMaxTrafficAudioEmitters> selected{};
+    const uint32_t selCount = selectNearestTrafficAudioEmitters({0.0f, 1.7f, 0.0f}, candidates, selected, 75.0f);
+    RYK_CHECK(selCount == 4U);
+    RYK_CHECK(selected[0].active == 1U && std::fabs(selected[0].position.z + 15.0f) < 0.1f);
+    RYK_CHECK(selected[1].active == 1U && std::fabs(selected[1].position.z + 25.0f) < 0.1f);
+    RYK_CHECK(selected[2].active == 1U && std::fabs(selected[2].position.z + 40.0f) < 0.1f);
+    RYK_CHECK(selected[3].active == 1U && std::fabs(selected[3].position.z + 60.0f) < 0.1f);
+    // Heading kPi moves along +Z, heading 0 moves along -Z
+    RYK_CHECK(selected[0].velocity.z > 10.0f);
+    RYK_CHECK(selected[1].velocity.z < -10.0f);
+
+    // 2. Multi-emitter spatial audio + wet-asphalt tire hydroplaning + ABS/drift screech energy monotonicity
+    SpatialAudioEngine dryEngine{};
+    SpatialAudioParams dryP{};
+    dryP.inVehicle = true;
+    dryP.rainWetness = 0.0f;
+    dryP.engineRpm = 2400.0f;
+    dryP.vehicleSpeedKmh = 95.0f;
+    dryP.vehicleLateralG = 0.1f;
+    dryP.absOrDriftActive = false;
+    dryEngine.updateListenerParams(dryP);
+    std::vector<float> dryBuf(1024U * 2U, 0.0f);
+    dryEngine.renderStereoFrames(dryBuf);
+    const auto drySnap = dryEngine.latestReactiveSnapshot();
+
+    SpatialAudioEngine wetDriftEngine{};
+    SpatialAudioParams wetP = dryP;
+    wetP.rainWetness = 0.90f;
+    wetP.vehicleLateralG = 1.15f;
+    wetP.absOrDriftActive = true;
+    wetP.zone = AcousticZone::UnderpassEcho;
+    wetP.activeTrafficEmitterCount = selCount;
+    wetP.trafficEmitters = selected;
+    wetDriftEngine.updateListenerParams(wetP);
+    std::vector<float> wetBuf(1024U * 2U, 0.0f);
+    wetDriftEngine.renderStereoFrames(wetBuf);
+    const auto wetSnap = wetDriftEngine.latestReactiveSnapshot();
+
+    RYK_CHECK(wetSnap.rainImpactEnergy > drySnap.rainImpactEnergy);
+    RYK_CHECK(wetSnap.engineHarmonicEnergy > drySnap.engineHarmonicEnergy);
+    RYK_CHECK(wetSnap.lowFreqRumbleEnergy > drySnap.lowFreqRumbleEnergy);
+
+    // 3. Adversarial NaN/Inf/extreme input immunity: output strictly finite and soft-limited to [-1, 1] (Q105:A)
+    SpatialAudioEngine advEngine{};
+    SpatialAudioParams advP{};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    advP.listenerPos = {qnan, inf, -inf};
+    advP.listenerForward = {0.0f, 0.0f, 0.0f};
+    advP.rainWetness = qnan;
+    advP.engineRpm = inf;
+    advP.inVehicle = true;
+    advP.vehicleSpeedKmh = inf;
+    advP.vehicleLateralG = qnan;
+    advP.absOrDriftActive = true;
+    advP.activeTrafficEmitterCount = 99U; // Out-of-bounds count must clamp safely to kMaxTrafficAudioEmitters
+    advP.trafficEmitters[0] = {{qnan, 0.0f, 0.0f}, {inf, 0.0f, 0.0f}, inf, 1U};
+    advEngine.updateListenerParams(advP);
+    std::vector<float> advBuf(512U * 2U, 0.0f);
+    advEngine.renderStereoFrames(advBuf);
+    bool allFiniteClamped = true;
+    for (float s : advBuf) {
+        if (!std::isfinite(s) || std::fabs(s) > 1.0f) {
+            allFiniteClamped = false;
+            break;
+        }
+    }
+    RYK_CHECK(allFiniteClamped);
+}
+
+void testPhase11AAudioExclusiveFallbackPolicy() {
+    using namespace ryokuen::audio;
+
+    // 1. EXCLUSIVE succeeds on first try -> no fallback to SHARED (Q104:A)
+    uint32_t attempts = 0U;
+    const auto excRes = openAudioStreamWithFallback([&](AudioSharingMode mode) -> bool {
+        ++attempts;
+        return mode == AudioSharingMode::Exclusive;
+    });
+    RYK_CHECK(excRes.opened && excRes.activeMode == AudioSharingMode::Exclusive && !excRes.fellBackToShared);
+    RYK_CHECK(attempts == 1U);
+
+    // 2. EXCLUSIVE rejected by HAL -> immediate fallback to SHARED
+    uint32_t fbAttempts = 0U;
+    const auto fbRes = openAudioStreamWithFallback([&](AudioSharingMode mode) -> bool {
+        ++fbAttempts;
+        return mode == AudioSharingMode::Shared;
+    });
+    RYK_CHECK(fbRes.opened && fbRes.activeMode == AudioSharingMode::Shared && fbRes.fellBackToShared);
+    RYK_CHECK(fbAttempts == 2U);
+
+    // 3. Both modes fail -> cleanly reports closed / Uninitialized
+    const auto failRes = openAudioStreamWithFallback([](AudioSharingMode /*mode*/) -> bool {
+        return false;
+    });
+    RYK_CHECK(!failRes.opened && failRes.activeMode == AudioSharingMode::Uninitialized);
+
+    // 4. Double-buffer burst sizing bounds (2 * framesPerBurst clamped safely to stream capacity)
+    RYK_CHECK(computeDoubleBufferFrames(192, 1024) == 384);
+    RYK_CHECK(computeDoubleBufferFrames(192, 256) == 256);
+    RYK_CHECK(computeDoubleBufferFrames(0, 1024) == 0);
+    RYK_CHECK(computeDoubleBufferFrames(192, -1) == 0);
+}
+
+void testPhase12DynamicSsrStepBudgetAndTriangularOledDither() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+
+    // 1. Dynamic RenderGraphSchedule::ssrMaxSteps clamped strictly to [4..32] (Q107:A)
+    auto emptySkySampler = [](ryokuen::math::Vec2 /*uv*/, uint32_t /*mip*/, const void* /*ctx*/) noexcept -> float {
+        return 0.0f; // All geometry behind ray -> forces traversal to run until step budget or t>=1
+    };
+
+    // Use a very small step span so traversal hits the dynamic step budget before t reaches 1.0
+    HiZSsrTraversalInput baseIn{};
+    baseIn.rayStartUvZ = {0.10f, 0.50f, 0.50f};
+    baseIn.rayEndUvZ   = {0.95f, 0.50f, 0.45f};
+    baseIn.halfRenderWidth = 640U;
+    baseIn.halfRenderHeight = 360U;
+    baseIn.maxHiZMip = 0U; // Mip 0 only -> 1 texel per step -> hits step cap deterministically
+    baseIn.sampleClosestReverseZ = emptySkySampler;
+
+    baseIn.maxSteps = 0U; // Below floor -> clamps to kMinHiZSsrSteps (4)
+    const auto floorRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(floorRes.stepsExecuted == kMinHiZSsrSteps);
+
+    baseIn.maxSteps = 12U; // Balanced tier budget
+    const auto balRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(balRes.stepsExecuted == 12U);
+
+    baseIn.maxSteps = 16U; // High tier budget
+    const auto highRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(highRes.stepsExecuted == 16U);
+
+    baseIn.maxSteps = 28U; // Ultra tier budget
+    const auto ultraRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(ultraRes.stepsExecuted == 28U);
+
+    baseIn.maxSteps = 999U; // Above ceiling -> clamps strictly to kMaxHiZSsrSteps (32 TDR cap)
+    const auto capRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(capRes.stepsExecuted == kMaxHiZSsrSteps);
+
+    // Confirm RenderGraphGovernor schedule budgets align with dynamic SSR clamping
+    RenderGraphGovernor gov{};
+    QualityControlState nom{};
+    nom.tier = ThermalTier::Nominal;
+    nom.targetFps = 60U;
+    const auto schedNom = gov.evaluate(8.0f, 8.0f, nom, false, true);
+    RYK_CHECK(schedNom.ssrMaxSteps == 28U);
+
+    // 2. Bit-depth-aware Triangular-PDF OLED dithering bounds, zero-mean symmetry & NaN safety (Q107:A)
+    double sumSdr = 0.0;
+    double sumPq = 0.0;
+    bool sdrBoundsOk = true;
+    bool pqBoundsOk = true;
+    constexpr int kPatch = 64;
+    for (int y = 0; y < kPatch; ++y) {
+        for (int x = 0; x < kPatch; ++x) {
+            const float dSdr = computeTriangularOledDitherHost(static_cast<float>(x), static_cast<float>(y), 42U, false);
+            const float dPq = computeTriangularOledDitherHost(static_cast<float>(x), static_cast<float>(y), 42U, true);
+            if (!std::isfinite(dSdr) || std::fabs(dSdr) > (1.0f / 255.0f) + 1e-7f) {
+                sdrBoundsOk = false;
+            }
+            if (!std::isfinite(dPq) || std::fabs(dPq) > (1.0f / 1023.0f) + 1e-7f) {
+                pqBoundsOk = false;
+            }
+            sumSdr += static_cast<double>(dSdr);
+            sumPq += static_cast<double>(dPq);
+        }
+    }
+    RYK_CHECK(sdrBoundsOk);
+    RYK_CHECK(pqBoundsOk);
+    const double meanSdr = sumSdr / static_cast<double>(kPatch * kPatch);
+    const double meanPq = sumPq / static_cast<double>(kPatch * kPatch);
+    RYK_CHECK(std::fabs(meanSdr) < 0.0005);
+    RYK_CHECK(std::fabs(meanPq) < 0.0002);
+
+    // Temporal decorrelation across frame phase + NaN/Inf safety
+    const float p0 = computeTriangularOledDitherHost(123.0f, 77.0f, 10U, false);
+    const float p1 = computeTriangularOledDitherHost(123.0f, 77.0f, 11U, false);
+    RYK_CHECK(std::fabs(p0 - p1) > 1e-6f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    RYK_CHECK(computeTriangularOledDitherHost(qnan, 10.0f, 1U, false) == 0.0f);
+    RYK_CHECK(computeTriangularOledDitherHost(10.0f, inf, 1U, true) == 0.0f);
+}
+
+void testPhase12StormLightningAndDelayedThunderAcoustics() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+    using namespace ryokuen::audio;
+
+    // 1. Dry/light-rain weather (< 0.72) never fires lightning strikes (Q108:A)
+    StormLightningScheduler drySched(12345U);
+    for (int i = 0; i < 400; ++i) {
+        const auto st = drySched.update(0.05f, 0.55f, ThermalTier::Nominal);
+        RYK_CHECK(st.flashIntensity == 0.0f && st.thunderTriggerGain == 0.0f);
+    }
+    RYK_CHECK(drySched.totalStrikes() == 0U);
+
+    // 2. Severe thermal tier suppresses lightning strikes & zeroes flash immediately (no odd-frame Sky LUT override)
+    StormLightningScheduler severeSched(12345U);
+    for (int i = 0; i < 400; ++i) {
+        const auto st = severeSched.update(0.05f, 0.95f, ThermalTier::Severe);
+        RYK_CHECK(st.flashIntensity == 0.0f);
+    }
+    RYK_CHECK(severeSched.totalStrikes() == 0U);
+
+    // 3. Heavy storm (>= 0.72, Nominal) triggers strike flash and delayed thunder at t ~= d / 343 m/s
+    StormLightningScheduler stormSched(0xCAFEBABEU);
+    bool sawStrike = false;
+    bool sawThunder = false;
+    float strikeTime = 0.0f;
+    float thunderTime = 0.0f;
+    float recordedDist = 0.0f;
+    float peakFlash = 0.0f;
+    float decayedFlash = 1.0f;
+    float elapsed = 0.0f;
+    for (int i = 0; i < 300; ++i) {
+        elapsed += 0.05f;
+        const auto st = stormSched.update(0.05f, 0.88f, ThermalTier::Nominal);
+        if (!sawStrike && st.totalStrikes == 1U) {
+            sawStrike = true;
+            strikeTime = elapsed;
+            recordedDist = st.thunderDistanceMeters;
+            peakFlash = st.flashIntensity;
+        } else if (sawStrike && !sawThunder) {
+            decayedFlash = std::min(decayedFlash, st.flashIntensity);
+        }
+        if (st.thunderTriggerGain > 0.0f) {
+            sawThunder = true;
+            thunderTime = elapsed;
+            RYK_CHECK(st.thunderTriggerGain >= 0.35f && st.thunderTriggerGain <= 1.0f);
+            RYK_CHECK(std::fabs(st.thunderAzimuthRad) <= ryokuen::math::kPi + 1e-4f);
+            break;
+        }
+    }
+    RYK_CHECK(sawStrike && sawThunder);
+    RYK_CHECK(peakFlash >= 0.99f && decayedFlash < peakFlash);
+    RYK_CHECK(recordedDist >= 350.0f && recordedDist <= 1400.0f);
+    const float expectedDelay = recordedDist / StormLightningScheduler::kSpeedOfSoundMps;
+    const float measuredDelay = thunderTime - strikeTime;
+    RYK_CHECK(std::fabs(measuredDelay - expectedDelay) < 0.12f); // Within ~2 simulation ticks
+
+    // 4. Delayed thunder impulse triggers rolling sub-bass rumble cleanly in SpatialAudioEngine
+    SpatialAudioEngine quietEng{};
+    SpatialAudioParams quietP{};
+    quietP.rainWetness = 0.0f;
+    quietEng.updateListenerParams(quietP);
+    std::vector<float> quietBuf(1024U * 2U, 0.0f);
+    quietEng.renderStereoFrames(quietBuf);
+    const auto quietSnap = quietEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine thunderEng{};
+    SpatialAudioParams thunderP = quietP;
+    thunderP.thunderEventId = 1U;
+    thunderP.thunderGain = 0.92f;
+    thunderP.thunderPan = -0.55f;
+    thunderEng.updateListenerParams(thunderP);
+    std::vector<float> thunderBuf(1024U * 2U, 0.0f);
+    thunderEng.renderStereoFrames(thunderBuf);
+    const auto thunderSnap = thunderEng.latestReactiveSnapshot();
+    RYK_CHECK(thunderSnap.lowFreqRumbleEnergy > quietSnap.lowFreqRumbleEnergy + 0.05f);
+}
+
+void testPhase12VehicleCollisionFootstepsAndTriangulation() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::gameplay;
+    using namespace ryokuen::math;
+
+    // 1. Static AABB wall impact reports positive lastImpactSpeedMs & continuous haptic intensity (Q109:A)
+    VehiclePhysics car{};
+    car.reset({0.0f, 0.0f, 0.0f}, 0.0f); // Facing -Z
+    const std::array<AabbCollider, 1> wall{{
+        {{-6.0f, 0.0f, -12.0f}, {6.0f, 4.0f, -9.0f}, false}
+    }};
+    VehicleInput accel{};
+    accel.throttle = 1.0f;
+    float maxWallImpact = 0.0f;
+    for (int i = 0; i < 90; ++i) {
+        car.step(0.03f, accel, 0.1f, wall);
+        maxWallImpact = std::max(maxWallImpact, car.cockpit().lastImpactSpeedMs);
+        if (maxWallImpact > 2.0f) {
+            break;
+        }
+    }
+    RYK_CHECK(maxWallImpact > 2.0f);
+    const float wallHaptic = VehiclePhysics::computeImpactHapticIntensity01(maxWallImpact);
+    RYK_CHECK(wallHaptic >= 0.15f && wallHaptic <= 1.0f);
+    RYK_CHECK(VehiclePhysics::computeImpactHapticIntensity01(0.5f) == 0.0f);
+    RYK_CHECK(VehiclePhysics::computeImpactHapticIntensity01(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+
+    // 2. Player-vs-NPC traffic vehicle collision separation & closing speed impulse telemetry (Q109:A)
+    VehiclePhysics car2{};
+    car2.reset({0.0f, 0.0f, 0.0f}, 0.0f); // Facing -Z
+    const std::array<DynamicVehicleObstacle, 1> oncomingNpc{{
+        {{0.0f, 0.0f, -11.0f}, {0.0f, 0.0f, 8.0f}, 1.55f} // Moving +Z toward player
+    }};
+    bool hitNpc = false;
+    float npcImpactSpeed = 0.0f;
+    for (int i = 0; i < 90; ++i) {
+        car2.step(0.03f, accel, 0.15f, {}, oncomingNpc);
+        if (car2.cockpit().hitTrafficVehicle) {
+            hitNpc = true;
+            npcImpactSpeed = std::max(npcImpactSpeed, car2.cockpit().lastImpactSpeedMs);
+            break;
+        }
+    }
+    RYK_CHECK(hitNpc);
+    RYK_CHECK(npcImpactSpeed > 8.0f); // Relative head-on closing speed exceeds oncoming NPC speed
+    const float sepDist = length(Vec3{car2.position().x - oncomingNpc[0].position.x, 0.0f,
+                                      car2.position().z - oncomingNpc[0].position.z});
+    RYK_CHECK(sepDist >= 2.75f); // Cleanly pushed outside kCarRadius(1.25) + obsRadius(1.55)
+
+    // 3. FirstPersonController wet-asphalt footstep cadence & left/right alternation (Q109:A)
+    FirstPersonController fps{};
+    PlayerInputState idleIn{};
+    fps.update(0.03f, idleIn, {});
+    RYK_CHECK(!fps.footstepTriggered() && fps.footstepIntensity() == 0.0f);
+
+    PlayerInputState walkIn{};
+    walkIn.moveForward = 1.0f;
+    uint32_t walkSteps = 0U;
+    bool sawLeftFoot = false;
+    bool sawRightFoot = false;
+    float walkIntensity = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        fps.update(0.025f, walkIn, {});
+        if (fps.footstepTriggered()) {
+            ++walkSteps;
+            walkIntensity = fps.footstepIntensity();
+            if (fps.footstepRightFoot()) sawRightFoot = true;
+            else sawLeftFoot = true;
+        }
+    }
+    RYK_CHECK(walkSteps >= 2U && sawLeftFoot && sawRightFoot);
+    RYK_CHECK(std::fabs(walkIntensity - 0.65f) < 1e-4f);
+
+    PlayerInputState sprintIn{};
+    sprintIn.moveForward = 1.0f;
+    sprintIn.sprint = true;
+    float sprintIntensity = 0.0f;
+    for (int i = 0; i < 40; ++i) {
+        fps.update(0.025f, sprintIn, {});
+        if (fps.footstepTriggered()) {
+            sprintIntensity = fps.footstepIntensity();
+            break;
+        }
+    }
+    RYK_CHECK(sprintIntensity > walkIntensity);
+
+    // 4. MissionDirector continuous proximity & bearing triangulation signal monotonicity (Q109:A)
+    MissionDirector md{};
+    // Act 1 node 0 sits at {0, 3.2, -48} (node 1 at {24, 4.0, -12}); at {0, 1.7, -35} node 0 is strictly nearest along -Z
+    md.update(0.016f, {0.0f, 1.7f, 120.0f}, {0.0f, 0.0f, -1.0f}); // Far, facing target
+    const float farSignal = md.scannerRenderState().triangulationSignal01;
+    md.update(0.016f, {0.0f, 1.7f, -35.0f}, {0.0f, 0.0f, 1.0f});  // Near node 0, facing AWAY (+Z)
+    const float nearAwaySignal = md.scannerRenderState().triangulationSignal01;
+    md.update(0.016f, {0.0f, 1.7f, -35.0f}, {0.0f, 0.0f, -1.0f}); // Near node 0, facing directly AT (-Z)
+    const float nearFacingSignal = md.scannerRenderState().triangulationSignal01;
+
+    RYK_CHECK(farSignal > 0.0f && farSignal < nearAwaySignal);
+    RYK_CHECK(nearFacingSignal > nearAwaySignal);
+    RYK_CHECK(nearFacingSignal <= 1.0f && md.scannerRenderState().targetBearingCos > 0.99f);
+    const std::string hudObj = md.objectiveSummary({0.0f, 1.7f, -35.0f});
+    RYK_CHECK(hudObj.find("SIG=") != std::string::npos);
+}
+
+void testPhase12AudioImpulseBoundarySanitizationAndMix() {
+    using namespace ryokuen::audio;
+
+    static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+                  "SpatialAudioParams must remain lock-free trivially copyable POD in Phase 12");
+
+    // 1. Vehicle collision thud & wet-asphalt footstep splash each raise target acoustic band
+    SpatialAudioEngine baseEng{};
+    SpatialAudioParams baseP{};
+    baseP.rainWetness = 0.0f;
+    baseP.inVehicle = false;
+    baseEng.updateListenerParams(baseP);
+    std::vector<float> baseBuf(512U * 2U, 0.0f);
+    baseEng.renderStereoFrames(baseBuf);
+    const auto baseSnap = baseEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine impEng{};
+    SpatialAudioParams impP = baseP;
+    impP.impactEventId = 1U;
+    impP.impactIntensity = 0.85f;
+    impEng.updateListenerParams(impP);
+    std::vector<float> impBuf(512U * 2U, 0.0f);
+    impEng.renderStereoFrames(impBuf);
+    const auto impSnap = impEng.latestReactiveSnapshot();
+    RYK_CHECK(impSnap.lowFreqRumbleEnergy > baseSnap.lowFreqRumbleEnergy + 0.05f);
+
+    SpatialAudioEngine footEng{};
+    SpatialAudioParams footP = baseP;
+    footP.rainWetness = 0.85f;
+    footP.footstepEventId = 1U;
+    footP.footstepIntensity = 1.0f;
+    footP.footstepPan = 0.18f;
+    footEng.updateListenerParams(footP);
+    std::vector<float> footBuf(512U * 2U, 0.0f);
+    footEng.renderStereoFrames(footBuf);
+    const auto footSnap = footEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine rainOnlyEng{};
+    SpatialAudioParams rainOnlyP = baseP;
+    rainOnlyP.rainWetness = 0.85f;
+    rainOnlyEng.updateListenerParams(rainOnlyP);
+    std::vector<float> rainOnlyBuf(512U * 2U, 0.0f);
+    rainOnlyEng.renderStereoFrames(rainOnlyBuf);
+    const auto rainOnlySnap = rainOnlyEng.latestReactiveSnapshot();
+    RYK_CHECK(footSnap.rainImpactEnergy > rainOnlySnap.rainImpactEnergy);
+
+    // 2. Adversarial NaN/Inf/out-of-range Phase 12 impulse boundary sanitization (Q110:A)
+    SpatialAudioEngine advEng{};
+    SpatialAudioParams advP{};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    advP.thunderEventId = 1U;
+    advP.thunderGain = inf;
+    advP.thunderPan = qnan;
+    advP.impactEventId = 2U;
+    advP.impactIntensity = -inf;
+    advP.footstepEventId = 3U;
+    advP.footstepIntensity = 9999.0f;
+    advP.footstepPan = inf;
+    advEng.updateListenerParams(advP);
+    std::vector<float> advBuf(512U * 2U, 0.0f);
+    advEng.renderStereoFrames(advBuf);
+    bool allClean = true;
+    for (float s : advBuf) {
+        if (!std::isfinite(s) || std::fabs(s) > 1.0f) {
+            allClean = false;
+            break;
+        }
+    }
+    RYK_CHECK(allClean);
+}
+
+void testPhase13UnderpassDryShelterAndLightningIrradianceBounds() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Concrete underpass dry-asphalt shelter transition (Q112:A)
+    const float dryDeep = computeUnderpassDryShelterHost({0.0f, 0.2f, -55.0f});
+    const float dryApron = computeUnderpassDryShelterHost({0.0f, 0.2f, -45.8f});
+    const float dryOpen = computeUnderpassDryShelterHost({0.0f, 0.2f, -20.0f});
+    const float dryOverpassTop = computeUnderpassDryShelterHost({0.0f, 12.0f, -55.0f});
+    RYK_CHECK(std::fabs(dryDeep - 1.0f) < 1e-4f);
+    RYK_CHECK(dryApron > 0.10f && dryApron < 0.90f);
+    RYK_CHECK(std::fabs(dryOpen) < 1e-4f);
+    RYK_CHECK(std::fabs(dryOverpassTop) < 1e-4f);
+
+    const float wetUnder = computeEffectiveAsphaltWetnessHost({0.0f, 0.2f, -55.0f}, 0.90f);
+    const float wetOpen = computeEffectiveAsphaltWetnessHost({0.0f, 0.2f, -20.0f}, 0.90f);
+    RYK_CHECK(wetUnder < 0.12f);
+    RYK_CHECK(std::fabs(wetOpen - 0.90f) < 1e-4f);
+
+    // 2. Zero-UBO storm lightning surface irradiance bounds & underpass attenuation (Q112:A)
+    const float openFlash = computeLightningSurfaceIrradianceHost(1.0f, {0.0f, 0.2f, -20.0f}, 1.0f, 0.90f);
+    const float underFlash = computeLightningSurfaceIrradianceHost(1.0f, {0.0f, 0.2f, -55.0f}, 1.0f, 0.90f);
+    const float wallFlash = computeLightningSurfaceIrradianceHost(1.0f, {0.0f, 2.0f, -20.0f}, 0.0f, 0.90f);
+    const float zeroFlash = computeLightningSurfaceIrradianceHost(0.0f, {0.0f, 0.2f, -20.0f}, 1.0f, 0.90f);
+    RYK_CHECK(openFlash > 0.5f && openFlash <= 12.0f);
+    RYK_CHECK(underFlash > 0.0f && underFlash < openFlash * 0.30f);
+    RYK_CHECK(wallFlash > 0.0f && wallFlash < openFlash);
+    RYK_CHECK(zeroFlash == 0.0f);
+
+    // 3. Adversarial NaN/Inf/negative lightning & position safety (FP16 overflow prevention)
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    RYK_CHECK(computeUnderpassDryShelterHost({qnan, qnan, qnan}) == 0.0f);
+    RYK_CHECK(computeEffectiveAsphaltWetnessHost({0.0f, 0.0f, 0.0f}, qnan) == 0.0f);
+    RYK_CHECK(computeLightningSurfaceIrradianceHost(qnan, {0.0f, 0.0f, 0.0f}, 1.0f, 1.0f) == 0.0f);
+    RYK_CHECK(computeLightningSurfaceIrradianceHost(inf, {0.0f, 0.0f, 0.0f}, 1.0f, 1.0f) == 0.0f);
+    const float clampedHigh = computeLightningSurfaceIrradianceHost(999.0f, {0.0f, 0.0f, 0.0f}, 1.0f, 1.0f);
+    RYK_CHECK(std::isfinite(clampedHigh) && clampedHigh > 0.0f && clampedHigh <= 12.0f);
+}
+
+void testPhase13ZeroAllocSpatialGridReactiveBrakingHornAndPedEvasion() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    CrowdTrafficSimulation sim{};
+    sim.initialize(48U, 8U);
+
+    // 1. Multi-frame stability + adversarial NaN/Inf context resilience (zero heap spatial hash, Q113:A)
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    PlayerTrafficContext badCtx{};
+    badCtx.vehiclePosition = {qnan, 0.0f, qnan};
+    badCtx.vehicleVelocity = {qnan, 0.0f, qnan};
+    badCtx.vehicleActive = true;
+    sim.step(1.0f / 30.0f, 0U, {qnan, 0.0f, 0.0f}, qnan, badCtx);
+    bool allFiniteAfterNan = true;
+    for (const auto& p : sim.pedestrians()) {
+        if (!std::isfinite(p.position.x) || !std::isfinite(p.position.z)) allFiniteAfterNan = false;
+    }
+    for (const auto& c : sim.trafficVehicles()) {
+        if (!std::isfinite(c.position.x) || !std::isfinite(c.position.z) || !std::isfinite(c.speedMs)) allFiniteAfterNan = false;
+    }
+    RYK_CHECK(allFiniteAfterNan);
+
+    // 2. NPC traffic emergency braking & cooldown-gated horn when player vehicle blocks lane ahead (Q113:A)
+    CrowdTrafficSimulation brakeSim{};
+    brakeSim.initialize(12U, 8U);
+    const auto& carsInit = brakeSim.trafficVehicles();
+    RYK_CHECK(!carsInit.empty());
+    const TrafficVehicleAgent leadCar = carsInit[0]; // lane 0 northbound (-Z) at x=-3.6
+    const float dirZ = (leadCar.laneIndex == 0U) ? -1.0f : 1.0f;
+    const Vec3 blockerPos{leadCar.position.x, 0.0f, leadCar.position.z + dirZ * 8.0f};
+    PlayerTrafficContext blockCtx{};
+    blockCtx.vehiclePosition = blockerPos;
+    blockCtx.vehicleVelocity = {0.0f, 0.0f, 0.0f};
+    blockCtx.playerInVehicle = true;
+    blockCtx.vehicleActive = true;
+
+    bool sawEmergencyBrake = false;
+    bool sawHorn = false;
+    uint32_t hornFramesWithin1Sec = 0U;
+    float speedAfterBraking = leadCar.speedMs;
+    for (uint32_t f = 0U; f < 30U; ++f) {
+        brakeSim.step(1.0f / 30.0f, f, blockerPos, 0.65f, blockCtx);
+        if (brakeSim.trafficVehicles()[0].emergencyBraking) {
+            sawEmergencyBrake = true;
+        }
+        if (brakeSim.hornTriggered()) {
+            sawHorn = true;
+            ++hornFramesWithin1Sec;
+            RYK_CHECK(brakeSim.hornIntensity() >= 0.35f && brakeSim.hornIntensity() <= 1.0f);
+        }
+        speedAfterBraking = brakeSim.trafficVehicles()[0].speedMs;
+    }
+    RYK_CHECK(sawEmergencyBrake);
+    RYK_CHECK(sawHorn);
+    RYK_CHECK(hornFramesWithin1Sec == 1U); // 2.6s cooldown suppresses repeated horn spam
+    RYK_CHECK(speedAfterBraking < 0.25f);  // Sharp emergency stop from ~11.5 m/s within 1s
+
+    // 3. Pedestrian high-speed vehicle evasion corridor (Q113:A)
+    CrowdTrafficSimulation evadeSim{};
+    evadeSim.initialize(24U, 4U);
+    const Vec3 targetPedPos = evadeSim.pedestrians()[0].position;
+    // Place fast player car 8m behind pedestrian heading directly toward pedestrian along -Z at 18 m/s
+    PlayerTrafficContext fastCarCtx{};
+    fastCarCtx.vehiclePosition = {targetPedPos.x - 0.8f, 0.0f, targetPedPos.z + 8.0f};
+    fastCarCtx.vehicleVelocity = {0.0f, 0.0f, -18.0f};
+    fastCarCtx.playerInVehicle = true;
+    fastCarCtx.vehicleActive = true;
+
+    evadeSim.step(1.0f / 30.0f, 0U, fastCarCtx.vehiclePosition, 0.0f, fastCarCtx);
+    const auto& pedAfter = evadeSim.pedestrians()[0];
+    RYK_CHECK(pedAfter.evadingVehicle);
+    RYK_CHECK(pedAfter.updateTier == 0U);
+    RYK_CHECK(pedAfter.velocity.x > 1.5f); // Sidestepping away from car centerline (+X)
+    RYK_CHECK(length(pedAfter.velocity) >= 2.8f); // Panic dodge speed boost over normal 1.35 m/s walk
+}
+
+void testPhase13DualToneTrafficHornAudioDspAndSanitization() {
+    using namespace ryokuen::audio;
+
+    static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+                  "SpatialAudioParams must remain lock-free trivially copyable POD in Phase 13");
+
+    // 1. Dual-tone warning horn raises engine/harmonic reactive energy & pans stereo cleanly (Q113:A)
+    SpatialAudioEngine quietEng{};
+    SpatialAudioParams quietP{};
+    quietP.rainWetness = 0.0f;
+    quietP.inVehicle = false;
+    quietEng.updateListenerParams(quietP);
+    std::vector<float> quietBuf(512U * 2U, 0.0f);
+    quietEng.renderStereoFrames(quietBuf);
+    const auto quietSnap = quietEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine hornEng{};
+    SpatialAudioParams hornP = quietP;
+    hornP.hornEventId = 1U;
+    hornP.hornGain = 0.90f;
+    hornP.hornPan = 0.85f; // Skewed right
+    hornEng.updateListenerParams(hornP);
+    std::vector<float> hornBuf(512U * 2U, 0.0f);
+    hornEng.renderStereoFrames(hornBuf);
+    const auto hornSnap = hornEng.latestReactiveSnapshot();
+    RYK_CHECK(hornSnap.engineHarmonicEnergy > quietSnap.engineHarmonicEnergy + 0.10f);
+
+    double energyL = 0.0;
+    double energyR = 0.0;
+    for (size_t i = 0U; i < 512U; ++i) {
+        energyL += std::fabs(hornBuf[i * 2U]);
+        energyR += std::fabs(hornBuf[i * 2U + 1U]);
+    }
+    RYK_CHECK(energyR > energyL * 1.8);
+
+    // 2. Adversarial NaN/Inf/out-of-range horn boundary sanitization
+    SpatialAudioEngine advEng{};
+    SpatialAudioParams advP{};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    advP.hornEventId = 5U;
+    advP.hornGain = inf;
+    advP.hornPan = qnan;
+    advEng.updateListenerParams(advP);
+    std::vector<float> advBuf(512U * 2U, 0.0f);
+    advEng.renderStereoFrames(advBuf);
+    bool allClean = true;
+    for (float s : advBuf) {
+        if (!std::isfinite(s) || std::fabs(s) > 1.0f) {
+            allClean = false;
+            break;
+        }
+    }
+    RYK_CHECK(allClean);
+}
+
+void testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    // 1. Save Schema v4 (124B + FIPS 180-4 SHA-256) vehicle pose & inVehicle round-trip (Q114:A)
+    SaveStatePayload orig{};
+    orig.activeChapter = 4U;
+    orig.playerX = 120.5f;
+    orig.playerY = 0.0f;
+    orig.playerZ = -240.25f;
+    orig.playerYaw = 1.15f;
+    orig.playerPitch = -0.05f;
+    orig.timeOfDayHours = 21.5f;
+    orig.rainWetness = 0.85f;
+    orig.preferredFps = 60U;
+    orig.saveGeneration = 15ULL;
+    orig.vehicleX = 132.0f;
+    orig.vehicleY = 0.0f;
+    orig.vehicleZ = -236.5f;
+    orig.vehicleYaw = 1.57f;
+    orig.inVehicle = 1U;
+
+    const auto blob = SaveSerializer::serialize(orig);
+    RYK_CHECK(blob.size() == SaveSerializer::kV4SerializedSize);
+
+    SaveStatePayload restored{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(blob, 15ULL, restored));
+    RYK_CHECK(restored.schemaVersion == 4U);
+    RYK_CHECK(std::fabs(restored.vehicleX - 132.0f) < 1e-4f);
+    RYK_CHECK(std::fabs(restored.vehicleZ - (-236.5f)) < 1e-4f);
+    RYK_CHECK(std::fabs(restored.vehicleYaw - 1.57f) < 1e-4f);
+    RYK_CHECK(restored.inVehicle == 1U);
+
+    // 2. Single-bit tamper across header, vehicle payload, and SHA-256 digest tail MUST fail closed
+    for (size_t flipIdx : std::array<size_t, 3>{4U, 80U, SaveSerializer::kV4SerializedSize - 1U}) {
+        auto bad = blob;
+        bad[flipIdx] ^= std::byte{0x01};
+        SaveStatePayload dummy{};
+        RYK_CHECK(!SaveSerializer::deserialize(bad, dummy));
+    }
+
+    // 3. Invalid vehicle domain values fail closed
+    SaveStatePayload badInVeh = orig;
+    badInVeh.inVehicle = 2U;
+    RYK_CHECK(!SaveSerializer::deserialize(SaveSerializer::serialize(badInVeh), restored));
+
+    SaveStatePayload badVehCoord = orig;
+    badVehCoord.vehicleX = 950.0f; // Outside 2.25 km^2 world
+    RYK_CHECK(!SaveSerializer::deserialize(SaveSerializer::serialize(badVehCoord), restored));
+
+    SaveStatePayload nanVeh = orig;
+    nanVeh.vehicleYaw = std::numeric_limits<float>::quiet_NaN();
+    RYK_CHECK(!SaveSerializer::deserialize(SaveSerializer::serialize(nanVeh), restored));
+
+    // 4. Collider-safe vehicle spawn resolver prevents building wall-clipping on restore/summon (Q114:A)
+    std::vector<AabbCollider> colliders{
+        {{-10.0f, 0.0f, -10.0f}, {10.0f, 24.0f, 10.0f}, false}
+    };
+    const Vec3 insideBuilding{0.0f, 0.0f, 0.0f};
+    const Vec3 safeSpawn = VehiclePhysics::resolveSafeSpawnPosition(insideBuilding, {0.0f, 0.0f, 14.0f}, colliders);
+    RYK_CHECK(std::isfinite(safeSpawn.x) && std::isfinite(safeSpawn.z));
+    const bool overlapsWall =
+        (safeSpawn.x > -11.65f && safeSpawn.x < 11.65f && safeSpawn.z > -11.65f && safeSpawn.z < 11.65f);
+    RYK_CHECK(!overlapsWall);
+
+    // Already-clear street coordinate is preserved exactly
+    const Vec3 clearStreet{-3.6f, 0.0f, 25.0f};
+    const Vec3 unchanged = VehiclePhysics::resolveSafeSpawnPosition(clearStreet, clearStreet, colliders);
+    RYK_CHECK(std::fabs(unchanged.x - clearStreet.x) < 1e-4f && std::fabs(unchanged.z - clearStreet.z) < 1e-4f);
+
+    // FirstPersonController restores inVehicle state cleanly
+    FirstPersonController fps{};
+    fps.restoreState(safeSpawn, 1.57f, -0.04f, 21.5f, 0.85f, true);
+    RYK_CHECK(fps.inVehicle());
+}
+
+void testPhase14ZeroAllocTop32LightCullerAndBrakeFlare() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    WorldStreamer streamer{};
+    streamer.update({0.0f, 1.7f, 0.0f});
+
+    // Build 64 hero lights + 2 vehicles (cruising vs braking) + streamed district lights (>100 total candidates)
+    std::vector<CityLightGpu> heroLights;
+    heroLights.reserve(65U);
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        CityLightGpu l{};
+        l.posRadius[0] = -40.0f + static_cast<float>(i % 8U) * 12.0f;
+        l.posRadius[1] = 6.0f;
+        l.posRadius[2] = -10.0f - static_cast<float>(i / 8U) * 14.0f;
+        l.posRadius[3] = 18.0f;
+        l.colorIntensity[0] = 0.2f;
+        l.colorIntensity[1] = 0.8f;
+        l.colorIntensity[2] = 1.0f;
+        l.colorIntensity[3] = 14.0f;
+        l.spotDirCosAngle[0] = 0.0f;
+        l.spotDirCosAngle[1] = -1.0f;
+        l.spotDirCosAngle[2] = 0.0f;
+        l.spotDirCosAngle[3] = -2.0f;
+        heroLights.push_back(l);
+    }
+    // Include an adversarial NaN light that must be rejected cleanly without tainting top-32 output
+    CityLightGpu badLight{};
+    badLight.posRadius[0] = std::numeric_limits<float>::quiet_NaN();
+    badLight.posRadius[3] = 20.0f;
+    heroLights.push_back(badLight);
+
+    auto makeVehicleInst = [](float x, float z, bool braking) {
+        DynamicInstanceGpu inst{};
+        Mat4 m{};
+        m.m[12] = x;
+        m.m[13] = 0.0f;
+        m.m[14] = z;
+        std::memcpy(inst.currModel, m.m.data(), 64U);
+        std::memcpy(inst.prevModel, m.m.data(), 64U);
+        inst.meta[0] = 0U;
+        inst.meta[1] = 2U | (braking ? 4U : 0U);
+        return inst;
+    };
+
+    const Vec3 camPos{0.0f, 1.7f, 0.0f};
+    const Mat4 view = lookAt(camPos, {0.0f, 1.7f, -20.0f}, {0.0f, 1.0f, 0.0f});
+    const Mat4 proj = perspectiveReverseZ(1.05f, 16.0f / 9.0f, 0.12f, 2000.0f);
+    const FrustumPlanes frustum = extractVulkanReverseZFrustum(multiply(proj, view));
+
+    // Compare identical vehicle position cruising vs braking
+    const std::array<DynamicInstanceGpu, 1> cruiseVeh{makeVehicleInst(0.0f, -12.0f, false)};
+    const std::array<DynamicInstanceGpu, 1> brakeVeh{makeVehicleInst(0.0f, -12.0f, true)};
+
+    std::array<CityLightGpu, 32> outCruise{};
+    std::array<CityLightGpu, 32> outBrake{};
+    const uint32_t countCruise = buildDynamicUrbanLightList(
+        camPos, frustum, 21.0f, 0.85f, heroLights, cruiseVeh, streamer, 32U, outCruise);
+    const uint32_t countBrake = buildDynamicUrbanLightList(
+        camPos, frustum, 21.0f, 0.85f, heroLights, brakeVeh, streamer, 32U, outBrake);
+
+    RYK_CHECK(countCruise == 32U && countBrake == 32U);
+
+    // Find crimson taillight cone (red-dominant spot with cosOuter ~0.57) in both outputs
+    auto findTailLight = [](const std::array<CityLightGpu, 32>& lights) -> CityLightGpu {
+        for (const auto& l : lights) {
+            if (l.spotDirCosAngle[3] > 0.4f && l.spotDirCosAngle[3] < 0.7f && l.colorIntensity[0] > 0.9f) {
+                return l;
+            }
+        }
+        return CityLightGpu{};
+    };
+    const CityLightGpu cruiseTail = findTailLight(outCruise);
+    const CityLightGpu brakeTail = findTailLight(outBrake);
+    RYK_CHECK(cruiseTail.colorIntensity[3] > 5.0f);
+    RYK_CHECK(brakeTail.colorIntensity[3] > cruiseTail.colorIntensity[3] * 1.8f);
+    RYK_CHECK(brakeTail.posRadius[3] > cruiseTail.posRadius[3] + 3.5f);
+
+    bool allFinite = true;
+    for (const auto& l : outBrake) {
+        if (!std::isfinite(l.posRadius[0]) || !std::isfinite(l.posRadius[3]) ||
+            !std::isfinite(l.colorIntensity[3]) || l.colorIntensity[3] > 48.0f) {
+            allFinite = false;
+            break;
+        }
+    }
+    RYK_CHECK(allFinite);
+}
+
+void testPhase14VehicleBrakeFlagAndPedestrianPanicDodgeAnimation() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    VehiclePhysics car{};
+    car.reset({0.0f, 0.0f, 10.0f}, 0.0f);
+
+    // 1. Pure throttle -> brakingActive == false
+    VehicleInput accelIn{};
+    accelIn.throttle = 0.8f;
+    car.step(1.0f / 30.0f, accelIn, 0.2f, {});
+    RYK_CHECK(!car.cockpit().brakingActive);
+
+    // 2. Brake pedal -> brakingActive == true
+    VehicleInput brakeIn{};
+    brakeIn.brake = 0.75f;
+    car.step(1.0f / 30.0f, brakeIn, 0.2f, {});
+    RYK_CHECK(car.cockpit().brakingActive);
+
+    // 3. Handbrake -> brakingActive == true
+    VehicleInput hbIn{};
+    hbIn.handbrake = true;
+    car.step(1.0f / 30.0f, hbIn, 0.2f, {});
+    RYK_CHECK(car.cockpit().brakingActive);
+
+    // 4. DynamicEntitySceneSync propagates braking bit (0x4) & panic-dodge pedestrian torso lean + flag (0x2)
+    CrowdTrafficSimulation calmSim{};
+    calmSim.initialize(8U, 4U);
+    calmSim.step(1.0f / 30.0f, 0U, {200.0f, 0.0f, 200.0f}, 0.0f);
+
+    DynamicEntitySceneSync calmSync{};
+    calmSync.buildFrameData(car, calmSim, 1.25f);
+    RYK_CHECK(!calmSync.vehicleInstances().empty());
+    RYK_CHECK((calmSync.vehicleInstances()[0].meta[1] & 4U) != 0U); // Player car braking flare active
+    RYK_CHECK((calmSync.pedestrianInstances()[0].meta[1] & 2U) == 0U); // Not evading
+    const Mat4 calmTorso = calmSync.pedestrianBoneMatrices()[1U];
+    RYK_CHECK(std::fabs(calmTorso.m[6]) < 1e-4f); // Upright torso (zero pitch sine)
+
+    // Trigger both NPC emergency braking AND pedestrian high-speed vehicle evasion
+    CrowdTrafficSimulation alertSim{};
+    alertSim.initialize(8U, 4U);
+    const Vec3 ped0Pos = alertSim.pedestrians()[0].position;
+    PlayerTrafficContext dangerCtx{};
+    dangerCtx.vehiclePosition = {ped0Pos.x - 0.5f, 0.0f, ped0Pos.z + 7.5f};
+    dangerCtx.vehicleVelocity = {0.0f, 0.0f, -18.0f};
+    dangerCtx.playerInVehicle = true;
+    dangerCtx.vehicleActive = true;
+    alertSim.step(1.0f / 30.0f, 0U, dangerCtx.vehiclePosition, 0.0f, dangerCtx);
+    RYK_CHECK(alertSim.pedestrians()[0].evadingVehicle);
+
+    // Also verify NPC emergency braking sets meta[1] bit 2 (0x4)
+    CrowdTrafficSimulation npcBrakeSim{};
+    npcBrakeSim.initialize(4U, 4U);
+    const auto leadNpc = npcBrakeSim.trafficVehicles()[0];
+    const float dirZ = (leadNpc.laneIndex == 0U) ? -1.0f : 1.0f;
+    PlayerTrafficContext npcBlockCtx{};
+    npcBlockCtx.vehiclePosition = {leadNpc.position.x, 0.0f, leadNpc.position.z + dirZ * 7.0f};
+    npcBlockCtx.vehicleVelocity = {0.0f, 0.0f, 0.0f};
+    npcBlockCtx.playerInVehicle = true;
+    npcBlockCtx.vehicleActive = true;
+    npcBrakeSim.step(1.0f / 30.0f, 0U, npcBlockCtx.vehiclePosition, 0.0f, npcBlockCtx);
+
+    DynamicEntitySceneSync alertSync{};
+    alertSync.buildFrameData(car, alertSim, 1.25f);
+    RYK_CHECK((alertSync.pedestrianInstances()[0].meta[1] & 2U) != 0U);
+    const Mat4 evadeTorso = alertSync.pedestrianBoneMatrices()[1U];
+    RYK_CHECK(std::fabs(evadeTorso.m[6]) > 0.20f); // Forward panic lean pitch (~-0.26 rad -> |sin| ~= 0.257)
+
+    DynamicEntitySceneSync npcBrakeSync{};
+    npcBrakeSync.buildFrameData(car, npcBrakeSim, 1.25f);
+    RYK_CHECK(npcBrakeSync.vehicleInstances().size() >= 2U);
+    RYK_CHECK((npcBrakeSync.vehicleInstances()[1].meta[1] & 4U) != 0U); // Emergency-braking NPC car brake flare active
+}
+
+void testPhase15PsoCacheEnvelopeSecurityAndUuidValidation() {
+    using namespace ryokuen::security;
+
+    // 1. Parse manifest and verify manifestDigest changes when manifest text changes
+    AssetIntegrityManifest manifestA{};
+    AssetIntegrityManifest manifestB{};
+    const std::string textA =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  shaders/sgsr2_upscale.comp.spv\n";
+    const std::string textB =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  shaders/sgsr2_upscale.comp.spv\n";
+    RYK_CHECK(manifestA.parseManifestText(textA));
+    RYK_CHECK(manifestB.parseManifestText(textB));
+    RYK_CHECK(!Sha256::constantTimeEqualsBytes(manifestA.manifestDigest(), manifestB.manifestDigest()));
+
+    // 2. Construct valid 32B VkPipelineCacheHeaderVersionOne + 96B opaque driver payload
+    VulkanDeviceCacheIdentity adreno825{};
+    adreno825.vendorId = 0x5143U; // Qualcomm
+    adreno825.deviceId = 0x43050A01U;
+    for (uint8_t i = 0U; i < 16U; ++i) {
+        adreno825.pipelineCacheUuid[i] = static_cast<uint8_t>(0xA0U + i);
+    }
+
+    auto makeRawVkCache = [](uint32_t headerSize, uint32_t headerVer, const VulkanDeviceCacheIdentity& id,
+                             size_t extraBytes) {
+        std::vector<std::byte> raw(32U + extraBytes, std::byte{0x5AU});
+        auto writeLe = [&](size_t off, uint32_t v) {
+            raw[off + 0U] = static_cast<std::byte>(v & 0xFFU);
+            raw[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+            raw[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+            raw[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+        };
+        writeLe(0U, headerSize);
+        writeLe(4U, headerVer);
+        writeLe(8U, id.vendorId);
+        writeLe(12U, id.deviceId);
+        std::memcpy(raw.data() + 16U, id.pipelineCacheUuid.data(), 16U);
+        return raw;
+    };
+
+    const auto validRaw = makeRawVkCache(32U, 1U, adreno825, 96U);
+    RYK_CHECK(PsoCacheEnvelope::validateVulkanHeaderV1(validRaw, adreno825));
+
+    // 3. Valid pack -> zero-copy unpack roundtrip
+    const auto packed = PsoCacheEnvelope::pack(validRaw, manifestA.manifestDigest(), adreno825);
+    RYK_CHECK(packed.size() == PsoCacheEnvelope::kEnvelopeHeaderBytes + validRaw.size());
+    std::span<const std::byte> unpacked{};
+    RYK_CHECK(PsoCacheEnvelope::unpackAndVerify(packed, manifestA.manifestDigest(), adreno825, unpacked));
+    RYK_CHECK(unpacked.size() == validRaw.size());
+    RYK_CHECK(std::memcmp(unpacked.data(), validRaw.data(), validRaw.size()) == 0);
+
+    // 4. Reject 1-bit payload tamper fail-closed
+    auto tamperedPayload = packed;
+    tamperedPayload.back() ^= std::byte{0x01};
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(tamperedPayload, manifestA.manifestDigest(), adreno825, unpacked));
+    RYK_CHECK(unpacked.empty());
+
+    // 5. Reject shader/asset manifest upgrade (automatic invalidation without manual filename bump)
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(packed, manifestB.manifestDigest(), adreno825, unpacked));
+
+    // 6. Reject HyperOS OTA driver UUID change & vendor/device mismatch
+    VulkanDeviceCacheIdentity otaDriver = adreno825;
+    otaDriver.pipelineCacheUuid[15] ^= 0xFFU;
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(packed, manifestA.manifestDigest(), otaDriver, unpacked));
+
+    VulkanDeviceCacheIdentity wrongVendor = adreno825;
+    wrongVendor.vendorId = 0x13B5U; // ARM
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(packed, manifestA.manifestDigest(), wrongVendor, unpacked));
+
+    // 7. Reject truncated file, magic corruption, reserved non-zero, and malformed headerSize/headerVersion
+    auto truncated = packed;
+    truncated.pop_back();
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(truncated, manifestA.manifestDigest(), adreno825, unpacked));
+
+    auto badMagic = packed;
+    badMagic[0] = std::byte{'X'};
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(badMagic, manifestA.manifestDigest(), adreno825, unpacked));
+
+    auto badHeaderSize = makeRawVkCache(200U, 1U, adreno825, 32U); // headerSize > payloadSize
+    RYK_CHECK(!PsoCacheEnvelope::validateVulkanHeaderV1(badHeaderSize, adreno825));
+    RYK_CHECK(PsoCacheEnvelope::pack(badHeaderSize, manifestA.manifestDigest(), adreno825).empty());
+
+    auto badHeaderVer = makeRawVkCache(32U, 2U, adreno825, 32U);
+    RYK_CHECK(!PsoCacheEnvelope::validateVulkanHeaderV1(badHeaderVer, adreno825));
+}
+
+void testPhase15TemporalUpscaleResetGuardAndDeviceLostBackoff() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+
+    // 1. Unified SGSR 2.0 / TAAU temporal history reset guard
+    TemporalUpscaleResetInput steady{};
+    steady.prevHistoryValid = true;
+    steady.prevUsedSgsr2 = true;
+    steady.currUsedSgsr2 = true;
+    steady.prevDisplayWidth = 2772U;
+    steady.prevDisplayHeight = 1280U;
+    steady.currDisplayWidth = 2772U;
+    steady.currDisplayHeight = 1280U;
+    steady.prevCameraPos = {0.0f, 1.7f, 10.0f};
+    steady.currCameraPos = {0.2f, 1.7f, 9.6f};
+    steady.prevCameraForward = {0.0f, 0.0f, -1.0f};
+    steady.currCameraForward = {0.05f, 0.0f, -0.9987f};
+    RYK_CHECK(!shouldResetTemporalUpscaleHistory(steady));
+
+    // Post-resize / fresh allocation -> MUST reset
+    auto invalidHist = steady;
+    invalidHist.prevHistoryValid = false;
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(invalidHist));
+
+    auto resized = steady;
+    resized.currDisplayWidth = 1280U;
+    resized.currDisplayHeight = 2772U;
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(resized));
+
+    // SGSR 2.0 <-> TAAU mode switch -> MUST reset
+    auto modeSwitch = steady;
+    modeSwitch.currUsedSgsr2 = false;
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(modeSwitch));
+
+    // Save restore / vehicle summon teleport (>8m) -> MUST reset
+    auto teleport = steady;
+    teleport.currCameraPos = {0.0f, 1.7f, 30.0f};
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(teleport));
+
+    // Abrupt 180-deg camera snap -> MUST reset
+    auto snap = steady;
+    snap.currCameraForward = {0.0f, 0.0f, 1.0f};
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(snap));
+
+    // Adversarial NaN camera pose -> MUST reset
+    auto nanPose = steady;
+    nanPose.currCameraPos.x = std::numeric_limits<float>::quiet_NaN();
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(nanPose));
+
+    // 2. Bounded exponential-backoff DeviceLostRecoveryController (0.5s -> 1.5s -> 4.0s, max 3 -> permanent halt)
+    DeviceLostRecoveryController rec{};
+    RYK_CHECK(!rec.isRecoveryPending() && !rec.isPermanentlyHalted() && rec.attempts() == 0U);
+
+    rec.notifyDeviceLost(10.0);
+    RYK_CHECK(rec.isRecoveryPending());
+    RYK_CHECK(!rec.shouldAttemptRecovery(10.49));
+    RYK_CHECK(rec.nextRetryRemainingSeconds(10.2) > 0.25);
+    RYK_CHECK(rec.shouldAttemptRecovery(10.50));
+
+    // Attempt 1 fails -> backoff escalates to +1.5s (12.0s)
+    rec.recordAttemptResult(false, 10.5);
+    RYK_CHECK(rec.attempts() == 1U && !rec.isPermanentlyHalted());
+    RYK_CHECK(!rec.shouldAttemptRecovery(11.99));
+    RYK_CHECK(rec.shouldAttemptRecovery(12.00));
+
+    // Attempt 2 fails -> backoff escalates to +4.0s (16.0s)
+    rec.recordAttemptResult(false, 12.0);
+    RYK_CHECK(rec.attempts() == 2U && !rec.isPermanentlyHalted());
+    RYK_CHECK(!rec.shouldAttemptRecovery(15.99));
+    RYK_CHECK(rec.shouldAttemptRecovery(16.00));
+
+    // Attempt 3 fails -> permanently halted, zero further spin retries even after +1000s
+    rec.recordAttemptResult(false, 16.0);
+    RYK_CHECK(rec.attempts() == 3U && rec.isPermanentlyHalted() && !rec.isRecoveryPending());
+    rec.notifyDeviceLost(20.0);
+    RYK_CHECK(!rec.shouldAttemptRecovery(1000.0));
+
+    // Reset + transient single-attempt recovery success
+    rec.reset();
+    rec.notifyDeviceLost(5.0);
+    RYK_CHECK(rec.shouldAttemptRecovery(5.5));
+    rec.recordAttemptResult(true, 5.5);
+    RYK_CHECK(rec.successfulRecoveries() == 1U && !rec.isRecoveryPending() && !rec.isPermanentlyHalted());
+}
+
+void testPhase15Android17TrimMemoryAndJniInputSanitizer() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::world;
+
+    // 1. Android 15-17 two-tier onTrimMemory(20 vs 40) policy separation
+    const auto noneAct = evaluateAndroidTrimMemory(0);
+    RYK_CHECK(noneAct.mappedLevel == TrimLevel::None && !noneAct.evictStreamingCache && !noneAct.flushPsoCache);
+
+    const auto uiHidden = evaluateAndroidTrimMemory(20); // TRIM_MEMORY_UI_HIDDEN
+    RYK_CHECK(uiHidden.mappedLevel == TrimLevel::Moderate);
+    RYK_CHECK(uiHidden.evictStreamingCache && uiHidden.flushPsoCache);
+    RYK_CHECK(!uiHidden.notifyMemoryAnomaly && !uiHidden.shrinkScratchBuffers);
+
+    const auto background = evaluateAndroidTrimMemory(40); // TRIM_MEMORY_BACKGROUND
+    RYK_CHECK(background.mappedLevel == TrimLevel::Critical);
+    RYK_CHECK(background.evictStreamingCache && background.flushPsoCache);
+    RYK_CHECK(background.notifyMemoryAnomaly && background.shrinkScratchBuffers);
+
+    const auto completeLegacy = evaluateAndroidTrimMemory(80);
+    RYK_CHECK(completeLegacy.mappedLevel == TrimLevel::Critical && completeLegacy.notifyMemoryAnomaly);
+
+    const auto legacyLow = evaluateAndroidTrimMemory(10);
+    RYK_CHECK(legacyLow.mappedLevel == TrimLevel::Low && legacyLow.evictStreamingCache && !legacyLow.notifyMemoryAnomaly);
+
+    // 2. C++ JNI trust-boundary input sanitizer rejects NaN/Inf and clamps extreme spikes
+    PlayerInputState hostile{};
+    hostile.moveForward = std::numeric_limits<float>::quiet_NaN();
+    hostile.moveRight = -std::numeric_limits<float>::infinity();
+    hostile.lookDeltaYaw = 999.0f;
+    hostile.lookDeltaPitch = -999.0f;
+    hostile.gyroYawRate = 500.0f;
+    hostile.gyroPitchRate = std::numeric_limits<float>::infinity();
+    hostile.sprint = true;
+    hostile.crouch = true;
+
+    const PlayerInputState clean = sanitizePlayerInput(hostile);
+    RYK_CHECK(clean.moveForward == 0.0f && clean.moveRight == 0.0f);
+    RYK_CHECK(std::fabs(clean.lookDeltaYaw - 1.5f) < 1e-6f);
+    RYK_CHECK(std::fabs(clean.lookDeltaPitch + 1.5f) < 1e-6f);
+    RYK_CHECK(std::fabs(clean.gyroYawRate - 12.0f) < 1e-6f);
+    RYK_CHECK(clean.gyroPitchRate == 0.0f);
+    RYK_CHECK(clean.sprint && clean.crouch);
+}
+
+void testPhase16GpuBudgetTrackerLifecycleAndRollback() {
+    using namespace ryokuen::core;
+
+    MemoryBudgetManager budget(12ULL * 1024ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
+    GpuBudgetTracker rendererTracker{};
+    GpuBudgetTracker arenaTracker{};
+
+    // Baseline unrelated GameplayEcs allocation must remain untouched across renderer/arena lifecycles
+    RYK_CHECK(budget.tryAllocate(MemoryCategory::GameplayEcs, 2ULL * 1024ULL * 1024ULL));
+
+    // Simulate 100 repeated Android surfaceDestroyed/surfaceCreated + partial-init rollback cycles
+    for (uint32_t cycle = 0U; cycle < 100U; ++cycle) {
+        RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::Geometry, 8ULL * 1024ULL * 1024ULL));
+        RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::Textures, 2ULL * 1024ULL * 1024ULL));
+        RYK_CHECK(arenaTracker.tryAllocate(budget, MemoryCategory::Geometry, 12ULL * 1024ULL * 1024ULL));
+        if ((cycle % 2U) == 0U) {
+            // Full init succeeds including CSM RenderTargets
+            RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::RenderTargets, 16ULL * 1024ULL * 1024ULL));
+            RYK_CHECK(rendererTracker.trackedTotalBytes() == 26ULL * 1024ULL * 1024ULL);
+        } else {
+            // Partial init fails when an oversized allocation exceeds hard cap -> rollback releases everything
+            RYK_CHECK(!rendererTracker.tryAllocate(budget, MemoryCategory::RenderTargets, 50ULL * 1024ULL * 1024ULL));
+        }
+
+        arenaTracker.releaseAll(budget);
+        rendererTracker.releaseAll(budget);
+        // Double releaseAll must be strictly idempotent (never underflow or touch unrelated categories)
+        arenaTracker.releaseAll(budget);
+        rendererTracker.releaseAll(budget);
+
+        RYK_CHECK(rendererTracker.trackedTotalBytes() == 0ULL);
+        RYK_CHECK(arenaTracker.trackedTotalBytes() == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::Geometry) == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::Textures) == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::GameplayEcs) == 2ULL * 1024ULL * 1024ULL);
+        RYK_CHECK(budget.totalUsedBytes() == 2ULL * 1024ULL * 1024ULL);
+    }
+
+    // Overflow guard inside GpuBudgetTracker must fail closed
+    RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::Geometry, 1024ULL));
+    RYK_CHECK(!rendererTracker.tryAllocate(budget, MemoryCategory::Geometry, std::numeric_limits<uint64_t>::max()));
+    rendererTracker.releaseCategory(budget, MemoryCategory::Geometry);
+    RYK_CHECK(budget.categoryBytes(MemoryCategory::Geometry) == 0ULL);
+}
+
+void testPhase16GeometryArenaAndBlasQuarantineSafety() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+
+    WorldStreamer streamer(20290417U);
+    GeometryArenaPlanner arena{};
+    ArenaBlasBudgetPlanner blasPlanner{};
+
+    // Fill all 9 slots at center (0,0) across frames 1..9
+    streamer.update({0.0f, 1.75f, 0.0f}, 9U);
+    RYK_CHECK(streamer.activeCellCount() == 9U);
+    for (uint64_t f = 1ULL; f <= 9ULL; ++f) {
+        const auto jobs = arena.syncWithStreamer(streamer, f, 1U);
+        RYK_CHECK(jobs.size() == 1U);
+    }
+    RYK_CHECK(arena.occupiedSlotCount() == 9U && arena.quarantinedSlotCount() == 0U);
+
+    // Build all 9 BLAS entries across frames 1..9
+    for (uint64_t f = 1ULL; f <= 9ULL; ++f) {
+        const auto bj = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, arena.slots(), f, 1U);
+        RYK_CHECK(bj.size() == 1U);
+    }
+    RYK_CHECK(blasPlanner.builtSlotCount() == 9U && blasPlanner.quarantinedSlotCount() == 0U);
+
+    // Move east by 1 cell (+300m) -> 3 western cells evict and 3 eastern cells enter active window
+    streamer.update({300.0f, 1.75f, 0.0f}, 9U);
+    RYK_CHECK(streamer.activeCellCount() == 9U);
+
+    // Frame 10 (eviction frame N): evicted slots enter quarantine; ZERO immediate overwrite DMA jobs!
+    const auto jobsF10 = arena.syncWithStreamer(streamer, 10ULL, 1U);
+    RYK_CHECK(jobsF10.empty());
+    RYK_CHECK(arena.occupiedSlotCount() == 6U);
+    RYK_CHECK(arena.quarantinedSlotCount() == 3U);
+    RYK_CHECK(arena.pendingUploadCount() == 3U);
+
+    // Frame 11 (N+1): still inside kQuarantineFrames=2 -> still ZERO overwrite DMA jobs!
+    const auto jobsF11 = arena.syncWithStreamer(streamer, 11ULL, 1U);
+    RYK_CHECK(jobsF11.empty());
+    RYK_CHECK(arena.quarantinedSlotCount() == 3U);
+    RYK_CHECK(arena.pendingUploadCount() == 3U);
+
+    // Frame 12 (N+2): quarantined slots graduate -> safe DMA upload resumes cleanly!
+    const auto jobsF12 = arena.syncWithStreamer(streamer, 12ULL, 1U);
+    RYK_CHECK(jobsF12.size() == 1U);
+    RYK_CHECK(arena.quarantinedSlotCount() == 0U);
+    RYK_CHECK(arena.occupiedSlotCount() == 7U);
+
+    // Verify ArenaBlasBudgetPlanner also enforces 2-frame quarantine before rebuilding an invalidated slot
+    auto mutatedSlots = arena.slots();
+    // Pick a currently built BLAS slot and change its cellKey so it invalidates on Frame 20
+    uint32_t targetSlot = ArenaBlasBudgetPlanner::kSlotCount;
+    for (uint32_t i = 0U; i < ArenaBlasBudgetPlanner::kSlotCount; ++i) {
+        if (blasPlanner.records()[i].built && mutatedSlots[i].occupied) {
+            targetSlot = i;
+            break;
+        }
+    }
+    RYK_CHECK(targetSlot < ArenaBlasBudgetPlanner::kSlotCount);
+    // Keep only already-built slots plus our mutated target slot so targetSlot is the sole candidate
+    for (uint32_t i = 0U; i < ArenaBlasBudgetPlanner::kSlotCount; ++i) {
+        if (i != targetSlot && !blasPlanner.records()[i].built) {
+            mutatedSlots[i].occupied = false;
+        }
+    }
+    mutatedSlots[targetSlot].cellKey ^= 0x12345678ULL;
+
+    // Frame 20: targetSlot invalidates into quarantine -> MUST NOT rebuild on Frame 20
+    const auto blasF20 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, mutatedSlots, 20ULL, 1U);
+    RYK_CHECK(blasF20.empty());
+    RYK_CHECK(blasPlanner.records()[targetSlot].retired && !blasPlanner.records()[targetSlot].built);
+
+    // Frame 21 (N+1): still quarantined -> MUST NOT rebuild on Frame 21
+    const auto blasF21 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, mutatedSlots, 21ULL, 1U);
+    RYK_CHECK(blasF21.empty());
+    RYK_CHECK(blasPlanner.records()[targetSlot].retired);
+
+    // Frame 22 (N+2): quarantine expired -> cleanly rebuilds targetSlot!
+    const auto blasF22 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, mutatedSlots, 22ULL, 1U);
+    RYK_CHECK(blasF22.size() == 1U && blasF22[0].slotIndex == targetSlot);
+    RYK_CHECK(blasPlanner.records()[targetSlot].built && !blasPlanner.records()[targetSlot].retired);
+}
+
+void testPhase16GltfStrictFailClosedAndRykcColliderInvariants() {
+    using namespace ryokuen::assets;
+    using namespace ryokuen::security;
+    using namespace ryokuen::world;
+
+    auto buildGlb = [](const std::string& jsonStr, const std::vector<uint8_t>& binData) -> std::vector<std::byte> {
+        std::string paddedJson = jsonStr;
+        while ((paddedJson.size() % 4U) != 0U) paddedJson.push_back(' ');
+        std::vector<uint8_t> paddedBin = binData;
+        while ((paddedBin.size() % 4U) != 0U) paddedBin.push_back(0U);
+
+        const uint32_t totalLen = static_cast<uint32_t>(12U + 8U + paddedJson.size() + 8U + paddedBin.size());
+        std::vector<uint8_t> raw;
+        raw.reserve(totalLen);
+        auto pushU32 = [&](uint32_t v) {
+            raw.push_back(static_cast<uint8_t>(v & 0xFFU));
+            raw.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+            raw.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+            raw.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+        };
+        pushU32(0x46546C67U); // "glTF"
+        pushU32(2U);          // version 2
+        pushU32(totalLen);
+        pushU32(static_cast<uint32_t>(paddedJson.size()));
+        pushU32(0x4E4F534AU); // "JSON"
+        raw.insert(raw.end(), paddedJson.begin(), paddedJson.end());
+        pushU32(static_cast<uint32_t>(paddedBin.size()));
+        pushU32(0x004E4942U); // "BIN\0"
+        raw.insert(raw.end(), paddedBin.begin(), paddedBin.end());
+
+        std::vector<std::byte> out(raw.size());
+        std::memcpy(out.data(), raw.data(), raw.size());
+        return out;
+    };
+
+    // Valid 3-vertex triangle binary (36B float3 positions + 4B UNSIGNED_BYTE indices [0,1,2,0])
+    const std::array<float, 9> validPos{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::vector<uint8_t> validBin(40U, 0U);
+    std::memcpy(validBin.data(), validPos.data(), 36U);
+    validBin[36] = 0U;
+    validBin[37] = 1U;
+    validBin[38] = 2U;
+
+    const std::string validU8Json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":40}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+
+    // 1. Valid UNSIGNED_BYTE indexed glTF 2.0 must load cleanly
+    LoadedGltfMesh okMesh{};
+    const auto okGlb = buildGlb(validU8Json, validBin);
+    RYK_CHECK(loadGltfFromMemoryStrict(okGlb, okMesh));
+    RYK_CHECK(okMesh.vertices.size() == 3U && okMesh.indices.size() == 3U);
+    RYK_CHECK(okMesh.indices[0] == 0U && okMesh.indices[1] == 1U && okMesh.indices[2] == 2U);
+
+    // 2. maxIndices DoS cap must reject cleanly
+    LoadedGltfMesh capMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(okGlb, capMesh, 250000U, 2U));
+    RYK_CHECK(capMesh.vertices.empty() && capMesh.indices.empty());
+
+    // 3. Single out-of-range index (idx=9 >= 3 vertices) MUST fail-closed (never silently skip!)
+    std::vector<uint8_t> oobBin = validBin;
+    oobBin[38] = 9U;
+    LoadedGltfMesh oobMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(validU8Json, oobBin), oobMesh));
+    RYK_CHECK(oobMesh.vertices.empty() && oobMesh.indices.empty());
+
+    // 4. Non-zero byteStride on indices bufferView (Khronos glTF 2.0 violation) MUST fail-closed
+    const std::string stridedIdxJson =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":40}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4,\"byteStride\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    LoadedGltfMesh strideMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(stridedIdxJson, validBin), strideMesh));
+
+    // 5. Non-multiple-of-3 triangle index count (count=2) MUST fail-closed
+    const std::string badCountJson =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":40}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5121,\"count\":2,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    LoadedGltfMesh badCountMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(badCountJson, validBin), badCountMesh));
+
+    // 6. NaN vertex POSITION float MUST fail-closed
+    std::vector<uint8_t> nanBin = validBin;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(nanBin.data() + 12U, &qnan, sizeof(float));
+    LoadedGltfMesh nanMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(validU8Json, nanBin), nanMesh));
+    RYK_CHECK(nanMesh.vertices.empty());
+
+    // 7. Mismatched NORMAL count (2 normals for 3 positions) MUST fail-closed
+    std::vector<uint8_t> normBin(64U, 0U);
+    std::memcpy(normBin.data(), validPos.data(), 36U);
+    const std::array<float, 6> twoNormals{0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::memcpy(normBin.data() + 36U, twoNormals.data(), 24U);
+    normBin[60] = 0U;
+    normBin[61] = 1U;
+    normBin[62] = 2U;
+    const std::string badNormJson =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":64}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24},"
+        "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2}]}]}";
+    LoadedGltfMesh badNormMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(badNormJson, normBin), badNormMesh));
+
+    // 8. RYKC chunk collider invariants (Q128:A): inverted AABB (min > max) and NaN collider
+    //    MUST fail-closed EVEN WHEN the SHA-256 header digest is recomputed to match!
+    constexpr size_t kRykcHeaderBytes = 68U; // 9 x uint32_t (36B) + 32B SHA-256
+    auto resignChunk = [](std::vector<std::byte>& chunk) {
+        const auto payload = std::span<const std::byte>(
+            chunk.data() + kRykcHeaderBytes,
+            chunk.size() - kRykcHeaderBytes);
+        const auto digest = Sha256::compute(payload);
+        std::memcpy(chunk.data() + 36U, digest.data(), digest.size());
+    };
+
+    std::vector<std::byte> validChunk = WorldStreamer::serializeVerifiedCellChunk({0, 0}, 20290417U);
+    StreamedCellData parsedCell{};
+    RYK_CHECK(WorldStreamer::validateAndDeserializeChunk(validChunk, parsedCell));
+    RYK_CHECK(!parsedCell.mesh.colliders.empty());
+
+    uint32_t vCount = 0U, iCount = 0U, cCount = 0U;
+    std::memcpy(&vCount, validChunk.data() + 20U, 4U);
+    std::memcpy(&iCount, validChunk.data() + 24U, 4U);
+    std::memcpy(&cCount, validChunk.data() + 28U, 4U);
+    RYK_CHECK(cCount > 0U);
+    const size_t firstColliderOff =
+        kRykcHeaderBytes +
+        static_cast<size_t>(vCount) * sizeof(CityVertex) +
+        static_cast<size_t>(iCount) * sizeof(uint32_t);
+    RYK_CHECK(firstColliderOff + sizeof(AabbCollider) <= validChunk.size());
+
+    // 8a. Inverted AABB collider (minBounds.x > maxBounds.x) with valid re-signed SHA-256 -> fail-closed
+    std::vector<std::byte> invertedChunk = validChunk;
+    AabbCollider badAabb{};
+    std::memcpy(&badAabb, invertedChunk.data() + firstColliderOff, sizeof(AabbCollider));
+    std::swap(badAabb.minBounds.x, badAabb.maxBounds.x);
+    if (badAabb.minBounds.x <= badAabb.maxBounds.x) {
+        badAabb.minBounds.x = badAabb.maxBounds.x + 5.0f;
+    }
+    std::memcpy(invertedChunk.data() + firstColliderOff, &badAabb, sizeof(AabbCollider));
+    resignChunk(invertedChunk);
+    StreamedCellData rejectedCell{};
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(invertedChunk, rejectedCell));
+
+    // 8b. NaN collider bound with valid re-signed SHA-256 -> fail-closed
+    std::vector<std::byte> nanColChunk = validChunk;
+    AabbCollider nanAabb{};
+    std::memcpy(&nanAabb, nanColChunk.data() + firstColliderOff, sizeof(AabbCollider));
+    nanAabb.maxBounds.y = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(nanColChunk.data() + firstColliderOff, &nanAabb, sizeof(AabbCollider));
+    resignChunk(nanColChunk);
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(nanColChunk, rejectedCell));
+}
+
+void testPhase17PhysicalAliasPlanOverflowAndLargeAlignment() {
+    using namespace ryokuen::graphics;
+
+    // 1. Near-UINT64_MAX sizeBytes alignment overflow MUST fail closed (Q134:A)
+    const std::vector<PhysicalAliasRequest> overflowAlignReqs{
+        {1U, 0U, std::numeric_limits<uint64_t>::max() - 1024ULL, 65536ULL, 1U, 4U}
+    };
+    const PhysicalAliasPlan overflowAlignPlan = computePhysicalAliasPlan(overflowAlignReqs);
+    RYK_CHECK(!overflowAlignPlan.valid);
+
+    // 2. Cumulative unaliasedBytes sum overflow across two huge allocations MUST fail closed
+    const uint64_t halfPlus = (std::numeric_limits<uint64_t>::max() / 2ULL) + 131072ULL;
+    const std::vector<PhysicalAliasRequest> overflowSumReqs{
+        {1U, 0U, halfPlus, 65536ULL, 1U, 2U},
+        {2U, 0U, halfPlus, 65536ULL, 3U, 4U}
+    };
+    const PhysicalAliasPlan overflowSumPlan = computePhysicalAliasPlan(overflowSumReqs);
+    RYK_CHECK(!overflowSumPlan.valid);
+
+    // 3. Large 256 KiB alignment + mixed overlapping & disjoint lifetimes -> strict divisibility, aliasing savings, zero overlap
+    constexpr uint64_t kAlign256K = 256ULL * 1024ULL;
+    const std::vector<PhysicalAliasRequest> alignReqs{
+        {10U, 0U, 300ULL * 1024ULL, kAlign256K, 1U, 2U},
+        {11U, 0U, 400ULL * 1024ULL, kAlign256K, 1U, 3U}, // overlaps 10U
+        {12U, 0U, 280ULL * 1024ULL, kAlign256K, 3U, 5U}, // disjoint from 10U -> can alias 10U
+        {13U, 0U, 350ULL * 1024ULL, kAlign256K, 4U, 6U}, // disjoint from 10U & 11U
+        {14U, 0U, 128ULL * 1024ULL, 65536ULL,   6U, 8U}
+    };
+    const PhysicalAliasPlan alignPlan = computePhysicalAliasPlan(alignReqs);
+    RYK_CHECK(alignPlan.valid);
+    RYK_CHECK(alignPlan.bindings.size() == alignReqs.size());
+    RYK_CHECK(alignPlan.aliasedBytes < alignPlan.unaliasedBytes);
+
+    for (const auto& b : alignPlan.bindings) {
+        uint64_t reqAlign = 65536ULL;
+        for (const auto& r : alignReqs) {
+            if (r.resource == b.resource) {
+                reqAlign = r.alignmentBytes;
+                break;
+            }
+        }
+        RYK_CHECK((b.offsetBytes % reqAlign) == 0ULL);
+    }
+    for (size_t i = 0U; i < alignPlan.bindings.size(); ++i) {
+        for (size_t j = i + 1U; j < alignPlan.bindings.size(); ++j) {
+            const auto& a = alignPlan.bindings[i];
+            const auto& b = alignPlan.bindings[j];
+            if (a.heapIndex != b.heapIndex) continue;
+            const bool timeOverlap = !(a.lastOrder < b.firstOrder || b.lastOrder < a.firstOrder);
+            if (timeOverlap) {
+                const bool memOverlap =
+                    (a.offsetBytes < (b.offsetBytes + b.sizeBytes)) &&
+                    (b.offsetBytes < (a.offsetBytes + a.sizeBytes));
+                RYK_CHECK(!memOverlap);
+            }
+        }
+    }
+}
+
+void testPhase17TripleBufferWaitFreeConcurrencyAndAudioParams() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::audio;
+
+    struct ChecksumPacket {
+        uint64_t seq{0ULL};
+        uint64_t invSeq{~0ULL};
+        std::array<uint64_t, 4> lanes{0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t checksum{0ULL};
+    };
+    auto makePacket = [](uint64_t seq) noexcept -> ChecksumPacket {
+        ChecksumPacket p{};
+        p.seq = seq;
+        p.invSeq = ~seq;
+        p.lanes[0] = seq * 3ULL + 1ULL;
+        p.lanes[1] = seq * 7ULL + 5ULL;
+        p.lanes[2] = seq * 13ULL + 11ULL;
+        p.lanes[3] = seq * 29ULL + 17ULL;
+        p.checksum = p.seq ^ p.invSeq ^ p.lanes[0] ^ p.lanes[1] ^ p.lanes[2] ^ p.lanes[3];
+        return p;
+    };
+    auto isValidPacket = [](const ChecksumPacket& p) noexcept -> bool {
+        if (p.invSeq != ~p.seq) return false;
+        if (p.lanes[0] != p.seq * 3ULL + 1ULL) return false;
+        if (p.lanes[1] != p.seq * 7ULL + 5ULL) return false;
+        if (p.lanes[2] != p.seq * 13ULL + 11ULL) return false;
+        if (p.lanes[3] != p.seq * 29ULL + 17ULL) return false;
+        const uint64_t expected = p.seq ^ p.invSeq ^ p.lanes[0] ^ p.lanes[1] ^ p.lanes[2] ^ p.lanes[3];
+        return p.checksum == expected;
+    };
+
+    // 1. Single-thread coalescing & reset semantics (Q135:A)
+    TripleBuffer<ChecksumPacket> tb(makePacket(0ULL));
+    RYK_CHECK(isValidPacket(tb.readLatest()) && tb.readLatest().seq == 0ULL);
+    tb.write(makePacket(1ULL));
+    tb.write(makePacket(2ULL));
+    tb.write(makePacket(3ULL));
+    const ChecksumPacket afterBurst = tb.readLatest();
+    RYK_CHECK(isValidPacket(afterBurst) && afterBurst.seq == 3ULL);
+    // Repeated read without new write must keep returning slot 3 cleanly
+    RYK_CHECK(tb.readLatest().seq == 3ULL);
+    tb.reset(makePacket(0ULL));
+    RYK_CHECK(isValidPacket(tb.readLatest()) && tb.readLatest().seq == 0ULL);
+
+    // 2. Real 2-thread concurrent wait-free stress test (50,000 sequential publishes, zero torn reads!)
+    constexpr uint64_t kTotalPublishes = 50000ULL;
+    std::atomic<bool> producerDone{false};
+    std::thread producer([&]() {
+        for (uint64_t s = 1ULL; s <= kTotalPublishes; ++s) {
+            tb.write(makePacket(s));
+        }
+        producerDone.store(true, std::memory_order_release);
+    });
+
+    uint64_t prevSeq = 0ULL;
+    uint64_t validReads = 0ULL;
+    bool tornReadDetected = false;
+    bool nonMonotonicDetected = false;
+    while (true) {
+        const ChecksumPacket snap = tb.readLatest();
+        if (!isValidPacket(snap)) {
+            tornReadDetected = true;
+            break;
+        }
+        if (snap.seq < prevSeq) {
+            nonMonotonicDetected = true;
+            break;
+        }
+        prevSeq = snap.seq;
+        ++validReads;
+        if (producerDone.load(std::memory_order_acquire) && prevSeq == kTotalPublishes) {
+            break;
+        }
+    }
+    producer.join();
+    RYK_CHECK(!tornReadDetected);
+    RYK_CHECK(!nonMonotonicDetected);
+    RYK_CHECK(prevSeq == kTotalPublishes);
+    RYK_CHECK(validReads > 0ULL);
+
+    // 3. SpatialAudioEngine TripleBuffer integration: rapid listener parameter bursts + stereo output integrity
+    SpatialAudioEngine audioEng{};
+    for (uint32_t k = 1U; k <= 32U; ++k) {
+        SpatialAudioParams p{};
+        p.rainWetness = 0.85f;
+        p.inVehicle = (k % 2U == 0U);
+        p.engineRpm = 2400.0f + static_cast<float>(k) * 50.0f;
+        p.vehicleSpeedKmh = 65.0f;
+        p.zone = AcousticZone::UnderpassEcho;
+        audioEng.updateListenerParams(p);
+    }
+    std::vector<float> stereoOut(512U * 2U, 0.0f);
+    audioEng.renderStereoFrames(stereoOut);
+    bool allFiniteBounded = true;
+    for (float sample : stereoOut) {
+        if (!std::isfinite(sample) || std::fabs(sample) > 1.0f) {
+            allFiniteBounded = false;
+            break;
+        }
+    }
+    RYK_CHECK(allFiniteBounded);
+    const auto snap = audioEng.latestReactiveSnapshot();
+    RYK_CHECK(snap.engineHarmonicEnergy > 0.01f && snap.rainImpactEnergy > 0.01f);
+}
+
+void testPhase17RenderTargetsBudgetTrackerSwapchainCycle() {
+    using namespace ryokuen::core;
+
+    // 1. Independent swapchainBudgetTracker_ vs persistent static budgetTracker_ across 50 resize cycles (Q134:A)
+    MemoryBudgetManager budget(12ULL * 1024ULL * 1024ULL * 1024ULL, 768ULL * 1024ULL * 1024ULL);
+    GpuBudgetTracker staticTracker{};
+    GpuBudgetTracker swapchainTracker{};
+
+    constexpr uint64_t kStaticGeomBytes = 48ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kStaticTexBytes = 12ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kCsmTargetBytes = 8ULL * 1024ULL * 1024ULL;
+    RYK_CHECK(staticTracker.tryAllocate(budget, MemoryCategory::Geometry, kStaticGeomBytes));
+    RYK_CHECK(staticTracker.tryAllocate(budget, MemoryCategory::Textures, kStaticTexBytes));
+    RYK_CHECK(staticTracker.tryAllocate(budget, MemoryCategory::RenderTargets, kCsmTargetBytes));
+
+    const std::array<uint64_t, 3> rgResSizes{{
+        54ULL * 1024ULL * 1024ULL,  // 1080p persistent + aliased RenderGraph (lazy gbuf0/gbuf2 = 0B)
+        96ULL * 1024ULL * 1024ULL,  // 2772x1280 POCO F7 native RenderGraph
+        34ULL * 1024ULL * 1024ULL   // 720p split-screen window RenderGraph
+    }};
+
+    for (uint32_t cycle = 0U; cycle < 50U; ++cycle) {
+        const uint64_t rgBytes = rgResSizes[cycle % rgResSizes.size()];
+        swapchainTracker.releaseAll(budget);
+        RYK_CHECK(swapchainTracker.trackedTotalBytes() == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == kCsmTargetBytes);
+        RYK_CHECK(swapchainTracker.tryAllocate(budget, MemoryCategory::RenderTargets, rgBytes));
+        RYK_CHECK(swapchainTracker.trackedCategoryBytes(MemoryCategory::RenderTargets) == rgBytes);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == kCsmTargetBytes + rgBytes);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::Geometry) == kStaticGeomBytes);
+    }
+
+    // 2. Over-budget swapchain allocation fails closed cleanly without disturbing static allocations
+    swapchainTracker.releaseAll(budget);
+    RYK_CHECK(!swapchainTracker.tryAllocate(budget, MemoryCategory::RenderTargets, 760ULL * 1024ULL * 1024ULL));
+    RYK_CHECK(swapchainTracker.trackedTotalBytes() == 0ULL);
+    RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == kCsmTargetBytes);
+
+    // 3. Full shutdown releases both trackers to exact 0-byte residual
+    swapchainTracker.releaseAll(budget);
+    staticTracker.releaseAll(budget);
+    RYK_CHECK(budget.totalUsedBytes() == 0ULL);
+}
+
+void testPhase18RtScratchAlignmentContractAndBoundedBlasPool() {
+    using namespace ryokuen::graphics;
+
+    // 1. normalizePowerOfTwoAlignment boundary & overflow checks (Q139:A / Idea 2)
+    RYK_CHECK(normalizePowerOfTwoAlignment(0ULL) == 1ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(1ULL) == 1ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(16ULL) == 16ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(192ULL) == 256ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment(256ULL) == 256ULL);
+    RYK_CHECK(normalizePowerOfTwoAlignment((1ULL << 63) + 1ULL) == 0ULL);
+
+    // 2. alignDeviceAddressUp across unaligned base BDA 0x100040 & power-of-two alignments 16..4096
+    const std::array<uint64_t, 6> aligns{{16ULL, 64ULL, 128ULL, 256ULL, 512ULL, 4096ULL}};
+    for (uint64_t a : aligns) {
+        const uint64_t aligned = alignDeviceAddressUp(0x100040ULL, a);
+        RYK_CHECK(aligned >= 0x100040ULL);
+        RYK_CHECK((aligned % a) == 0ULL);
+        RYK_CHECK((aligned - 0x100040ULL) < a);
+    }
+    RYK_CHECK(alignDeviceAddressUp(0ULL, 256ULL) == 0ULL);
+    RYK_CHECK(alignDeviceAddressUp(UINT64_MAX - 8ULL, 256ULL) == 0ULL);
+
+    // 3. computeAlignedScratchPlan ensures alignedAddr + requiredBytes <= baseAddr + allocBytes
+    const RtAlignedScratchPlan p256 = computeAlignedScratchPlan(131072ULL, 256ULL);
+    RYK_CHECK(p256.valid);
+    RYK_CHECK(p256.alignmentBytes == 256ULL);
+    RYK_CHECK(p256.allocBytes == 131072ULL + 255ULL);
+    const uint64_t worstBase = 0x200001ULL;
+    const uint64_t worstAligned = alignDeviceAddressUp(worstBase, p256.alignmentBytes);
+    RYK_CHECK((worstAligned % 256ULL) == 0ULL);
+    RYK_CHECK(worstAligned + p256.requiredBytes <= worstBase + p256.allocBytes);
+
+    // Overflow fail-closed
+    const RtAlignedScratchPlan pOverflow = computeAlignedScratchPlan(UINT64_MAX - 10ULL, 256ULL);
+    RYK_CHECK(!pOverflow.valid);
+
+    // 4. computeBoundedArenaBlasBudget 16 MiB cap & overflow rejection
+    constexpr uint64_t kCap16MiB = 16ULL * 1024ULL * 1024ULL;
+    const BoundedArenaBlasPoolPlan okPool = computeBoundedArenaBlasBudget(
+        1500ULL * 1024ULL, 512ULL * 1024ULL, 2U, 9U, kCap16MiB);
+    RYK_CHECK(okPool.valid);
+    RYK_CHECK(okPool.slotCount == 9U);
+    RYK_CHECK(okPool.totalPoolBytes <= kCap16MiB);
+
+    const BoundedArenaBlasPoolPlan tightPool = computeBoundedArenaBlasBudget(
+        3ULL * 1024ULL * 1024ULL, 1ULL * 1024ULL * 1024ULL, 2U, 9U, kCap16MiB);
+    RYK_CHECK(tightPool.valid);
+    RYK_CHECK(tightPool.slotCount == 4U); // (16 - 2) / 3 = 4 slots
+    RYK_CHECK(tightPool.totalPoolBytes <= kCap16MiB);
+
+    const BoundedArenaBlasPoolPlan overScratch = computeBoundedArenaBlasBudget(
+        1024ULL * 1024ULL, 10ULL * 1024ULL * 1024ULL, 2U, 9U, kCap16MiB);
+    RYK_CHECK(!overScratch.valid);
+
+    const BoundedArenaBlasPoolPlan overflowScratch = computeBoundedArenaBlasBudget(
+        1024ULL, UINT64_MAX, 2U, 9U, kCap16MiB);
+    RYK_CHECK(!overflowScratch.valid);
+}
+
+void testPhase18RenderGraphMultiWriterWarOverflowAndUninitializedRead() {
+    using namespace ryokuen::graphics;
+
+    // 1. Multi-writer chain Write(P0) -> Read(P1) -> Write(P2) -> Read(P3) compiles validly in [0,1,2,3] (Q140:A)
+    RenderGraphBuilder multi{};
+    const auto rTex = multi.declareImage("AccumTex", 1280U, 720U, 1U, 4U, false, true, false);
+    multi.addPass("P0_Init", RgPassType::Compute, true, {}, {{rTex, RgUsage::StorageWrite}});
+    multi.addPass("P1_ReadA", RgPassType::Compute, true, {{rTex, RgUsage::SampledRead}}, {});
+    multi.addPass("P2_Update", RgPassType::Compute, true, {}, {{rTex, RgUsage::StorageWrite}});
+    multi.addPass("P3_ReadB", RgPassType::Graphics, true, {{rTex, RgUsage::SampledRead}}, {});
+
+    const CompiledRenderGraph compiled = multi.compile();
+    RYK_CHECK(compiled.valid);
+    RYK_CHECK(compiled.executionOrder.size() == 4U);
+    RYK_CHECK(compiled.executionOrder[0] == 0U && compiled.executionOrder[1] == 1U &&
+              compiled.executionOrder[2] == 2U && compiled.executionOrder[3] == 3U);
+
+    // 2. Uninitialized transient resource read (never written before read) MUST fail closed
+    RenderGraphBuilder uninit{};
+    const auto rBad = uninit.declareImage("UninitTransient", 640U, 360U, 1U, 4U, false, true, false);
+    uninit.addPass("BadReader", RgPassType::Compute, true, {{rBad, RgUsage::SampledRead}}, {});
+    const CompiledRenderGraph uninitCompiled = uninit.compile();
+    RYK_CHECK(!uninitCompiled.valid);
+
+    // 3. Explicit cyclic dependency (P0 writes A reads B, P1 writes B reads A) still rejected fail-closed
+    RenderGraphBuilder cyclic{};
+    const auto rA = cyclic.declareImage("A", 256U, 256U, 1U, 4U, false, false, false);
+    const auto rB = cyclic.declareImage("B", 256U, 256U, 1U, 4U, false, false, false);
+    cyclic.addPass("C0", RgPassType::Compute, true, {{rB, RgUsage::SampledRead}}, {{rA, RgUsage::StorageWrite}});
+    cyclic.addPass("C1", RgPassType::Compute, true, {{rA, RgUsage::SampledRead}}, {{rB, RgUsage::StorageWrite}});
+    RYK_CHECK(!cyclic.compile().valid);
+
+    // 4. Near-UINT64_MAX transient buffer size overflow MUST fail closed
+    RenderGraphBuilder ovf{};
+    const auto rHuge = ovf.declareBuffer("HugeBuf", UINT64_MAX - 1024ULL, true, false);
+    ovf.addPass("WriteHuge", RgPassType::Compute, true, {}, {{rHuge, RgUsage::StorageWrite}});
+    ovf.addPass("ReadHuge", RgPassType::Compute, true, {{rHuge, RgUsage::StorageRead}}, {});
+    RYK_CHECK(!ovf.compile().valid);
+}
+
+void testPhase18EcsFlatSparseSetDestroyDuringEachAndGenRetirement() {
+    using namespace ryokuen::ecs;
+
+    // 1. Pure generation retirement contract prevents UINT32_MAX -> 0 wraparound (Q141:A / Idea 3)
+    uint32_t nextGen = 0U;
+    RYK_CHECK(advanceEntityGenerationOrRetire(1U, nextGen) && nextGen == 2U);
+    RYK_CHECK(advanceEntityGenerationOrRetire(UINT32_MAX - 1U, nextGen) && nextGen == UINT32_MAX);
+    RYK_CHECK(!advanceEntityGenerationOrRetire(UINT32_MAX, nextGen) && nextGen == UINT32_MAX);
+    RYK_CHECK(!advanceEntityGenerationOrRetire(0U, nextGen));
+
+    // 2. Flat sparse-set each() destroying every even entity mid-iteration visits 100% with zero skips
+    struct TagComp { uint32_t id{0U}; };
+    Registry reg{};
+    std::vector<Entity> created;
+    created.reserve(64U);
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        const Entity e = reg.create();
+        RYK_CHECK(reg.isAlive(e));
+        reg.emplace<TagComp>(e, TagComp{i});
+        created.push_back(e);
+    }
+    RYK_CHECK(reg.aliveCount() == 64U);
+
+    uint32_t visited = 0U;
+    uint32_t destroyedDuringEach = 0U;
+    reg.each<TagComp>([&](Entity e, TagComp& c) {
+        ++visited;
+        if ((c.id % 2U) == 0U) {
+            RYK_CHECK(reg.destroy(e));
+            ++destroyedDuringEach;
+        }
+    });
+    RYK_CHECK(visited == 64U);
+    RYK_CHECK(destroyedDuringEach == 32U);
+    RYK_CHECK(reg.aliveCount() == 32U);
+
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        if ((i % 2U) == 0U) {
+            RYK_CHECK(!reg.isAlive(created[i]));
+            RYK_CHECK(reg.get<TagComp>(created[i]) == nullptr);
+        } else {
+            RYK_CHECK(reg.isAlive(created[i]));
+            auto* comp = reg.get<TagComp>(created[i]);
+            RYK_CHECK(comp != nullptr && comp->id == i);
+        }
+    }
+
+    // 3. 2,000 create/emplace/destroy/recycle cycles verify O(1) aliveCount & monotonic generation bump
+    for (uint32_t iter = 0U; iter < 2000U; ++iter) {
+        const Entity e = reg.create();
+        RYK_CHECK(reg.isAlive(e));
+        reg.emplace<TagComp>(e, TagComp{1000U + iter});
+        RYK_CHECK(reg.aliveCount() == 33U);
+        RYK_CHECK(reg.destroy(e));
+        RYK_CHECK(!reg.isAlive(e));
+        RYK_CHECK(reg.aliveCount() == 32U);
+    }
+}
+
+void testPhase18RecoveryLeaseAssetManifestStrictAndVehicleNanFirewall() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::security;
+    using namespace ryokuen::world;
+
+    // 1. Time-Bounded ExitInfo Recovery Lease (60s Nominal + <72% memory utilization) (Phase 18 Idea 1)
+    RenderGraphGovernor gov{};
+    QualityControlState nominal{};
+    nominal.tier = ThermalTier::Nominal;
+    nominal.targetFps = 60U;
+    nominal.drsScale = 0.85f;
+    nominal.allowOptionalRayQuery = true;
+
+    gov.notifyMemoryAnomaly();
+    RYK_CHECK(gov.isAnomalyLeaseActive() && gov.qualityStep() == 2U);
+
+    // High memory utilization (>=72%) must hold safe-mode lease even across 100s of fast frames
+    for (int i = 0; i < 500; ++i) {
+        (void)gov.evaluate(8.0f, 8.0f, nominal, true, true, 0.20f, 0.80f);
+    }
+    RYK_CHECK(gov.isAnomalyLeaseActive());
+    RYK_CHECK(gov.qualityStep() == 2U);
+    RYK_CHECK(gov.stableLeaseSeconds() == 0.0f);
+
+    // 50s (<60s) of Nominal + low memory (55%) still holds lease
+    for (int i = 0; i < 250; ++i) {
+        (void)gov.evaluate(8.0f, 8.0f, nominal, true, true, 0.20f, 0.55f);
+    }
+    RYK_CHECK(gov.isAnomalyLeaseActive());
+    RYK_CHECK(gov.qualityStep() == 2U);
+
+    // Remaining 11s crosses 60s -> lease expires and qualityStep steps down to 1
+    for (int i = 0; i < 60; ++i) {
+        (void)gov.evaluate(8.0f, 8.0f, nominal, true, true, 0.20f, 0.55f);
+    }
+    RYK_CHECK(!gov.isAnomalyLeaseActive());
+    RYK_CHECK(gov.qualityStep() <= 1U);
+
+    // 2. Strict hex & duplicate-path fail-closed AssetIntegrityManifest (Q138:A)
+    AssetIntegrityManifest m{};
+    RYK_CHECK(!m.parseManifestText(
+        "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789  shaders/a.spv\n")); // Uppercase rejected
+    RYK_CHECK(!m.parseManifestText(
+        "zzzzzz0123456789abcdef0123456789abcdef0123456789abcdef0123456789  shaders/a.spv\n")); // Non-hex rejected
+    RYK_CHECK(!m.parseManifestText(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  shaders/dup.spv\n"
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  shaders/dup.spv\n")); // Duplicate path rejected
+    RYK_CHECK(m.parseManifestText(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  shaders/ok.spv\n"));
+
+    // 3. VehiclePhysics::step() NaN/Inf input firewall (Q138:A)
+    VehiclePhysics car{};
+    car.reset({0.0f, 0.0f, 0.0f}, 0.0f);
+    VehicleInput hostile{};
+    hostile.steer = std::numeric_limits<float>::quiet_NaN();
+    hostile.throttle = std::numeric_limits<float>::infinity();
+    hostile.brake = -std::numeric_limits<float>::infinity();
+    car.step(1.0f / 60.0f, hostile, 0.5f, {});
+    RYK_CHECK(std::isfinite(car.position().x) && std::isfinite(car.position().z));
+    RYK_CHECK(std::isfinite(car.yaw()) && std::isfinite(car.cockpit().speedKmh) && std::isfinite(car.cockpit().engineRpm));
+}
+
 } // namespace
 
 int main() {
@@ -1737,7 +3926,38 @@ int main() {
     testConservativeHiZOcclusionCullingAndFailOpenGuard();
     testCsmCascadeBorderBlendAndContactShadowThermalGate();
     testContextOpticsDofRainLensClampingAndPhasePacking();
+    testPhase10TemporalReflectionAccumulationAndVarianceClip();
+    testPhase10TemporalFroxelReprojectionAndPreRotation();
+    testPhase10StrictKtx2MultiMipAndBoundsSecurity();
+    testPhase10DepthOccludedParallaxRainAndHlodAerial();
+    testPhase11HierarchicalHiZSsrAndTdrBounds();
+    testPhase11InstanceAwareRtReflectionsAndSkyVisGate();
+    testPhase11MultiEmitterDopplerAndWetTireAudioDsp();
+    testPhase11AAudioExclusiveFallbackPolicy();
+    testPhase12DynamicSsrStepBudgetAndTriangularOledDither();
+    testPhase12StormLightningAndDelayedThunderAcoustics();
+    testPhase12VehicleCollisionFootstepsAndTriangulation();
+    testPhase12AudioImpulseBoundarySanitizationAndMix();
+    testPhase13UnderpassDryShelterAndLightningIrradianceBounds();
+    testPhase13ZeroAllocSpatialGridReactiveBrakingHornAndPedEvasion();
+    testPhase13DualToneTrafficHornAudioDspAndSanitization();
+    testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn();
+    testPhase14ZeroAllocTop32LightCullerAndBrakeFlare();
+    testPhase14VehicleBrakeFlagAndPedestrianPanicDodgeAnimation();
+    testPhase15PsoCacheEnvelopeSecurityAndUuidValidation();
+    testPhase15TemporalUpscaleResetGuardAndDeviceLostBackoff();
+    testPhase15Android17TrimMemoryAndJniInputSanitizer();
+    testPhase16GpuBudgetTrackerLifecycleAndRollback();
+    testPhase16GeometryArenaAndBlasQuarantineSafety();
+    testPhase16GltfStrictFailClosedAndRykcColliderInvariants();
+    testPhase17PhysicalAliasPlanOverflowAndLargeAlignment();
+    testPhase17TripleBufferWaitFreeConcurrencyAndAudioParams();
+    testPhase17RenderTargetsBudgetTrackerSwapchainCycle();
+    testPhase18RtScratchAlignmentContractAndBoundedBlasPool();
+    testPhase18RenderGraphMultiWriterWarOverflowAndUninitializedRead();
+    testPhase18EcsFlatSparseSetDestroyDuringEachAndGenRetirement();
+    testPhase18RecoveryLeaseAssetManifestStrictAndVehicleNanFirewall();
 
-    std::printf("[Ryokuen Phase 9 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 18 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

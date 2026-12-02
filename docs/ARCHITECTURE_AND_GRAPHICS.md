@@ -1,8 +1,8 @@
-# 『RYOKUEN HORIZON』システムアーキテクチャ・グラフィック・セキュリティ設計書（Phase 9）
+# 『RYOKUEN HORIZON』システムアーキテクチャ・グラフィック・セキュリティ設計書（Phase 18 Final）
 
 最終検証日：2026-12-02  
 対象リポジトリ：`Ryokuen-Horizon-1`  
-対象バージョン：`0.9.0-phase9`
+対象バージョン：`0.18.0-phase18`
 
 ---
 
@@ -12,60 +12,57 @@
 - **出典**：Xiaomi Global 公式スペック（`https://www.mi.com/global/product/poco-f7/specs/`、確認日 2026-12-01）、Qualcomm 公式 Snapdragon 8s Gen 4（`https://www.qualcomm.com/smartphones/products/8-series/snapdragon-8s-gen-4-mobile-platform`、確認日 2026-12-01）
 - **SoC / CPU**：Snapdragon 8s Gen 4（TSMC 4nm、64-bit Kryo Octa-core、最大 3.21GHz）
 - **GPU**：Qualcomm Adreno 825（Vulkan 1.3 / HW Ray Tracing w/ GI / SGSR 2.0 / 12GB LPDDR5X / UFS 4.1 / 2772×1280 120Hz HDR10+ AMOLED）
-- **実機 GPU 実測値**：`[未確認/不明]`（VM 上に実機不在のため、`scripts/device_bench_poco_f7.sh --perfetto --enforce-budget` と `scripts/apa_perfetto_poco_f7.pbtxt` により実機接続時の Validation・フレーム時間・APA トレース・熱・`MemoryLimiter` を再現計測する）
+- **実機 GPU 実測値**：`[未確認/不明]`（VM 上に実機不在のため、`scripts/device_bench_poco_f7.sh --perfetto --enforce-budget` と `scripts/apa_perfetto_poco_f7.pbtxt` により実機接続時の Validation・起動完全性ログ（`RyokuenVkCtx`）・フレーム時間・APA トレース・熱・`REASON_MEMORY_LIMITER` / `REASON_LOW_MEMORY` を再現計測する）
 
-### 1.2 対象 OS・SDK・Android/Vulkan 一次仕様（`[確認済]`）
-- **Vulkan Descriptor Set ＆ Sync Validation 仕様（`2026-12-01` 確認）**：`vkUpdateDescriptorSets(3)`（`VUID-vkUpdateDescriptorSets-None-03047`）および LunarG Synchronization Validation（`WRITE_AFTER_READ` ハザード）に準拠し、全 CPU 更新バッファ・TLAS・コンピュートディスクリプタセットを `kFramesInFlight = 2` へ完全分離、かつ `postDescSet_` のフレーム内更新を撤廃。
-- **Android 17 GA（2026-06-16）＆ QPR 3 Beta 5（2026-12）**：App Bubbles / Bubble Bar / Desktop interactive PiP、`ML-DSA-65` PQC Keystore、`Safer Native DCL—C`、任意アスペクト比リサイズ・`WindowInsets`（`displayCutout | captionBar | systemGestures`）、`density|fontScale` 設定変更継続性、`TRIGGER_TYPE_ANOMALY` / `MemoryLimiter`。
-- **Android NDK AAudio 切断復旧仕様（`2026-11-26 UTC` 更新）**：データコールバック方式では `AAudioStreamBuilder_setErrorCallback()` の登録と、コールバック外スレッドでの `stop/close/reopen` が必須。
-- **APK Signature Scheme v3.2（古典＋耐量子二重署名）**：Build-Tools 37+ 向け `scripts/sign_apk_v32_pqc.sh` により、ローカル Build-Tools 36.0.0 環境では `STANDBY`、Build-Tools 37+ 環境で自動有効化。
-- **Android Vulkan Profile 2025（AVP 2025）＆ Qualcomm タイル拡張**：`VK_KHR_dynamic_rendering_local_read`、`VK_QCOM_tile_shading`（`2025-08-13` 仕様）、`VK_QCOM_tile_memory_heap`（`2025-05-05` 仕様）、`VkPhysicalDeviceVulkan12Features::drawIndirectCount` を起動時プローブで安全に検出・制御。
+### 1.2 対象 OS・SDK・Vulkan・POSIX/FS 一次仕様（`[確認済]`）
+- **Khronos Vulkan Specification — `VkPhysicalDeviceAccelerationStructurePropertiesKHR::minAccelerationStructureScratchOffsetAlignment`（`2026-12-02` 確認）**：`vkCmdBuildAccelerationStructuresKHR` に渡すスクラッチ BDA はデバイス要求値（最大 `256B` 必須上限）の整数倍でなければならず（`VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03804`）、TLAS インスタンス配列 BDA は `16B` 整列が必須（`https://docs.vulkan.org/spec/latest/chapters/accelstructures.html`）。
+- **Android Developers — `ProfilingManager`（2026-11-04 / 2026-11-18 更新）＆ `ApplicationExitInfo`（2026-10-28 更新、`2026-12-02` 確認）**：`ProfilingManager` リスナーは供給 `Executor` 上で発火し、Activity 破棄前の明示解除が必須。`ApplicationExitInfo` は `getTimestamp()` による鮮度判定および `!ActivityManager.isLowMemoryKillReportSupported()` 端末での `REASON_SIGNALED`＋`SIGKILL(9)` フォールバック判定が公式推奨。
+- **Khronos Vulkan Specification — Resource Memory Aliasing / `VkImageLayout` / Synchronization（`2026-12-02` 確認）**：時間的エイリアシング共有イメージへの別書込後は旧内容が未定義（poisoned）となるため、熱縮退スキップ対象の読取遮断と `VK_IMAGE_LAYOUT_UNDEFINED` 破棄遷移を必須とする。
+- **POSIX / Linux（`ext4`/`f2fs`）クラッシュ整合性一次論文（`2026-12-02` 確認）**：Mohan et al., OSDI '18 および Bornholt et al., Ferrite — 原子的置換には事前 `unlink` 禁止、一時ファイル `fsync()`、原子的 `rename()`、および親ディレクトリ `fsync()` が必須。
 
 ---
 
-## 2. Phase 9 モジュラー Vulkan Render Graph & Zero-Sync-Hazard パイプライン
+## 2. Phase 18 最終アーキテクチャ（ライフサイクル安全化・RT 整列契約・厳密 RenderGraph・Flat ECS）
 
 ```mermaid
 flowchart LR
-    A["WorldStreamer (5 Districts / 2.25 km2)"] --> B["VulkanGeometryArena (9-Slot Device-Local + Ring DMA + 1-Draw HLOD)"]
-    B --> C["Stage 1 (Double-Buffered): 16-Bone Skinning + 6-Plane & Prev-HiZ Occlusion Cull + Sky LUT"]
-    C --> D["Stage 2-3: Global 4-CSM + Dyn C0-1 Shadows + DRS TBDR G-Buffer + Seamless CSM Blend Deferred"]
-    D --> E["Stage 4: Persistent 5-Mip RG32F Hi-Z Pyramid + RG8 GTAO/ContactShadow + Spot-Cone Froxel Fog"]
-    E --> F["Stage 5-6: DRS SSR/Double-Buffered RT -> 3x3 Denoise -> Unified SGSR 2.0 / Dual-Out TAAU"]
-    F --> G["Stage 7-8: Unified Auto-Exposure + Bloom -> Static postDescSet_ (Context DoF + Rain Lens + AgX HDR10)"]
+    A["MainActivity (MainExecutor ProfilingManager + unregister before nativeDestroy)"] --> B["AnomalyProfilerBridge (24h Recency + SIGKILL) -> RenderGraphGovernor (60s Recovery Lease)"]
+    B --> C["RenderGraph Compiler (Multi-Writer RAW/WAR/WAW + Uninit/Overflow Fail-Closed)"]
+    C --> D["VulkanRayQueryContext (minScratchAlign Contract + rtBudgetTracker_ 0-Leak)"]
+    D --> E["Zero-Node Flat Sparse-Set ECS (UINT32_MAX Retire + Reverse-Safe each) + Strict Manifest/NaN Firewalls"]
 ```
 
-### 2.1 Zero-Sync-Hazard 完全ダブルバッファリング＆TAAU/SGSR 2.0 パリティ（`Q90:A`）
-- `lightBuffers_[2]`・`computeParamsUbos_[2]`（`kComputeSlotStride = 512B`）・`cullClusterBuffers_[2]`・全コンピュートディスクリプタセット（`sgsr2Upscale`/`taau` は `frameSlot × pingPongB` の 4 セット完全分離）、および `VulkanRayQueryContext` の `tlas_[2]`・`tlasInstancesBufs_[2]`・`tlasScratchBufs_[2]`・`rtParamsUbos_[2]`・`descSets_[2]` をすべて `kFramesInFlight = 2` へ二重化し、`WRITE_AFTER_READ` データ競合を構造上排除。
-- `shaders/taau_fallback.comp` へ `binding=5` (`uOutUpscaled`) を追加して `upscaledColor_` へ常時デュアル出力する設計へ統一。これにより `postDescSet_` は init/resize 時のみ更新（`renderFrame()` 内での `vkUpdateDescriptorSets` を全廃し `VUID-vkUpdateDescriptorSets-None-03047` を根絶）され、非 Adreno 端末でも Bloom・Closed-Loop GPU Auto-Exposure が完全稼働する。
+### 2.1 `ProfilingManager` 主スレッド直列化・明示解除 ＆ 24 時間鮮度・`SIGKILL`・60 秒回復リース（`Q137:A`）
+- [`AnomalyProfilerBridge.java`](../app/src/main/java/com/ryokuen/horizon/telemetry/AnomalyProfilerBridge.java) の `ProfilingManager` コールバックを `context.getMainExecutor()` へ直列化し、[`MainActivity.java`](../app/src/main/java/com/ryokuen/horizon/MainActivity.java) の `onDestroy()` にて `nativeDestroy(engineHandle)` 呼び出し前に `anomalyProfilerBridge.unregister(this)` を必ず実行してクロススレッド native UAF および Activity リークを遮断。
+- `classifyExitReason(...)` へ 24 時間鮮度ウィンドウ（`DEFAULT_MAX_EXIT_AGE_MS`）と `!ActivityManager.isLowMemoryKillReportSupported()` 端末向け `REASON_SIGNALED`＋`SIGKILL(9)` 判定を追加。[`render_graph_governor.hpp`](../app/src/main/cpp/core/render_graph_governor.hpp) に 60 秒連続 Nominal＋メモリ使用率 `<72%` で安全モードを自動解除する時間有界回復リースを導入。
 
-### 2.2 永続 5-Mip RG32F Min/Max Hi-Z ピラミッド＆コンサバティブ GPU オクルージョンカリング（`Q91:A`）
-- `hiZTex_` を `PhysicalAliasPool` から永続領域へ分離して `VK_FORMAT_R32G32_SFLOAT`（`.r`＝最近距離 `max`［SSR/RT/デノイザ互換］、`.g`＝最遠遮蔽深度 `min`［オクルージョンカリング用］）最大 5 ミップで構築し、フレーム末 Bloom による物理メモリ上書きを遮断。
-- `shaders/gpu_cull.comp` が前フレーム `prevViewProj` による 8 頂点 AABB 投影・ミップ選択・DRS `prevDrsHalfUvBounds` クランプ後の 4 隅最小遮蔽深度比較を実行。初回／リサイズ直後・DRS 解像度変更・`>6m` テレポート・`>8.1°` 急旋回・カメラ近接／画面端クラスタは `shouldEnableHiZOcclusionCulling` およびシェーダ側フェイルオープンで安全にスキップし、ポップインを防止。
+### 2.2 `VK_KHR_acceleration_structure` スクラッチ整列契約 ＆ RT 予算全量計上（`Q139:A`）
+- [`vk_raytracing_plan.hpp`](../app/src/main/cpp/graphics/vk_raytracing_plan.hpp) にホスト検証可能な `normalizePowerOfTwoAlignment()`・`alignDeviceAddressUp()`・`computeAlignedScratchPlan()`・`computeBoundedArenaBlasBudget()` を新設。
+- [`vk_raytracing.cpp`](../app/src/main/cpp/graphics/vk_raytracing.cpp) / [`vk_device_context.cpp`](../app/src/main/cpp/graphics/vk_device_context.cpp) で `minAccelerationStructureScratchOffsetAlignment` を実機クエリし、静的 BLAS・Arena BLAS・TLAS スクラッチ・TLAS インスタンス全バッファでパディング＋整列 BDA を保証。RT 全割当を `rtBudgetTracker_`（`MemoryCategory::Geometry`）へ計上し、部分初期化失敗時・終了時に 0-byte 解放。
 
-### 2.3 シームレス CSM 境界遷移・Reverse-Z コンタクトシャドウ・降雨レンズ／コンテキスト DoF（`Q92:A`, `Q93:A`）
-- `shaders/deferred_lighting.frag` の 4-CSM サンプリングを各カスケード末尾 15% 帯域で隣接カスケードとエルミート補間するシームレス遷移へ強化。
-- `gtaoTex_` を `VK_FORMAT_R8G8_UNORM` へ拡張し、`shaders/gtao_halfres.comp` 内で近距離（`0..22m`、`Nominal`/`Light` 熱ティア・昼間・CSM 有効時限定）6-tap Reverse-Z スクリーン空間コンタクトシャドウを統合（`.r`=GTAO, `.g`=ContactShadow）して縁石・タイヤ・歩行者足元の接地感を強化。
-- `PostPushGpu` を Vulkan 保証最小サイズ **128B 厳密維持**のまま、`cameraForward.w` に降雨周縁レンズ水滴強度、`hdrOutputMode` 上位ビットに 16-bit 降雨位相をパックし、`Nominal` ティア限定でスキャナー起動／高速運転時の浅い DoF と画面外周限定の水滴屈折を `shaders/post_agx_hdr.frag` で適用。
+### 2.3 複数書込 RenderGraph ＆ ゼロノード Flat Sparse-Set ECS ＆ 境界防御（`Q138:A`, `Q140:A`, `Q141:A`）
+- [`render_graph.cpp`](../app/src/main/cpp/graphics/render_graph.cpp) に 64-bit `checkedAddU64` / `checkedAlignUp64`、宣言順の複数書込 RAW/WAR/WAW 依存辺、未初期化 Transient 読取のフェイルクローズ拒否、および条件付きパス読取ゲートを実装。
+- [`ecs.hpp`](../app/src/main/cpp/core/ecs.hpp) を `std::vector<uint32_t> sparse` のゼロノード Flat Sparse-Set へ刷新し、`advanceEntityGenerationOrRetire()` による `UINT32_MAX` スロット永久退避、`O(1)` `aliveCount()`、および反復中 `destroy()` 安全な逆順 `each()` を実装。
+- [`asset_integrity.hpp`](../app/src/main/cpp/core/asset_integrity.hpp) で厳格 64 桁小文字 hex 検証＆重複パス拒否、[`vehicle_physics.cpp`](../app/src/main/cpp/world/vehicle_physics.cpp) で `std::isfinite` 入力防火壁、[`android_bridge.cpp`](../app/src/main/cpp/platform/android_bridge.cpp) で `StreamingCache` 予算超過時フェイルクローズ退避を実装。
 
 ---
 
-## 3. セキュリティベースライン監査（Phase 9 強化済）
+## 3. セキュリティ・耐障害性ベースライン監査（Phase 18 最終版）
 
-| セキュリティ軸 | Phase 9 実装 | 脅威対策 |
+| 監査軸 | Phase 18 最終実装 | 脅威・障害対策 |
 |---|---|---|
 | **最小権限・オフライン完結** | `INTERNET`・危険権限 0 件。通常権限 `android.permission.VIBRATE` のみ。 | ネットワーク攻撃面・PII 流出を排除。 |
-| **統合アセット完全性（29 資産）** | 27 `.spv`＋`.glb`＋`.ktx2` を起動時定数時間 SHA-256 検証（フェイルクローズ）。 | APK 再梱包・個別バイナリ差し替え防止。 |
-| **Vulkan 同期・メモリ安全性（`Q90:A`, `Q91:A`）** | 全 CPU 更新 UBO/SSBO/TLAS の `kFramesInFlight=2` 二重化＋静的 `postDescSet_`＋永続 Hi-Z 非エイリアシング化。 | `VUID-vkUpdateDescriptorSets-None-03047`・`WRITE_AFTER_READ`・ドライバ未定義挙動／クラッシュを構造排除。 |
-| **セーブ境界＆耐量子保護（`Q66:A`, `Q75:A`, `Q82:A`）** | Save Vault v3（Android 17 `ML-DSA-65`＋AES-256-GCM）＋`SaveSerializer` NaN/Inf・`±735m` 範囲外拒否。 | 改ざんセーブによる OOB/NaN 伝播・ロールバック攻撃を防御。 |
-| **Android 17 マルチウィンドウ＆オーディオ耐障害性** | `<64px` 最小化スキップ・`OUT_OF_DATE` 上限・動的 `WindowInsets`・`density|fontScale`・有界 AAudio 再接続（上限 8 回）。 | 動的リサイズクラッシュ・カットアウト重なり・イヤホン抜去時の永久無音／スピンを防止。 |
-| **Debug 限定計装・16KB ELF** | Validation / `VK_EXT_debug_utils` は Release 除外。16KB `PT_LOAD`・`GNU_RELRO` 整合・`llvm-strip`＋分離シンボル。 | 本番負荷・シンボル露出を最小化。 |
+| **ライフサイクル・テレメトリ境界（`Q137:A`）** | `MainExecutor` 直列化 `ProfilingManager`＋`unregister()` 先行解除＋24h 鮮度・`SIGKILL` 診断＋60s 回復リース。 | `onDestroy()` 後 Binder UAF、Activity リーク、過去 LMK による永久画質固定を防止。 |
+| **クラッシュ整合＆有界セーブ境界（`Q132:A`, `Q133:A`）** | `KeystoreSaveVault` POSIX `ATOMIC_MOVE`＋親ディレクトリ `fsync`＋欠落窓ゼロ backup＋`AsyncSaveDispatcher` `MAX_PENDING_SLOTS=16` 集約 FIFO＋Save v4＋PQC v3＋単調 `"RGEN"` ロック。 | 電源断時のセーブ喪失・0-byte 化、無音フロア書込失敗、ストレージ停滞時の OOM を防止。 |
+| **Vulkan RT・RenderGraph・数値防御（`Q134:A`, `Q139:A`, `Q140:A`）** | `minAccelerationStructureScratchOffsetAlignment` 整列契約＋`rtBudgetTracker_`＋`swapchainBudgetTracker_`＋複数書込 RAW/WAR/WAW 厳密 DAG＋オーバーフロー不能 `PhysicalAliasPool`＋熱スキップ読取遮断＋全時間的シェーダ `NaN/Inf` 防火壁＋2 フレーム Arena/BLAS 退避検疫＋`RYKPSO1` 封筒。 | RT スクラッチ VUID 違反、非計上 VRAM による Android 17 `REASON_MEMORY_LIMITER`、誤循環・未初期化読取、`NaN` 汚染を防止。 |
+| **ECS・物理・音響・アセット境界（`Q135:A`, `Q138:A`, `Q141:A`）** | ゼロノード Flat Sparse-Set ECS＋`UINT32_MAX` 世代退避＋Wait-Free 3 スロット `TripleBuffer<SpatialAudioParams>`＋厳格小文字 hex/重複拒否 `AssetIntegrityManifest`＋`VehiclePhysics` `NaN/Inf` 防火壁＋厳格 glTF 2.0/`RYKC` 検証＋JNI サニタイザ＋`HapticsRateLimiter`。 | 世代折返しエイリアシング、反復中破壊スキップ、AAudio Torn-Read、不正マニフェスト・悪意ある GLB/入力による破綻を防止。 |
+| **16KB ELF ＆ ビルド再現性** | 正式 CMake Validation/APA オプション＋16KB `PT_LOAD`/`GNU_RELRO`＋`llvm-strip` 分離シンボル＋CycloneDX 1.5 SBOM v19。 | ビルドフラグドリフト、16KB 端末起動不能、本番シンボル露出を防止。 |
 
 ---
 
-## 4. 5 段階自動品質ゲート＋APA 実機検証ハーネス
-1. **Gate 1**：全 27 GLSL シェーダーの Vulkan 1.3 / SPIR-V 1.6 検証＋GLB/KTX2＋PAD `#tcf_astc`/ETC2＋統合 29 資産 `integrity.sha256`。
-2. **Gate 2**：Host Clang C++20/C11 ASan/UBSan テスト（Phase 9 新規 4 スイート：フレームスロット分離・Hi-Z 保守的遮蔽＆急旋回バイパス・CSM 15% 遷移連続性＆コンタクトシャドウ熱制御・コンテキスト DoF／降雨位相パックを含む）。
+## 4. 5 段階自動品質ゲート＋実 Host JVM 総合検証＋APA 実機ハーネス
+1. **Gate 1**：全 27 GLSL シェーダーの Vulkan 1.3 / SPIR-V 1.6 検証＋GLB＋3-mip KTX2/ASTC＋PAD `#tcf_astc`/ETC2＋統合 29 資産 `integrity.sha256`。
+2. **Gate 2**：Host Clang C++20/C11 ASan/UBSan テスト（Phase 18 新規 4 スイート：RT スクラッチ整列契約＆16 MiB 有界 BLAS 予算、複数書込 RAW/WAR/WAW・未初期化読取・オーバーフロー拒否 RenderGraph、Flat Sparse-Set ECS 反復中 `destroy()`＆`UINT32_MAX` 世代退避、60s 回復リース・厳格 hex/重複マニフェスト・`VehiclePhysics` `NaN/Inf` 防火壁を含む）。
 3. **Gate 3**：全 15 本の C++ コアソースに対し `clang-tidy --warnings-as-errors='*'`（0 警告）＋Android 17 Safer Native DCL 静的検査＋`sign_apk_v32_pqc.sh`＋`apa_perfetto_poco_f7.pbtxt`＋`device_bench_poco_f7.sh` 検証。
-4. **Gate 4**：NDK r30 LTS（`arm64-v8a`）＋Build-Tools 36.0.0（`javac --release 17 -Xlint:all -Werror`）で `0.9.0-phase9` Debug/Stripped Release APK・分離シンボル生成＋明示 `Validation+APA` ビルド検証。
+4. **Gate 4**：NDK r30 LTS（`arm64-v8a`）＋Build-Tools 36.0.0（`javac --release 17 -Xlint:all -Werror`）で `0.18.0-phase18` Debug/Stripped Release APK・分離シンボル生成＋実 Host JVM 総合検証（24h 鮮度・`SIGKILL`・`unregister` 含む）＋正式 CMake オプション `-DRYOKUEN_ENABLE_VK_VALIDATION=ON -DRYOKUEN_ENABLE_APA_MARKERS=ON` ビルド＆リンクシンボル検証。
 5. **Gate 5**：Debug/Stripped 両 `.so` の 16KB `PT_LOAD`・`GNU_RELRO` 整合・`GNU_STACK RW` 検証。

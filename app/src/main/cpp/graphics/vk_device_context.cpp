@@ -111,23 +111,26 @@ bool VulkanTbdrRenderer::loadVerifiedAssetBytes(const char* assetPath,
 }
 
 bool VulkanTbdrRenderer::verifyAndAuditBundledAssets() {
+    bundledBeaconMesh_ = {};
+    bundledAsphaltKtx2Bytes_.clear();
+    bundledAsphaltKtx2_ = {};
+
     std::vector<std::byte> glbBytes;
     if (!loadVerifiedAssetBytes("models/ryokuen_beacon.glb", glbBytes)) {
         return false;
     }
-    assets::LoadedGltfMesh glbMesh{};
-    if (!assets::loadGltfFromMemoryStrict(glbBytes, glbMesh)) {
-        RYK_CTX_LOGE("Bundled GLB strict validation failed: %s", glbMesh.diagnostic.c_str());
+    if (!assets::loadGltfFromMemoryStrict(glbBytes, bundledBeaconMesh_)) {
+        RYK_CTX_LOGE("Bundled GLB strict validation failed: %s", bundledBeaconMesh_.diagnostic.c_str());
         return false;
     }
 
-    std::vector<std::byte> ktx2Bytes;
-    if (!loadVerifiedAssetBytes("textures/asphalt_wet_astc4x4.ktx2", ktx2Bytes)) {
+    if (!loadVerifiedAssetBytes("textures/asphalt_wet_astc4x4.ktx2", bundledAsphaltKtx2Bytes_)) {
         return false;
     }
-    assets::Ktx2HeaderInfo ktxInfo{};
-    if (!assets::parseKtx2Header(ktx2Bytes, ktxInfo) || !ktxInfo.isAstcLdr) {
-        RYK_CTX_LOGE("Bundled KTX2 ASTC header validation failed");
+    if (!assets::parseKtx2ImageStrict(bundledAsphaltKtx2Bytes_, bundledAsphaltKtx2_) ||
+        !bundledAsphaltKtx2_.header.isAstcLdr) {
+        RYK_CTX_LOGE("Bundled KTX2 ASTC strict multi-mip validation failed");
+        bundledAsphaltKtx2Bytes_.clear();
         return false;
     }
 
@@ -153,26 +156,42 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     window_ = window;
     assetManager_ = assetManager;
     cacheDir_ = cacheDir;
+    budgetRef_ = &budget;
     deviceLost_ = false;
     surfaceMinimized_ = false;
     consecutiveOutOfDateCount_ = 0U;
     lastRenderElapsedSec_ = 0.0f;
     bundledAssetsVerified_ = false;
     prevHiZValid_ = false;
+    prevReflHistoryValid_ = false;
+    prevFroxelValid_ = false;
+    prevUpscaleHistoryValid_ = false;
+    prevDisplayWidth_ = 0U;
+    prevDisplayHeight_ = 0U;
+    activeFroxelIdx_ = 0U;
 
-    if (!loadIntegrityManifest()) return false;
-    if (!verifyAndAuditBundledAssets()) return false;
-    if (!createInstance()) return false;
-    if (!selectPhysicalDevice()) return false;
-    if (!createLogicalDevice()) return false;
-    if (!createCommandAndSyncObjects()) return false;
-    if (!createSamplers()) return false;
-    if (!createStaticCityBuffers(cityData, dynamicRigs, budget)) return false;
+    auto failInit = [&]() -> bool {
+        shutdown();
+        return false;
+    };
+
+    if (!loadIntegrityManifest()) return failInit();
+    if (!verifyAndAuditBundledAssets()) return failInit();
+    if (!createInstance()) return failInit();
+    if (!selectPhysicalDevice()) return failInit();
+    if (!createLogicalDevice()) return failInit();
+    if (!createCommandAndSyncObjects()) return failInit();
+    if (!createSamplers()) return failInit();
+    if (!createStaticCityBuffers(cityData, dynamicRigs, budget)) return failInit();
+    if (!createBundledAssetGpuResources(budget)) {
+        RYK_CTX_LOGE("Bundled GLB/KTX2 GPU resource upload failed");
+        return failInit();
+    }
     if (!geometryArena_.initialize(physicalDevice_, device_, budget, caps_.enableOptionalRayQueryReflections)) {
         RYK_CTX_LOGE("VulkanGeometryArena pre-allocation failed");
-        return false;
+        return failInit();
     }
-    if (!loadOrCreatePipelineCache()) return false;
+    if (!loadOrCreatePipelineCache()) return failInit();
 
     // Optional live VK_KHR_ray_query + 35m dynamic bubble + 9-slot async Arena BLAS initialization (Q55:A, Q74:A)
     if (caps_.enableOptionalRayQueryReflections) {
@@ -184,7 +203,8 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
                                          indexBuffer_.buffer, cityIndexCount_,
                                          vehicleVertexBuffer_.buffer, vehicleVertexCount_,
                                          vehicleIndexBuffer_.buffer, vehicleIndexCount_,
-                                         geometryArena_.vertexBuffer(), geometryArena_.indexBuffer())) {
+                                         geometryArena_.vertexBuffer(), geometryArena_.indexBuffer(),
+                                         &budget)) {
                 caps_.enableOptionalRayQueryReflections = false;
             }
         } else {
@@ -192,17 +212,21 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
         }
     }
 
-    if (!createCsmResources(budget)) return false;
-    if (!createDescriptorSetLayoutsAndPool()) return false;
-    if (!createDynamicCsmPipeline()) return false;
-    if (!createSwapchainResources()) return false;
+    if (!createCsmResources(budget)) return failInit();
+    if (!createDescriptorSetLayoutsAndPool()) return failInit();
+    if (!createDynamicCsmPipeline()) return failInit();
+    if (!createSwapchainResources()) return failInit();
 
     initialized_ = true;
-    RYK_CTX_LOGI("Phase 9 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
+    RYK_CTX_LOGI("Phase 18 Vulkan RenderGraph ready (%zu passes, rgTracked=%llu KB, rtTracked=%llu KB, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
                  compiledGraph_.executionOrder.size(),
+                 static_cast<unsigned long long>(swapchainBudgetTracker_.trackedCategoryBytes(core::MemoryCategory::RenderTargets) / 1024ULL),
+                 static_cast<unsigned long long>(rayQueryCtx_.trackedRtVramBytes() / 1024ULL),
                  static_cast<unsigned long long>(aliasedMemoryPool_.allocatedBytes() / 1024ULL),
                  static_cast<unsigned long long>(physicalAliasPlan_.unaliasedBytes / 1024ULL),
                  hiZMipCount_,
+                 asphaltDetailIsAstc_ ? 1 : 0,
+                 beaconIndexCount_,
                  static_cast<unsigned long long>(geometryArena_.totalArenaBytes() / 1024ULL),
                  dynamicRenderingLocalReadActive_ ? 1 : 0,
                  drawIndirectCountActive_ ? 1 : 0,
@@ -222,6 +246,7 @@ void VulkanTbdrRenderer::shutdown() {
         destroySwapchainResources();
         rayQueryCtx_.shutdown(device_);
         geometryArena_.shutdown(device_);
+        destroyBundledAssetGpuResources();
         destroyCsmResources();
 
         if (timestampQueryPool_ != VK_NULL_HANDLE) {
@@ -252,6 +277,10 @@ void VulkanTbdrRenderer::shutdown() {
             vkDestroyDescriptorSetLayout(device_, frameDescSetLayout_, nullptr);
             frameDescSetLayout_ = VK_NULL_HANDLE;
         }
+        if (repeatLinearSampler_ != VK_NULL_HANDLE) {
+            vkDestroySampler(device_, repeatLinearSampler_, nullptr);
+            repeatLinearSampler_ = VK_NULL_HANDLE;
+        }
         if (skyLutSampler_ != VK_NULL_HANDLE) {
             vkDestroySampler(device_, skyLutSampler_, nullptr);
             skyLutSampler_ = VK_NULL_HANDLE;
@@ -276,10 +305,6 @@ void VulkanTbdrRenderer::shutdown() {
             if (imageAvailableSems_[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(device_, imageAvailableSems_[i], nullptr);
                 imageAvailableSems_[i] = VK_NULL_HANDLE;
-            }
-            if (renderFinishedSems_[i] != VK_NULL_HANDLE) {
-                vkDestroySemaphore(device_, renderFinishedSems_[i], nullptr);
-                renderFinishedSems_[i] = VK_NULL_HANDLE;
             }
             if (inFlightFences_[i] != VK_NULL_HANDLE) {
                 vkDestroyFence(device_, inFlightFences_[i], nullptr);
@@ -308,6 +333,13 @@ void VulkanTbdrRenderer::shutdown() {
         device_ = VK_NULL_HANDLE;
     }
 
+    rayQueryCtx_.shutdown(device_);
+    geometryArena_.shutdown(device_);
+    if (budgetRef_ != nullptr) {
+        swapchainBudgetTracker_.releaseAll(*budgetRef_);
+        budgetTracker_.releaseAll(*budgetRef_);
+        budgetRef_ = nullptr;
+    }
     if (surface_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE) {
         vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
@@ -363,9 +395,9 @@ bool VulkanTbdrRenderer::createInstance() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "RyokuenHorizon";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 7, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 18, 0);
     appInfo.pEngineName = "RyokuenTBDR";
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 7, 0);
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 18, 0);
     appInfo.apiVersion = apiVersion;
 
     VkInstanceCreateInfo ci{};
@@ -421,6 +453,11 @@ bool VulkanTbdrRenderer::selectPhysicalDevice() {
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(physicalDevice_, &props);
+    deviceCacheId_.vendorId = props.vendorID;
+    deviceCacheId_.deviceId = props.deviceID;
+    static_assert(sizeof(props.pipelineCacheUUID) == sizeof(deviceCacheId_.pipelineCacheUuid),
+                  "VK_UUID_SIZE must match 16-byte pipelineCacheUuid");
+    std::memcpy(deviceCacheId_.pipelineCacheUuid.data(), props.pipelineCacheUUID, sizeof(props.pipelineCacheUUID));
     VkPhysicalDeviceFeatures feats{};
     vkGetPhysicalDeviceFeatures(physicalDevice_, &feats);
     VkPhysicalDeviceMemoryProperties memProps{};
@@ -564,6 +601,11 @@ bool VulkanTbdrRenderer::createLogicalDevice() {
         nextChain = &rqFeat;
     }
 
+    VkPhysicalDeviceFeatures enabledCoreFeats{};
+    if (caps_.enableAstcTextures) {
+        enabledCoreFeats.textureCompressionASTC_LDR = VK_TRUE;
+    }
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = nextChain;
@@ -571,6 +613,7 @@ bool VulkanTbdrRenderer::createLogicalDevice() {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(deviceExts.size());
     dci.ppEnabledExtensionNames = deviceExts.data();
+    dci.pEnabledFeatures = &enabledCoreFeats;
 
     if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
         // Graceful fallback to strict Vulkan 1.3 baseline if any optional extension activation fails
@@ -582,7 +625,12 @@ bool VulkanTbdrRenderer::createLogicalDevice() {
         dci.enabledExtensionCount = 1U;
         dci.ppEnabledExtensionNames = deviceExts.data();
         if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
-            return false;
+            // Final fallback disabling ASTC feature flag (triggers safe RGBA8 fallback texture path)
+            caps_.enableAstcTextures = false;
+            enabledCoreFeats.textureCompressionASTC_LDR = VK_FALSE;
+            if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
+                return false;
+            }
         }
     }
 
@@ -637,7 +685,6 @@ bool VulkanTbdrRenderer::createCommandAndSyncObjects() {
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         if (vkCreateSemaphore(device_, &semCi, nullptr, &imageAvailableSems_[i]) != VK_SUCCESS ||
-            vkCreateSemaphore(device_, &semCi, nullptr, &renderFinishedSems_[i]) != VK_SUCCESS ||
             vkCreateFence(device_, &fenceCi, nullptr, &inFlightFences_[i]) != VK_SUCCESS) {
             return false;
         }
@@ -727,23 +774,40 @@ void VulkanTbdrRenderer::destroyBufferResource(GpuBufferResource& buf) {
 }
 
 bool VulkanTbdrRenderer::loadOrCreatePipelineCache() {
-    std::vector<char> initialData;
+    std::vector<std::byte> rawEnvelope;
+    std::span<const std::byte> verifiedPayload{};
     if (!cacheDir_.empty()) {
-        const std::string path = cacheDir_ + "/ryokuen_pso_v9.cache";
+        // Clean up legacy unverified versioned cache filename if present
+        const std::string legacyPath = cacheDir_ + "/ryokuen_pso_v14.cache";
+        std::remove(legacyPath.c_str());
+
+        const std::string path = cacheDir_ + "/ryokuen_pso.cache";
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (ifs.is_open()) {
             const auto sz = ifs.tellg();
-            if (sz > 0 && static_cast<size_t>(sz) <= kMaxPsoCacheBytes) {
-                initialData.resize(static_cast<size_t>(sz));
+            constexpr size_t kMaxEnvelopeBytes =
+                security::PsoCacheEnvelope::kEnvelopeHeaderBytes + security::PsoCacheEnvelope::kMaxPayloadBytes;
+            if (sz > 0 && static_cast<size_t>(sz) <= kMaxEnvelopeBytes) {
+                rawEnvelope.resize(static_cast<size_t>(sz));
                 ifs.seekg(0, std::ios::beg);
-                ifs.read(initialData.data(), sz);
+                ifs.read(reinterpret_cast<char*>(rawEnvelope.data()), sz);
+                ifs.close();
+                if (!security::PsoCacheEnvelope::unpackAndVerify(
+                        rawEnvelope, integrityManifest_.manifestDigest(), deviceCacheId_, verifiedPayload)) {
+                    RYK_CTX_LOGE("Rejected stale/corrupt RYKPSO1 pipeline cache (fail-closed); regenerating clean cache");
+                    std::remove(path.c_str());
+                    verifiedPayload = {};
+                }
+            } else {
+                ifs.close();
+                std::remove(path.c_str());
             }
         }
     }
     VkPipelineCacheCreateInfo pcci{};
     pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-    pcci.initialDataSize = initialData.size();
-    pcci.pInitialData = initialData.empty() ? nullptr : initialData.data();
+    pcci.initialDataSize = verifiedPayload.size();
+    pcci.pInitialData = verifiedPayload.empty() ? nullptr : verifiedPayload.data();
     return vkCreatePipelineCache(device_, &pcci, nullptr, &pipelineCache_) == VK_SUCCESS;
 }
 
@@ -751,18 +815,31 @@ void VulkanTbdrRenderer::savePipelineCache() const {
     if (device_ == VK_NULL_HANDLE || pipelineCache_ == VK_NULL_HANDLE || cacheDir_.empty()) return;
     size_t dataSize = 0U;
     if (vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, nullptr) != VK_SUCCESS ||
-        dataSize == 0U || dataSize > kMaxPsoCacheBytes) return;
-    std::vector<char> bytes(dataSize);
-    if (vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, bytes.data()) != VK_SUCCESS) return;
-    const std::string tmpPath = cacheDir_ + "/ryokuen_pso_v9.cache.tmp";
-    const std::string finalPath = cacheDir_ + "/ryokuen_pso_v9.cache";
+        dataSize < security::PsoCacheEnvelope::kVkHeaderV1Bytes || dataSize > kMaxPsoCacheBytes) return;
+    std::vector<std::byte> rawBytes(dataSize);
+    if (vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, rawBytes.data()) != VK_SUCCESS) return;
+    rawBytes.resize(dataSize);
+
+    const std::vector<std::byte> envelope = security::PsoCacheEnvelope::pack(
+        rawBytes, integrityManifest_.manifestDigest(), deviceCacheId_);
+    if (envelope.empty()) {
+        RYK_CTX_LOGE("Skipped saving PSO cache: driver blob failed VkPipelineCacheHeaderVersionOne check");
+        return;
+    }
+
+    const std::string tmpPath = cacheDir_ + "/ryokuen_pso.cache.tmp";
+    const std::string finalPath = cacheDir_ + "/ryokuen_pso.cache";
     std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
     if (ofs.is_open()) {
-        ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        ofs.write(reinterpret_cast<const char*>(envelope.data()), static_cast<std::streamsize>(envelope.size()));
         ofs.flush();
         ofs.close();
         std::rename(tmpPath.c_str(), finalPath.c_str());
     }
+}
+
+void VulkanTbdrRenderer::flushPipelineCache() const {
+    savePipelineCache();
 }
 
 bool VulkanTbdrRenderer::loadSpirvShaderModule(const char* assetPath, VkShaderModule& outModule) const {
@@ -788,6 +865,10 @@ bool VulkanTbdrRenderer::createSwapchainResources() {
     }
     surfaceMinimized_ = false;
     prevHiZValid_ = false;
+    prevReflHistoryValid_ = false;
+    prevFroxelValid_ = false;
+    prevUpscaleHistoryValid_ = false;
+    activeFroxelIdx_ = 0U;
     swapchainExtent_ = {guard.clampedWidth, guard.clampedHeight};
     surfacePreTransform_ = surfCaps.currentTransform;
 
@@ -852,6 +933,15 @@ bool VulkanTbdrRenderer::createSwapchainResources() {
     swapchainImages_.resize(actualImages);
     vkGetSwapchainImagesKHR(device_, swapchain_, &actualImages, swapchainImages_.data());
 
+    // Phase 15 (Q122:A): Allocate one render-finished semaphore per swapchain image (Khronos Swapchain Semaphore Reuse)
+    renderFinishedSems_.assign(actualImages, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semCi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0U};
+    for (uint32_t i = 0U; i < actualImages; ++i) {
+        if (vkCreateSemaphore(device_, &semCi, nullptr, &renderFinishedSems_[i]) != VK_SUCCESS) {
+            return false;
+        }
+    }
+
     swapchainImageViews_.resize(actualImages);
     for (uint32_t i = 0; i < actualImages; ++i) {
         VkImageViewCreateInfo ivci{
@@ -874,6 +964,10 @@ bool VulkanTbdrRenderer::createSwapchainResources() {
 
 void VulkanTbdrRenderer::destroySwapchainResources() {
     prevHiZValid_ = false;
+    prevReflHistoryValid_ = false;
+    prevFroxelValid_ = false;
+    prevUpscaleHistoryValid_ = false;
+    activeFroxelIdx_ = 0U;
     destroyComputePipelines();
     if (postPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, postPipeline_, nullptr); postPipeline_ = VK_NULL_HANDLE; }
     if (postPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, postPipelineLayout_, nullptr); postPipelineLayout_ = VK_NULL_HANDLE; }
@@ -890,6 +984,12 @@ void VulkanTbdrRenderer::destroySwapchainResources() {
     if (postRenderPass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, postRenderPass_, nullptr); postRenderPass_ = VK_NULL_HANDLE; }
     if (tbdrRenderPass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, tbdrRenderPass_, nullptr); tbdrRenderPass_ = VK_NULL_HANDLE; }
     destroyRenderGraphImages();
+    for (VkSemaphore sem : renderFinishedSems_) {
+        if (sem != VK_NULL_HANDLE) {
+            vkDestroySemaphore(device_, sem, nullptr);
+        }
+    }
+    renderFinishedSems_.clear();
     for (VkImageView iv : swapchainImageViews_) vkDestroyImageView(device_, iv, nullptr);
     swapchainImageViews_.clear();
     swapchainImages_.clear();

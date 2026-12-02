@@ -1,6 +1,7 @@
 #include "mission_director.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace ryokuen::gameplay {
@@ -99,8 +100,10 @@ void MissionDirector::recomputeActProgress() noexcept {
     activeAct_ = std::max(activeAct_, nextAct);
 }
 
-bool MissionDirector::update(float dtSeconds, const math::Vec3& playerPos) noexcept {
-    const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
+bool MissionDirector::update(float dtSeconds,
+                             const math::Vec3& playerPos,
+                             const math::Vec3& playerForward) noexcept {
+    const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
     bool decryptedNewNode = false;
 
     if (pulseActive_) {
@@ -130,9 +133,10 @@ bool MissionDirector::update(float dtSeconds, const math::Vec3& playerPos) noexc
         }
     }
 
-    // Track nearest undecrypted node for the current act to feed HUD + diegetic visor highlight
+    // Track nearest undecrypted node for the current act to feed HUD + diegetic visor highlight + continuous triangulation (Q109:A)
     float bestDist = 99999.0f;
     math::Vec3 bestPos{0.0f, 3.0f, -48.0f};
+    bool hasTarget = false;
     for (const auto& node : nodes_) {
         const uint32_t bit = 1U << node.id;
         if ((scannedNodeMask_ & bit) != 0U) {
@@ -140,11 +144,31 @@ bool MissionDirector::update(float dtSeconds, const math::Vec3& playerPos) noexc
         }
         if (node.actIndex <= activeAct_) {
             const float d = math::length(node.worldPos - playerPos);
-            if (d < bestDist) {
+            if (std::isfinite(d) && d < bestDist) {
                 bestDist = d;
                 bestPos = node.worldPos;
+                hasTarget = true;
             }
         }
+    }
+
+    float bearingCos = 0.0f;
+    float signal01 = 0.0f;
+    if (hasTarget) {
+        const math::Vec3 toTargetXZ{bestPos.x - playerPos.x, 0.0f, bestPos.z - playerPos.z};
+        const math::Vec3 fwdXZ{playerForward.x, 0.0f, playerForward.z};
+        const float toLenSq = math::dot(toTargetXZ, toTargetXZ);
+        const float fwdLenSq = math::dot(fwdXZ, fwdXZ);
+        if (toLenSq > 1e-4f && fwdLenSq > 1e-4f) {
+            const math::Vec3 dirXZ = toTargetXZ * (1.0f / std::sqrt(toLenSq));
+            const math::Vec3 normFwd = fwdXZ * (1.0f / std::sqrt(fwdLenSq));
+            bearingCos = std::clamp(math::dot(dirXZ, normFwd), -1.0f, 1.0f);
+        } else {
+            bearingCos = 1.0f;
+        }
+        const float proximityFactor = std::exp(-std::max(bestDist, 0.0f) / 140.0f);
+        const float bearingWeight = 0.55f + 0.45f * ((bearingCos + 1.0f) * 0.5f);
+        signal01 = std::clamp(proximityFactor * bearingWeight, 0.0f, 1.0f);
     }
 
     renderState_.active = pulseActive_;
@@ -154,6 +178,8 @@ bool MissionDirector::update(float dtSeconds, const math::Vec3& playerPos) noexc
     renderState_.pulseOrigin = pulseOrigin_;
     renderState_.nearestTargetPos = bestPos;
     renderState_.nearestTargetDistance = bestDist;
+    renderState_.triangulationSignal01 = signal01;
+    renderState_.targetBearingCos = bearingCos;
     return decryptedNewNode;
 }
 
@@ -215,9 +241,10 @@ std::string MissionDirector::objectiveSummary(const math::Vec3& playerPos) const
     if (!target) {
         return activeActTitle();
     }
-    char buf[160]{};
-    std::snprintf(buf, sizeof(buf), "%s -> %s (%s %.0fm)",
-                  activeActTitle(), target->codename, target->districtName, bestDist);
+    const int sigPct = static_cast<int>(std::lround(std::clamp(renderState_.triangulationSignal01, 0.0f, 1.0f) * 100.0f));
+    char buf[192]{};
+    std::snprintf(buf, sizeof(buf), "%s -> %s (%s %.0fm SIG=%d%%)",
+                  activeActTitle(), target->codename, target->districtName, bestDist, sigPct);
     return std::string(buf);
 }
 

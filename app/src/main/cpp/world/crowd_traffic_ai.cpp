@@ -6,26 +6,43 @@
 
 namespace ryokuen::world {
 
+namespace {
+
+bool isFiniteVec3(const math::Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+} // namespace
+
 void CrowdTrafficSimulation::reanchorToCellCenter(float centerX, float centerZ) noexcept {
     anchorCenter_ = {centerX, 0.0f, centerZ};
-    sidewalkWaypoints_ = {
+    sidewalkWaypoints_ = {{
         {centerX - 10.5f, 0.24f, centerZ + 60.0f},
         {centerX - 10.5f, 0.24f, centerZ - 20.0f},
         {centerX + 10.5f, 0.24f, centerZ - 20.0f},
         {centerX + 10.5f, 0.24f, centerZ + 60.0f},
         {centerX + 10.5f, 0.24f, centerZ - 90.0f},
         {centerX - 10.5f, 0.24f, centerZ - 90.0f}
-    };
+    }};
 }
 
 void CrowdTrafficSimulation::initialize(uint32_t pedestrianCount, uint32_t trafficCarCount) {
     pedestrians_.clear();
     traffic_.clear();
+    spatialBucketHead_.fill(-1);
+    spatialNext_.fill(-1);
     anchorCellX_ = 0;
     anchorCellZ_ = 0;
+    signalPhase_ = TrafficSignalPhase::NorthSouthGreen;
+    signalTimer_ = 0.0f;
+    lastUpdatedCount_ = 0U;
+    hornTriggered_ = false;
+    hornIntensity_ = 0.0f;
+    hornWorldPos_ = {0.0f, 0.0f, 0.0f};
+    totalHornEvents_ = 0U;
     reanchorToCellCenter(0.0f, 0.0f);
 
-    const uint32_t clampedPeds = std::min(pedestrianCount, 128U);
+    const uint32_t clampedPeds = std::min(pedestrianCount, kMaxPedestrians);
     pedestrians_.reserve(clampedPeds);
     for (uint32_t i = 0U; i < clampedPeds; ++i) {
         PedestrianAgent a{};
@@ -38,7 +55,7 @@ void CrowdTrafficSimulation::initialize(uint32_t pedestrianCount, uint32_t traff
         pedestrians_.push_back(a);
     }
 
-    const uint32_t clampedCars = std::min(trafficCarCount, 32U);
+    const uint32_t clampedCars = std::min(trafficCarCount, kMaxTrafficVehicles);
     traffic_.reserve(clampedCars);
     for (uint32_t i = 0U; i < clampedCars; ++i) {
         TrafficVehicleAgent c{};
@@ -54,12 +71,17 @@ void CrowdTrafficSimulation::initialize(uint32_t pedestrianCount, uint32_t traff
 void CrowdTrafficSimulation::step(float dtSeconds,
                                   uint32_t frameIndex,
                                   const math::Vec3& playerPos,
-                                  float rainWetness) {
-    const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
+                                  float rainWetness,
+                                  const PlayerTrafficContext& playerCtx) noexcept {
+    const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
+    const float wetness = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+    const math::Vec3 safePlayerPos = isFiniteVec3(playerPos) ? playerPos : anchorCenter_;
     lastUpdatedCount_ = 0U;
+    hornTriggered_ = false;
+    hornIntensity_ = 0.0f;
 
     // 0. Dynamically re-anchor pedestrian sidewalks & traffic lanes to the player's current 300m district cell (Q77:A)
-    const CellCoord currentCell = WorldStreamer::worldToCell(playerPos);
+    const CellCoord currentCell = WorldStreamer::worldToCell(safePlayerPos);
     if (currentCell.x != anchorCellX_ || currentCell.z != anchorCellZ_) {
         const float oldCx = anchorCenter_.x;
         const float oldCz = anchorCenter_.z;
@@ -73,13 +95,13 @@ void CrowdTrafficSimulation::step(float dtSeconds,
 
         // Migrate distant agents (>155m from player) seamlessly into the newly entered district's avenues
         for (auto& ped : pedestrians_) {
-            if (math::length(ped.position - playerPos) > 155.0f) {
+            if (math::length(ped.position - safePlayerPos) > 155.0f) {
                 ped.position.x += shiftX;
                 ped.position.z += shiftZ;
             }
         }
         for (auto& car : traffic_) {
-            if (math::length(car.position - playerPos) > 155.0f) {
+            if (math::length(car.position - safePlayerPos) > 155.0f) {
                 car.position.x = newCx + ((car.laneIndex == 0U) ? -3.6f : 3.6f);
                 car.position.z += shiftZ;
             }
@@ -102,28 +124,72 @@ void CrowdTrafficSimulation::step(float dtSeconds,
         signalTimer_ = 0.0f;
     }
 
-    // 2. Rebuild O(1) spatial hash grid (cell size = 4m)
+    // 2. Rebuild zero-allocation O(1) fixed-capacity spatial hash grid (cell size = 4m, Q113:A)
     constexpr float kInvCellSize = 0.25f;
-    spatialHash_.clear();
-    for (uint32_t i = 0U; i < static_cast<uint32_t>(pedestrians_.size()); ++i) {
+    spatialBucketHead_.fill(-1);
+    const uint32_t pedCount = static_cast<uint32_t>(
+        std::min(pedestrians_.size(), static_cast<size_t>(kMaxPedestrians)));
+    for (uint32_t i = 0U; i < pedCount; ++i) {
         const auto& p = pedestrians_[i].position;
         const int32_t cx = static_cast<int32_t>(std::floor(p.x * kInvCellSize));
         const int32_t cz = static_cast<int32_t>(std::floor(p.z * kInvCellSize));
-        spatialHash_[hashCell(cx, cz)].push_back(i);
+        const uint32_t bucket = hashBucket(cx, cz);
+        spatialNext_[i] = spatialBucketHead_[bucket];
+        spatialBucketHead_[bucket] = static_cast<int32_t>(i);
     }
 
-    const bool isRaining = (rainWetness >= 0.35f);
+    const bool isRaining = (wetness >= 0.35f);
     const bool crosswalkOpen = (signalPhase_ == TrafficSignalPhase::EastWestGreen);
 
-    // 3. Update pedestrians with 3-tier distance LOD scheduling (30Hz / 10Hz / 2Hz)
-    for (uint32_t i = 0U; i < static_cast<uint32_t>(pedestrians_.size()); ++i) {
+    // Precompute sanitized approaching-vehicle kinematics for pedestrian hazard evasion (Q113:A)
+    const bool hasValidVehicle = playerCtx.vehicleActive &&
+                                 isFiniteVec3(playerCtx.vehiclePosition) &&
+                                 isFiniteVec3(playerCtx.vehicleVelocity);
+    const math::Vec3 vehPos = hasValidVehicle ? playerCtx.vehiclePosition : math::Vec3{1e5f, 0.0f, 1e5f};
+    const math::Vec3 vehVel = hasValidVehicle
+        ? math::Vec3{std::clamp(playerCtx.vehicleVelocity.x, -80.0f, 80.0f),
+                     0.0f,
+                     std::clamp(playerCtx.vehicleVelocity.z, -80.0f, 80.0f)}
+        : math::Vec3{0.0f, 0.0f, 0.0f};
+    const float vehSpeed = std::sqrt(vehVel.x * vehVel.x + vehVel.z * vehVel.z);
+    const bool vehMovingFast = hasValidVehicle && (vehSpeed > 2.5f);
+    const math::Vec3 vehFwd = vehMovingFast ? math::Vec3{vehVel.x / vehSpeed, 0.0f, vehVel.z / vehSpeed}
+                                            : math::Vec3{0.0f, 0.0f, -1.0f};
+    const math::Vec3 vehRight{-vehFwd.z, 0.0f, vehFwd.x};
+    const float dangerLength = std::clamp(8.0f + vehSpeed * 1.15f, 10.0f, 28.0f);
+    constexpr float kDangerHalfWidth = 4.2f;
+
+    // 3. Update pedestrians with 3-tier distance LOD scheduling + approaching vehicle evasion (Q113:A)
+    for (uint32_t i = 0U; i < pedCount; ++i) {
         auto& ped = pedestrians_[i];
-        const float distToPlayer = math::length(ped.position - playerPos);
+        const float distToPlayer = math::length(ped.position - safePlayerPos);
+
+        // Evaluate approaching vehicle hazard corridor before LOD skip so threatened pedestrians dodge at 30Hz
+        bool inVehicleDanger = false;
+        math::Vec3 evadeForce{0.0f, 0.0f, 0.0f};
+        if (vehMovingFast) {
+            const float rx = ped.position.x - vehPos.x;
+            const float rz = ped.position.z - vehPos.z;
+            const float ahead = rx * vehFwd.x + rz * vehFwd.z;
+            const float lat = rx * vehRight.x + rz * vehRight.z;
+            if (ahead > -2.0f && ahead < dangerLength && std::fabs(lat) < kDangerHalfWidth) {
+                inVehicleDanger = true;
+                float evadeSign = (lat >= 0.0f) ? 1.0f : -1.0f;
+                if (std::fabs(lat) < 0.20f) {
+                    const float sidewalkDir = (ped.position.x >= anchorCenter_.x) ? 1.0f : -1.0f;
+                    evadeSign = (vehRight.x * sidewalkDir >= 0.0f) ? 1.0f : -1.0f;
+                }
+                const float latUrgency = 1.0f - (std::fabs(lat) / kDangerHalfWidth);
+                const float distUrgency = std::clamp((dangerLength - std::max(ahead, 0.0f)) / dangerLength, 0.25f, 1.0f);
+                const float mag = 3.2f + 3.0f * latUrgency * distUrgency;
+                evadeForce = vehRight * (evadeSign * mag);
+            }
+        }
 
         uint32_t interval = 1U;
-        if (distToPlayer < 45.0f) {
+        if (inVehicleDanger || distToPlayer < 45.0f) {
             ped.updateTier = 0U;
-            interval = 1U;  // 30Hz near
+            interval = 1U;  // 30Hz near / active vehicle evasion
         } else if (distToPlayer < 105.0f) {
             ped.updateTier = 1U;
             interval = 3U;  // 10Hz mid
@@ -139,6 +205,7 @@ void CrowdTrafficSimulation::step(float dtSeconds,
 
         const float stepDt = dt * static_cast<float>(interval);
         ped.holdingUmbrella = isRaining;
+        ped.evadingVehicle = inVehicleDanger;
 
         const math::Vec3 target = sidewalkWaypoints_[ped.waypointIndex];
         math::Vec3 toTarget = target - ped.position;
@@ -155,17 +222,31 @@ void CrowdTrafficSimulation::step(float dtSeconds,
 
         math::Vec3 desiredDir = (targetDist > 0.1f) ? (toTarget * (1.0f / targetDist)) : math::Vec3{0.0f, 0.0f, -1.0f};
 
-        // Spatial-hash local crowd separation + player avoidance
+        // Zero-allocation fixed-bucket spatial-hash local crowd separation (with 9-cell duplicate bucket guard)
         math::Vec3 sepForce{0.0f, 0.0f, 0.0f};
         const int32_t cx = static_cast<int32_t>(std::floor(ped.position.x * kInvCellSize));
         const int32_t cz = static_cast<int32_t>(std::floor(ped.position.z * kInvCellSize));
+        std::array<uint32_t, 9> visitedBuckets{};
+        uint32_t visitedCount = 0U;
         for (int32_t dz = -1; dz <= 1; ++dz) {
             for (int32_t dx = -1; dx <= 1; ++dx) {
-                auto it = spatialHash_.find(hashCell(cx + dx, cz + dz));
-                if (it == spatialHash_.end()) continue;
-                for (uint32_t otherIdx : it->second) {
-                    if (otherIdx == i) continue;
-                    math::Vec3 diff = ped.position - pedestrians_[otherIdx].position;
+                const uint32_t bucket = hashBucket(cx + dx, cz + dz);
+                bool seen = false;
+                for (uint32_t v = 0U; v < visitedCount; ++v) {
+                    if (visitedBuckets[v] == bucket) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) continue;
+                visitedBuckets[visitedCount++] = bucket;
+
+                for (int32_t otherIdx = spatialBucketHead_[bucket];
+                     otherIdx >= 0;
+                     otherIdx = spatialNext_[static_cast<size_t>(otherIdx)]) {
+                    const uint32_t uOther = static_cast<uint32_t>(otherIdx);
+                    if (uOther == i) continue;
+                    math::Vec3 diff = ped.position - pedestrians_[uOther].position;
                     diff.y = 0.0f;
                     const float d = math::length(diff);
                     if (d > 1e-4f && d < 1.4f) {
@@ -175,27 +256,35 @@ void CrowdTrafficSimulation::step(float dtSeconds,
             }
         }
 
-        math::Vec3 awayFromPlayer = ped.position - playerPos;
+        math::Vec3 awayFromPlayer = ped.position - safePlayerPos;
         awayFromPlayer.y = 0.0f;
         const float pd = math::length(awayFromPlayer);
         if (pd > 1e-4f && pd < 2.2f) {
             sepForce = sepForce + awayFromPlayer * (2.5f * (2.2f - pd) / pd);
         }
 
-        const math::Vec3 steerDir = math::normalize(desiredDir + sepForce * 0.8f);
-        // Pedestrians walk noticeably faster during rain squalls
-        const float baseSpeed = (isRaining ? 2.05f : 1.35f) * ped.speedMultiplier;
-        ped.velocity = steerDir * baseSpeed;
+        const math::Vec3 rawSteer = inVehicleDanger
+            ? (desiredDir * 0.25f + sepForce * 0.6f + evadeForce)
+            : (desiredDir + sepForce * 0.8f);
+        const math::Vec3 steerDir = (math::dot(rawSteer, rawSteer) > 1e-6f)
+            ? math::normalize(rawSteer)
+            : desiredDir;
+        // Pedestrians walk faster during rain squalls and sprint sideways when evading a vehicle
+        const float normalSpeed = (isRaining ? 2.05f : 1.35f) * ped.speedMultiplier;
+        const float moveSpeed = inVehicleDanger ? std::max(normalSpeed, 3.35f * ped.speedMultiplier) : normalSpeed;
+        ped.velocity = steerDir * moveSpeed;
         ped.position = ped.position + ped.velocity * stepDt;
         ped.headingRad = std::atan2(steerDir.x, -steerDir.z);
     }
 
-    // 4. Update lane traffic vehicles obeying signal + headway spacing within active district corridor
+    // 4. Update lane traffic vehicles: signal + headway + reactive emergency braking & horn for player obstacle (Q113:A)
     const bool nsCanGo = (signalPhase_ == TrafficSignalPhase::NorthSouthGreen);
     const float laneCenterX = anchorCenter_.x;
     const float laneCenterZ = anchorCenter_.z;
     for (size_t i = 0; i < traffic_.size(); ++i) {
         auto& car = traffic_[i];
+        car.hornCooldownSec = std::max(0.0f, car.hornCooldownSec - dt);
+
         const float dirZ = (car.laneIndex == 0U) ? -1.0f : 1.0f;
         const float stopLineZ = laneCenterZ + ((car.laneIndex == 0U) ? -14.0f : -26.0f);
         const float distToStop = (stopLineZ - car.position.z) * dirZ;
@@ -211,9 +300,47 @@ void CrowdTrafficSimulation::step(float dtSeconds,
             }
         }
 
-        const float targetSpeed = (mustStopForLight || blockedAhead) ? 0.0f : (13.0f - rainWetness * 3.0f);
+        const float brakeLookahead = std::clamp(9.5f + car.speedMs * 0.65f, 10.0f, 20.0f);
+        bool blockedByPlayer = false;
+        float closestObstacleGap = 1e5f;
+        if (!playerCtx.playerInVehicle) {
+            const float latDiff = std::fabs(safePlayerPos.x - car.position.x);
+            const float gap = (safePlayerPos.z - car.position.z) * dirZ;
+            if (latDiff < 2.6f && gap > 0.5f && gap < brakeLookahead) {
+                blockedByPlayer = true;
+                closestObstacleGap = std::min(closestObstacleGap, gap);
+            }
+        }
+        if (hasValidVehicle) {
+            const float vLatDiff = std::fabs(vehPos.x - car.position.x);
+            const float vGap = (vehPos.z - car.position.z) * dirZ;
+            if (vLatDiff < 3.1f && vGap > 1.0f && vGap < (brakeLookahead + 2.5f)) {
+                blockedByPlayer = true;
+                closestObstacleGap = std::min(closestObstacleGap, vGap);
+            }
+        }
+
+        car.emergencyBraking = blockedByPlayer;
+        if (blockedByPlayer && car.hornCooldownSec <= 0.0f && (car.speedMs > 1.0f || closestObstacleGap < 12.5f)) {
+            car.hornCooldownSec = 2.6f;
+            const float intensity = std::clamp(1.0f - closestObstacleGap / 22.0f, 0.35f, 1.0f);
+            if (!hornTriggered_ || intensity > hornIntensity_) {
+                hornTriggered_ = true;
+                hornIntensity_ = intensity;
+                hornWorldPos_ = car.position;
+            }
+            ++totalHornEvents_;
+        }
+
+        const float targetSpeed = (mustStopForLight || blockedAhead || blockedByPlayer)
+            ? 0.0f
+            : (13.0f - wetness * 3.0f);
         car.stoppedAtSignal = mustStopForLight;
-        car.speedMs += (targetSpeed - car.speedMs) * std::min(dt * 3.5f, 1.0f);
+        const float accelRate = blockedByPlayer ? 8.5f : 3.5f;
+        car.speedMs += (targetSpeed - car.speedMs) * std::min(dt * accelRate, 1.0f);
+        if (blockedByPlayer && car.speedMs < 0.08f) {
+            car.speedMs = 0.0f;
+        }
         car.position.x = laneCenterX + ((car.laneIndex == 0U) ? -3.6f : 3.6f);
         car.position.z += dirZ * car.speedMs * dt;
 
