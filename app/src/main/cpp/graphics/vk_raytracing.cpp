@@ -622,6 +622,7 @@ void VulkanRayQueryContext::recordBuildTlasAndDispatch(
     const std::array<float, 4>& drsHalfUvBounds,
     uint32_t frameIndex,
     bool enableRayQuery,
+    bool enableSkyVisBounce,
     const world::DynamicEntitySceneSync& dynamicScene,
     const std::array<ArenaSlotState, kMaxArenaBlasSlots>& arenaSlots) {
     const uint32_t f = frameSlot % kFramesInFlight;
@@ -782,7 +783,7 @@ void VulkanRayQueryContext::recordBuildTlasAndDispatch(
     std::memcpy(&ubo.sunColorAndLightCount[3], &clampedLights, sizeof(uint32_t));
     ubo.resAndFlags[0] = halfWidth;
     ubo.resAndFlags[1] = halfHeight;
-    ubo.resAndFlags[2] = enableRayQuery ? 1U : 0U;
+    ubo.resAndFlags[2] = (enableRayQuery ? 1U : 0U) | ((enableRayQuery && enableSkyVisBounce) ? 2U : 0U);
     ubo.resAndFlags[3] = frameIndex;
     std::memcpy(ubo.drsFullUvBounds, drsFullUvBounds.data(), sizeof(ubo.drsFullUvBounds));
     std::memcpy(ubo.drsHalfUvBounds, drsHalfUvBounds.data(), sizeof(ubo.drsHalfUvBounds));

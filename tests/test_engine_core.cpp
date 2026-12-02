@@ -1917,6 +1917,259 @@ void testPhase10DepthOccludedParallaxRainAndHlodAerial() {
     RYK_CHECK(farBaseFade > farCrownFade && farBaseFade <= 0.85f);
 }
 
+void testPhase11HierarchicalHiZSsrAndTdrBounds() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Hierarchical Reverse-Z Hi-Z skipping across open space -> hits distant wall at mip 0 cleanly (Q102:A)
+    struct SceneCtx {
+        float wallUvX;
+        float wallRevZ;
+        bool observedOutOfDrs;
+        float maxDrsU;
+        float maxDrsV;
+    };
+    auto sampleWall = [](Vec2 drsUv, uint32_t mip, const void* rawCtx) noexcept -> float {
+        const auto* ctx = static_cast<const SceneCtx*>(rawCtx);
+        // Coarse mip conservatively stores the max (closest) Reverse-Z across its footprint
+        const float cellSpan = static_cast<float>(1U << mip) / 640.0f;
+        const float logicalU = drsUv.x / std::max(ctx->maxDrsU, 1e-4f);
+        if (logicalU + cellSpan >= ctx->wallUvX && logicalU - cellSpan <= ctx->wallUvX + 0.03f) {
+            return ctx->wallRevZ;
+        }
+        return 0.05f; // Distant sky/floor background in Reverse-Z
+    };
+
+    SceneCtx wallCtx{0.72f, 0.36f, false, 0.80f, 0.80f};
+    HiZSsrTraversalInput hitIn{};
+    hitIn.rayStartUvZ = {0.20f, 0.50f, 0.50f};
+    hitIn.rayEndUvZ = {0.90f, 0.50f, 0.30f};
+    hitIn.halfRenderWidth = 640U;
+    hitIn.halfRenderHeight = 360U;
+    hitIn.maxHiZMip = 4U;
+    hitIn.thickness = 0.045f;
+    hitIn.drsHalfUvScale = {0.80f, 0.80f};
+    hitIn.drsHalfUvMax = {0.799f, 0.799f};
+    hitIn.sampleClosestReverseZ = sampleWall;
+    hitIn.sampleCtx = &wallCtx;
+
+    const auto hitRes = evaluateHiZSsrTraversalHost(hitIn);
+    RYK_CHECK(hitRes.hit);
+    RYK_CHECK(hitRes.stepsExecuted <= kMaxHiZSsrSteps);
+    RYK_CHECK(hitRes.maxMipReached >= 2U); // Ascended Hi-Z hierarchy across open space
+    RYK_CHECK(hitRes.clampedToDrsBounds);
+    RYK_CHECK(hitRes.hitLogicalUv.x >= 0.70f && hitRes.hitLogicalUv.x <= 0.77f);
+
+    // 2. Axis-parallel vertical ray (delta.x == 0) & negative-X horizontal ray (delta.y == 0) immunity (zero-div guard, Q105:A)
+    auto sampleEmpty = [](Vec2 /*drsUv*/, uint32_t /*mip*/, const void* /*ctx*/) noexcept -> float {
+        return 0.01f;
+    };
+    HiZSsrTraversalInput vertIn = hitIn;
+    vertIn.rayStartUvZ = {0.50f, 0.15f, 0.60f};
+    vertIn.rayEndUvZ = {0.50f, 0.95f, 0.10f};
+    vertIn.sampleClosestReverseZ = sampleEmpty;
+    const auto vertRes = evaluateHiZSsrTraversalHost(vertIn);
+    RYK_CHECK(!vertRes.hit);
+    RYK_CHECK(vertRes.stepsExecuted > 0U && vertRes.stepsExecuted <= kMaxHiZSsrSteps);
+
+    HiZSsrTraversalInput negXIn = vertIn;
+    negXIn.rayStartUvZ = {0.85f, 0.50f, 0.60f};
+    negXIn.rayEndUvZ = {0.05f, 0.50f, 0.10f};
+    const auto negXRes = evaluateHiZSsrTraversalHost(negXIn);
+    RYK_CHECK(!negXRes.hit);
+    RYK_CHECK(negXRes.stepsExecuted > 0U && negXRes.stepsExecuted <= kMaxHiZSsrSteps);
+
+    // 3. Adversarial solid foreground occluder (always thicker than thickness) MUST terminate strictly within kMaxHiZSsrSteps (GPU TDR guard)
+    auto sampleSolidClose = [](Vec2 /*drsUv*/, uint32_t /*mip*/, const void* /*ctx*/) noexcept -> float {
+        return 0.99f;
+    };
+    HiZSsrTraversalInput tdrIn = hitIn;
+    tdrIn.rayStartUvZ = {0.10f, 0.50f, 0.20f};
+    tdrIn.rayEndUvZ = {0.95f, 0.50f, 0.15f};
+    tdrIn.sampleClosestReverseZ = sampleSolidClose;
+    const auto tdrRes = evaluateHiZSsrTraversalHost(tdrIn);
+    RYK_CHECK(!tdrRes.hit);
+    RYK_CHECK(tdrRes.stepsExecuted <= kMaxHiZSsrSteps);
+
+    // 4. Roughness-aware glossy cone radius monotonicity & finite/bounds clamping
+    const float mirrorCone = computeSsrRoughnessConeRadiusHost(0.25f, 0.02f);
+    const float glossyCone = computeSsrRoughnessConeRadiusHost(0.25f, 0.30f);
+    const float extremeCone = computeSsrRoughnessConeRadiusHost(10.0f, 1.0f);
+    const float nanCone = computeSsrRoughnessConeRadiusHost(std::numeric_limits<float>::quiet_NaN(), 0.2f);
+    RYK_CHECK(mirrorCone < glossyCone);
+    RYK_CHECK(extremeCone <= 0.018f + 1e-6f);
+    RYK_CHECK(nanCone == 0.0f);
+}
+
+void testPhase11InstanceAwareRtReflectionsAndSkyVisGate() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+    using namespace ryokuen::math;
+
+    // 1. TLAS instanceCustomIndex material routing (0=hero, 1=vehicle, 2=pedestrian, 16..24=arena cells, Q103:A)
+    const auto heroPol = classifyRtInstanceCustomIndexHost(0U);
+    RYK_CHECK(heroPol.materialClass == RtInstanceMaterialClass::HeroCity);
+    RYK_CHECK(heroPol.allowArchitecturalWindows);
+
+    const auto vehPol = classifyRtInstanceCustomIndexHost(1U);
+    RYK_CHECK(vehPol.materialClass == RtInstanceMaterialClass::DynamicVehicle);
+    RYK_CHECK(!vehPol.allowArchitecturalWindows);
+    RYK_CHECK(vehPol.specBoost > heroPol.specBoost);
+
+    const auto pedPol = classifyRtInstanceCustomIndexHost(2U);
+    RYK_CHECK(pedPol.materialClass == RtInstanceMaterialClass::DynamicPedestrian);
+    RYK_CHECK(!pedPol.allowArchitecturalWindows);
+    RYK_CHECK(pedPol.specBoost < heroPol.specBoost);
+
+    const auto arenaPol = classifyRtInstanceCustomIndexHost(19U);
+    RYK_CHECK(arenaPol.materialClass == RtInstanceMaterialClass::StreamedArenaCell);
+    RYK_CHECK(arenaPol.districtMod == 3U);
+    RYK_CHECK(arenaPol.allowArchitecturalWindows);
+
+    // Unknown/unassigned custom index (e.g. 9) safely defaults to HeroCity
+    RYK_CHECK(classifyRtInstanceCustomIndexHost(9U).materialClass == RtInstanceMaterialClass::HeroCity);
+
+    // 2. Thermal-gated 1-ray sky-visibility bounce policy (Nominal/Light ON, Moderate/Severe/RT-off OFF)
+    RYK_CHECK(shouldEnableRtSkyVisibilityBounce(ThermalTier::Nominal, true));
+    RYK_CHECK(shouldEnableRtSkyVisibilityBounce(ThermalTier::Light, true));
+    RYK_CHECK(!shouldEnableRtSkyVisibilityBounce(ThermalTier::Moderate, true));
+    RYK_CHECK(!shouldEnableRtSkyVisibilityBounce(ThermalTier::Severe, true));
+    RYK_CHECK(!shouldEnableRtSkyVisibilityBounce(ThermalTier::Nominal, false));
+
+    // 3. GGX roughness-cone perturbation stays strictly in upper hemisphere & converges to mirror for low roughness
+    const Vec3 V = normalize({0.0f, 0.5f, 0.866f});
+    const Vec3 N = {0.0f, 1.0f, 0.0f};
+    const Vec3 mirrorR = computeRtGgxReflectionRayHost(V, N, 0.02f, {0.35f, 0.72f});
+    const Vec3 glossyR = computeRtGgxReflectionRayHost(V, N, 0.16f, {0.35f, 0.72f});
+    RYK_CHECK(dot(mirrorR, N) > 0.45f);
+    RYK_CHECK(dot(glossyR, N) > 0.02f);
+    RYK_CHECK(length(glossyR - mirrorR) > 1e-4f); // Non-trivial roughness cone perturbation
+    // Grazing angle + extreme xi must still produce valid finite upper-hemisphere ray
+    const Vec3 grazingR = computeRtGgxReflectionRayHost(normalize({0.0f, 0.08f, 0.996f}), N, 0.35f, {0.99f, 0.99f});
+    RYK_CHECK(std::isfinite(grazingR.x) && std::isfinite(grazingR.y) && std::isfinite(grazingR.z));
+    RYK_CHECK(dot(grazingR, N) > 0.02f);
+}
+
+void testPhase11MultiEmitterDopplerAndWetTireAudioDsp() {
+    using namespace ryokuen::audio;
+    using namespace ryokuen::math;
+
+    static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+                  "SpatialAudioParams must remain lock-free trivially copyable POD");
+
+    // 1. Zero-allocation nearest-4 moving traffic emitter selection filters stopped & out-of-range vehicles (Q104:A)
+    const std::array<TrafficAudioCandidate, 6> candidates{{
+        {{0.0f, 0.0f, -60.0f}, 12.0f, 0.0f, false},   // 60m moving
+        {{0.0f, 0.0f, -8.0f}, 14.0f, 0.0f, true},     // stopped at signal -> excluded
+        {{3.6f, 0.0f, -15.0f}, 11.0f, kPi, false},    // 15.4m moving (nearest #1)
+        {{-3.6f, 0.0f, -25.0f}, 13.0f, 0.0f, false},  // 25.2m moving (#2)
+        {{3.6f, 0.0f, -40.0f}, 10.0f, kPi, false},    // 40.1m moving (#3)
+        {{0.0f, 0.0f, -110.0f}, 15.0f, 0.0f, false}   // 110m > 75m maxRange -> excluded
+    }};
+    std::array<TrafficAudioEmitter, kMaxTrafficAudioEmitters> selected{};
+    const uint32_t selCount = selectNearestTrafficAudioEmitters({0.0f, 1.7f, 0.0f}, candidates, selected, 75.0f);
+    RYK_CHECK(selCount == 4U);
+    RYK_CHECK(selected[0].active == 1U && std::fabs(selected[0].position.z + 15.0f) < 0.1f);
+    RYK_CHECK(selected[1].active == 1U && std::fabs(selected[1].position.z + 25.0f) < 0.1f);
+    RYK_CHECK(selected[2].active == 1U && std::fabs(selected[2].position.z + 40.0f) < 0.1f);
+    RYK_CHECK(selected[3].active == 1U && std::fabs(selected[3].position.z + 60.0f) < 0.1f);
+    // Heading kPi moves along +Z, heading 0 moves along -Z
+    RYK_CHECK(selected[0].velocity.z > 10.0f);
+    RYK_CHECK(selected[1].velocity.z < -10.0f);
+
+    // 2. Multi-emitter spatial audio + wet-asphalt tire hydroplaning + ABS/drift screech energy monotonicity
+    SpatialAudioEngine dryEngine{};
+    SpatialAudioParams dryP{};
+    dryP.inVehicle = true;
+    dryP.rainWetness = 0.0f;
+    dryP.engineRpm = 2400.0f;
+    dryP.vehicleSpeedKmh = 95.0f;
+    dryP.vehicleLateralG = 0.1f;
+    dryP.absOrDriftActive = false;
+    dryEngine.updateListenerParams(dryP);
+    std::vector<float> dryBuf(1024U * 2U, 0.0f);
+    dryEngine.renderStereoFrames(dryBuf);
+    const auto drySnap = dryEngine.latestReactiveSnapshot();
+
+    SpatialAudioEngine wetDriftEngine{};
+    SpatialAudioParams wetP = dryP;
+    wetP.rainWetness = 0.90f;
+    wetP.vehicleLateralG = 1.15f;
+    wetP.absOrDriftActive = true;
+    wetP.zone = AcousticZone::UnderpassEcho;
+    wetP.activeTrafficEmitterCount = selCount;
+    wetP.trafficEmitters = selected;
+    wetDriftEngine.updateListenerParams(wetP);
+    std::vector<float> wetBuf(1024U * 2U, 0.0f);
+    wetDriftEngine.renderStereoFrames(wetBuf);
+    const auto wetSnap = wetDriftEngine.latestReactiveSnapshot();
+
+    RYK_CHECK(wetSnap.rainImpactEnergy > drySnap.rainImpactEnergy);
+    RYK_CHECK(wetSnap.engineHarmonicEnergy > drySnap.engineHarmonicEnergy);
+    RYK_CHECK(wetSnap.lowFreqRumbleEnergy > drySnap.lowFreqRumbleEnergy);
+
+    // 3. Adversarial NaN/Inf/extreme input immunity: output strictly finite and soft-limited to [-1, 1] (Q105:A)
+    SpatialAudioEngine advEngine{};
+    SpatialAudioParams advP{};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    advP.listenerPos = {qnan, inf, -inf};
+    advP.listenerForward = {0.0f, 0.0f, 0.0f};
+    advP.rainWetness = qnan;
+    advP.engineRpm = inf;
+    advP.inVehicle = true;
+    advP.vehicleSpeedKmh = inf;
+    advP.vehicleLateralG = qnan;
+    advP.absOrDriftActive = true;
+    advP.activeTrafficEmitterCount = 99U; // Out-of-bounds count must clamp safely to kMaxTrafficAudioEmitters
+    advP.trafficEmitters[0] = {{qnan, 0.0f, 0.0f}, {inf, 0.0f, 0.0f}, inf, 1U};
+    advEngine.updateListenerParams(advP);
+    std::vector<float> advBuf(512U * 2U, 0.0f);
+    advEngine.renderStereoFrames(advBuf);
+    bool allFiniteClamped = true;
+    for (float s : advBuf) {
+        if (!std::isfinite(s) || std::fabs(s) > 1.0f) {
+            allFiniteClamped = false;
+            break;
+        }
+    }
+    RYK_CHECK(allFiniteClamped);
+}
+
+void testPhase11AAudioExclusiveFallbackPolicy() {
+    using namespace ryokuen::audio;
+
+    // 1. EXCLUSIVE succeeds on first try -> no fallback to SHARED (Q104:A)
+    uint32_t attempts = 0U;
+    const auto excRes = openAudioStreamWithFallback([&](AudioSharingMode mode) -> bool {
+        ++attempts;
+        return mode == AudioSharingMode::Exclusive;
+    });
+    RYK_CHECK(excRes.opened && excRes.activeMode == AudioSharingMode::Exclusive && !excRes.fellBackToShared);
+    RYK_CHECK(attempts == 1U);
+
+    // 2. EXCLUSIVE rejected by HAL -> immediate fallback to SHARED
+    uint32_t fbAttempts = 0U;
+    const auto fbRes = openAudioStreamWithFallback([&](AudioSharingMode mode) -> bool {
+        ++fbAttempts;
+        return mode == AudioSharingMode::Shared;
+    });
+    RYK_CHECK(fbRes.opened && fbRes.activeMode == AudioSharingMode::Shared && fbRes.fellBackToShared);
+    RYK_CHECK(fbAttempts == 2U);
+
+    // 3. Both modes fail -> cleanly reports closed / Uninitialized
+    const auto failRes = openAudioStreamWithFallback([](AudioSharingMode /*mode*/) -> bool {
+        return false;
+    });
+    RYK_CHECK(!failRes.opened && failRes.activeMode == AudioSharingMode::Uninitialized);
+
+    // 4. Double-buffer burst sizing bounds (2 * framesPerBurst clamped safely to stream capacity)
+    RYK_CHECK(computeDoubleBufferFrames(192, 1024) == 384);
+    RYK_CHECK(computeDoubleBufferFrames(192, 256) == 256);
+    RYK_CHECK(computeDoubleBufferFrames(0, 1024) == 0);
+    RYK_CHECK(computeDoubleBufferFrames(192, -1) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1962,7 +2215,11 @@ int main() {
     testPhase10TemporalFroxelReprojectionAndPreRotation();
     testPhase10StrictKtx2MultiMipAndBoundsSecurity();
     testPhase10DepthOccludedParallaxRainAndHlodAerial();
+    testPhase11HierarchicalHiZSsrAndTdrBounds();
+    testPhase11InstanceAwareRtReflectionsAndSkyVisGate();
+    testPhase11MultiEmitterDopplerAndWetTireAudioDsp();
+    testPhase11AAudioExclusiveFallbackPolicy();
 
-    std::printf("[Ryokuen Phase 10 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 11 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

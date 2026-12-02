@@ -845,4 +845,164 @@ float computeHlodHorizonFadeHost(float cameraDistanceMeters,
     return std::clamp(distT * (0.45f + 0.35f * baseMist + 0.20f * rain), 0.0f, 0.85f);
 }
 
+namespace {
+
+float computeHiZCellAdvanceDtHost(math::Vec2 curUv, math::Vec2 rayDeltaUv, math::Vec2 mipDims) noexcept {
+    const float cellX = std::floor(curUv.x * mipDims.x);
+    const float cellY = std::floor(curUv.y * mipDims.y);
+    float tx = 1e6f;
+    float ty = 1e6f;
+    if (std::fabs(rayDeltaUv.x) > 1e-6f) {
+        const float nextEdgeX = ((rayDeltaUv.x > 0.0f) ? (cellX + 1.0f) : cellX) / mipDims.x;
+        const float nudgeX = ((rayDeltaUv.x > 0.0f) ? 0.015f : -0.015f) / mipDims.x;
+        tx = (nextEdgeX + nudgeX - curUv.x) / rayDeltaUv.x;
+    }
+    if (std::fabs(rayDeltaUv.y) > 1e-6f) {
+        const float nextEdgeY = ((rayDeltaUv.y > 0.0f) ? (cellY + 1.0f) : cellY) / mipDims.y;
+        const float nudgeY = ((rayDeltaUv.y > 0.0f) ? 0.015f : -0.015f) / mipDims.y;
+        ty = (nextEdgeY + nudgeY - curUv.y) / rayDeltaUv.y;
+    }
+    const float dt = std::min(std::max(tx, 0.0f), std::max(ty, 0.0f));
+    return std::max(dt, 2.5e-4f);
+}
+
+} // namespace
+
+HiZSsrTraversalResult evaluateHiZSsrTraversalHost(const HiZSsrTraversalInput& input) noexcept {
+    HiZSsrTraversalResult res{};
+    if (input.sampleClosestReverseZ == nullptr ||
+        input.halfRenderWidth == 0U || input.halfRenderHeight == 0U) {
+        return res;
+    }
+
+    const math::Vec3 rayDelta = input.rayEndUvZ - input.rayStartUvZ;
+    const float rayLen2D = std::sqrt(rayDelta.x * rayDelta.x + rayDelta.y * rayDelta.y);
+    if (!std::isfinite(rayLen2D) || rayLen2D < 1e-5f) {
+        return res;
+    }
+
+    const float baseW = static_cast<float>(std::max(input.halfRenderWidth, 1U));
+    const float baseH = static_cast<float>(std::max(input.halfRenderHeight, 1U));
+    const float invMaxDim = 1.0f / std::max(baseW, baseH);
+    const float jitter = std::clamp(std::isfinite(input.initialJitter) ? input.initialJitter : 0.5f, 0.0f, 1.0f);
+    float t = std::clamp((1.5f + jitter * 0.75f) * invMaxDim / rayLen2D, 5e-4f, 0.04f);
+
+    const uint32_t maxMip = std::min(input.maxHiZMip, 4U);
+    uint32_t mip = 0U;
+    const float thickness = std::max(std::isfinite(input.thickness) ? input.thickness : 0.045f, 0.015f);
+
+    for (uint32_t step = 0U; step < kMaxHiZSsrSteps; ++step) {
+        if (t >= 1.0f) {
+            break;
+        }
+        res.stepsExecuted = step + 1U;
+        const math::Vec3 cur = input.rayStartUvZ + rayDelta * t;
+        if (!std::isfinite(cur.x) || !std::isfinite(cur.y) || !std::isfinite(cur.z) ||
+            cur.x < 0.0f || cur.x > 1.0f || cur.y < 0.0f || cur.y > 1.0f ||
+            cur.z <= 1e-6f || cur.z > 1.0f) {
+            break;
+        }
+
+        const math::Vec2 drsUv{
+            std::clamp(cur.x * input.drsHalfUvScale.x, 0.0f, input.drsHalfUvMax.x),
+            std::clamp(cur.y * input.drsHalfUvScale.y, 0.0f, input.drsHalfUvMax.y)
+        };
+        if (drsUv.x > input.drsHalfUvMax.x + 1e-6f || drsUv.y > input.drsHalfUvMax.y + 1e-6f) {
+            res.clampedToDrsBounds = false;
+        }
+
+        const float cellClosestZ = input.sampleClosestReverseZ(drsUv, mip, input.sampleCtx);
+        if (cur.z > cellClosestZ) {
+            const float div = static_cast<float>(1U << mip);
+            const math::Vec2 mipDims{
+                std::max(std::floor(baseW / div), 1.0f),
+                std::max(std::floor(baseH / div), 1.0f)
+            };
+            t += computeHiZCellAdvanceDtHost({cur.x, cur.y}, {rayDelta.x, rayDelta.y}, mipDims);
+            mip = std::min(mip + 1U, maxMip);
+            res.maxMipReached = std::max(res.maxMipReached, mip);
+        } else if (mip > 0U) {
+            mip -= 1U;
+        } else {
+            const float diff = cellClosestZ - cur.z;
+            if (cellClosestZ > 1e-6f && diff >= 0.0f && diff < thickness) {
+                res.hit = true;
+                res.hitLogicalUv = {cur.x, cur.y};
+                res.hitT = t;
+                break;
+            }
+            t += computeHiZCellAdvanceDtHost({cur.x, cur.y}, {rayDelta.x, rayDelta.y}, {baseW, baseH});
+        }
+    }
+    return res;
+}
+
+float computeSsrRoughnessConeRadiusHost(float hitScreenDist, float roughness) noexcept {
+    if (!std::isfinite(hitScreenDist) || !std::isfinite(roughness)) {
+        return 0.0f;
+    }
+    const float d = std::max(hitScreenDist, 0.0f);
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    return std::clamp(d * r * r * 0.45f, 0.0f, 0.018f);
+}
+
+RtInstanceSurfelPolicy classifyRtInstanceCustomIndexHost(uint32_t customIdx) noexcept {
+    RtInstanceSurfelPolicy pol{};
+    if (customIdx == 1U) {
+        pol.materialClass = RtInstanceMaterialClass::DynamicVehicle;
+        pol.specBoost = 1.65f;
+        pol.allowArchitecturalWindows = false;
+    } else if (customIdx == 2U) {
+        pol.materialClass = RtInstanceMaterialClass::DynamicPedestrian;
+        pol.specBoost = 0.65f;
+        pol.allowArchitecturalWindows = false;
+    } else if (customIdx >= 16U) {
+        pol.materialClass = RtInstanceMaterialClass::StreamedArenaCell;
+        pol.districtMod = (customIdx - 16U) % 5U;
+        pol.specBoost = 1.0f;
+        pol.allowArchitecturalWindows = true;
+    } else {
+        pol.materialClass = RtInstanceMaterialClass::HeroCity;
+        pol.specBoost = 1.0f;
+        pol.allowArchitecturalWindows = true;
+    }
+    return pol;
+}
+
+bool shouldEnableRtSkyVisibilityBounce(core::ThermalTier tier, bool rtEnabled) noexcept {
+    if (!rtEnabled) {
+        return false;
+    }
+    return tier == core::ThermalTier::Nominal || tier == core::ThermalTier::Light;
+}
+
+math::Vec3 computeRtGgxReflectionRayHost(const math::Vec3& V,
+                                         const math::Vec3& N,
+                                         float roughness,
+                                         math::Vec2 xi) noexcept {
+    const math::Vec3 nUnit = math::normalize(N);
+    const math::Vec3 vUnit = math::normalize(V);
+    const math::Vec3 mirrorR = math::normalize(nUnit * (2.0f * math::dot(vUnit, nUnit)) - vUnit);
+    const float r = std::clamp(std::isfinite(roughness) ? roughness : 0.0f, 0.0f, 1.0f);
+    if (r <= 0.045f) {
+        return mirrorR;
+    }
+    const float effRough = r * 0.72f;
+    const float a = std::max(effRough * effRough, 0.002f);
+    const float u0 = std::clamp(std::isfinite(xi.x) ? xi.x : 0.5f, 0.0f, 0.9999f);
+    const float u1 = std::clamp(std::isfinite(xi.y) ? xi.y : 0.5f, 0.0f, 0.9999f);
+    const float phi = 2.0f * math::kPi * u0;
+    const float cosTheta = std::sqrt((1.0f - u1) / (1.0f + (a * a - 1.0f) * u1));
+    const float sinTheta = std::sqrt(std::max(1.0f - cosTheta * cosTheta, 0.0f));
+    const math::Vec3 hLocal{std::cos(phi) * sinTheta, std::sin(phi) * sinTheta, cosTheta};
+    const math::Vec3 up = (std::fabs(nUnit.y) < 0.999f)
+        ? math::Vec3{0.0f, 1.0f, 0.0f}
+        : math::Vec3{1.0f, 0.0f, 0.0f};
+    const math::Vec3 tangent = math::normalize(math::cross(up, nUnit));
+    const math::Vec3 bitangent = math::cross(nUnit, tangent);
+    const math::Vec3 H = math::normalize(tangent * hLocal.x + bitangent * hLocal.y + nUnit * hLocal.z);
+    const math::Vec3 rCone = math::normalize(H * (2.0f * math::dot(vUnit, H)) - vUnit);
+    return (math::dot(rCone, nUnit) > 0.02f) ? rCone : mirrorR;
+}
+
 } // namespace ryokuen::graphics

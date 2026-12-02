@@ -86,6 +86,7 @@ public:
                                     const std::array<float, 4>& drsHalfUvBounds,
                                     uint32_t frameIndex,
                                     bool enableRayQuery,
+                                    bool enableSkyVisBounce,
                                     const world::DynamicEntitySceneSync& dynamicScene,
                                     const std::array<ArenaSlotState, kMaxArenaBlasSlots>& arenaSlots);
 

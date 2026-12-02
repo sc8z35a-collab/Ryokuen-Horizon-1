@@ -259,4 +259,63 @@ struct FroxelReprojectionResult {
                                                float worldHeightY,
                                                float rainWetness) noexcept;
 
+// Phase 11 (Q102:A, Q105:A): Hierarchical 5-Mip Reverse-Z Hi-Z SSR Traversal & TDR Step-Cap Host Mirror
+using HiZClosestDepthFn = float (*)(math::Vec2 drsHalfUv, uint32_t mip, const void* userCtx) noexcept;
+
+struct HiZSsrTraversalInput {
+    math::Vec3 rayStartUvZ{0.5f, 0.5f, 0.5f}; // xy=logicalUv [0..1], z=Reverse-Z (0..1]
+    math::Vec3 rayEndUvZ{0.8f, 0.5f, 0.2f};
+    uint32_t halfRenderWidth{640U};
+    uint32_t halfRenderHeight{360U};
+    uint32_t maxHiZMip{4U};
+    float thickness{0.045f};
+    math::Vec2 drsHalfUvScale{1.0f, 1.0f};
+    math::Vec2 drsHalfUvMax{1.0f, 1.0f};
+    float initialJitter{0.5f};
+    HiZClosestDepthFn sampleClosestReverseZ{nullptr};
+    const void* sampleCtx{nullptr};
+};
+
+struct HiZSsrTraversalResult {
+    bool hit{false};
+    math::Vec2 hitLogicalUv{0.0f, 0.0f};
+    float hitT{1.0f};
+    uint32_t stepsExecuted{0U};
+    uint32_t maxMipReached{0U};
+    bool clampedToDrsBounds{true};
+};
+
+inline constexpr uint32_t kMaxHiZSsrSteps = 32U;
+
+[[nodiscard]] HiZSsrTraversalResult evaluateHiZSsrTraversalHost(
+    const HiZSsrTraversalInput& input) noexcept;
+
+[[nodiscard]] float computeSsrRoughnessConeRadiusHost(float hitScreenDist,
+                                                      float roughness) noexcept;
+
+// Phase 11 (Q103:A): Instance-Tagged GGX Roughness-Cone Ray Query & Thermal-Gated Sky-Visibility Bounce
+enum class RtInstanceMaterialClass : uint8_t {
+    HeroCity = 0,
+    DynamicVehicle = 1,
+    DynamicPedestrian = 2,
+    StreamedArenaCell = 3
+};
+
+struct RtInstanceSurfelPolicy {
+    RtInstanceMaterialClass materialClass{RtInstanceMaterialClass::HeroCity};
+    uint32_t districtMod{0U};
+    float specBoost{1.0f};
+    bool allowArchitecturalWindows{true};
+};
+
+[[nodiscard]] RtInstanceSurfelPolicy classifyRtInstanceCustomIndexHost(uint32_t customIdx) noexcept;
+
+[[nodiscard]] bool shouldEnableRtSkyVisibilityBounce(core::ThermalTier tier,
+                                                     bool rtEnabled) noexcept;
+
+[[nodiscard]] math::Vec3 computeRtGgxReflectionRayHost(const math::Vec3& V,
+                                                       const math::Vec3& N,
+                                                       float roughness,
+                                                       math::Vec2 xi) noexcept;
+
 } // namespace ryokuen::graphics

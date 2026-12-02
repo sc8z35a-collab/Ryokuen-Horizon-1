@@ -410,14 +410,36 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     // Off-callback AAudio hot-plug disconnect recovery (Android NDK deadlock-safe, Q87:A)
     engine->spatialAudio.pollRecovery(dt);
 
+    const auto audioCockpit = engine->vehicle.cockpit();
     ryokuen::audio::SpatialAudioParams audioParams{};
     audioParams.listenerPos = camPos;
     audioParams.listenerForward = camFwd;
     audioParams.listenerVelocity = listenerVel;
     audioParams.rainWetness = engine->smoothedRainWetness;
     audioParams.inVehicle = nowInVehicle;
-    audioParams.engineRpm = engine->vehicle.cockpit().engineRpm;
+    audioParams.engineRpm = audioCockpit.engineRpm;
+    audioParams.vehicleSpeedKmh = audioCockpit.speedKmh;
+    audioParams.vehicleLateralG = audioCockpit.lateralG;
+    audioParams.absOrDriftActive = audioCockpit.absOrDriftActive;
     audioParams.zone = classifyAcousticZone(camPos);
+
+    // Zero-allocation nearest-4 moving NPC traffic vehicles -> lock-free SpatialAudioParams (Q104:A, Q105:A)
+    const auto& trafficCars = engine->crowdAi.trafficVehicles();
+    std::array<ryokuen::audio::TrafficAudioCandidate, 16U> trafficCandidates{};
+    const size_t candCount = std::min(trafficCars.size(), trafficCandidates.size());
+    for (size_t i = 0U; i < candCount; ++i) {
+        const auto& car = trafficCars[i];
+        trafficCandidates[i] = {
+            car.position,
+            car.speedMs,
+            (car.laneIndex == 0U) ? 0.0f : ryokuen::math::kPi,
+            car.stoppedAtSignal
+        };
+    }
+    audioParams.activeTrafficEmitterCount = ryokuen::audio::selectNearestTrafficAudioEmitters(
+        camPos,
+        std::span<const ryokuen::audio::TrafficAudioCandidate>(trafficCandidates.data(), candCount),
+        audioParams.trafficEmitters);
     engine->spatialAudio.updateListenerParams(audioParams);
     const auto audioReactive = engine->spatialAudio.latestReactiveSnapshot();
 

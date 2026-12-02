@@ -278,6 +278,10 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ssrU.resRoughness[2] = 0.36f; ssrU.resRoughness[3] = 0.045f;
     std::memcpy(ssrU.drsFullUvBounds, drsFullBounds.data(), sizeof(ssrU.drsFullUvBounds));
     std::memcpy(ssrU.drsHalfUvBounds, drsHalfBounds.data(), sizeof(ssrU.drsHalfUvBounds));
+    ssrU.hizParams[0] = static_cast<float>(hiZMipCount_ > 0U ? (hiZMipCount_ - 1U) : 0U);
+    ssrU.hizParams[1] = static_cast<float>(halfW);
+    ssrU.hizParams[2] = static_cast<float>(halfH);
+    ssrU.hizParams[3] = 48.0f;
     std::memcpy(compBase + 4U * kComputeSlotStride, &ssrU, sizeof(ssrU));
 
     Sgsr2UniformsGpu sgsrU{};
@@ -821,12 +825,13 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     }
 
     if (useLiveRayQuery) {
-        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SelectiveRayQuery_ArenaBLAS_Surfel", 0.95f, 0.35f, 0.85f);
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SelectiveRayQuery_ArenaBLAS_GGX_SkyVis", 0.95f, 0.35f, 0.85f);
         transitionImage(cmd, rtReflectionTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
+        const bool enableSkyVisBounce = shouldEnableRtSkyVisibilityBounce(thermalState.tier, true);
         rayQueryCtx_.recordBuildTlasAndDispatch(cmd, currentFrame_, invVp, cameraPos, sunDir, sunColor, rainWetness,
                                                 activeDynamicLightCount_, halfRenderW, halfRenderH,
                                                 drsFullBounds, drsHalfBounds, totalFrameCounter_,
-                                                true, dynamicScene, geometryArena_.slots());
+                                                true, enableSkyVisBounce, dynamicScene, geometryArena_.slots());
         transitionImage(cmd, rtReflectionTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
     }

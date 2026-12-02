@@ -35,9 +35,9 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 10).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 11).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
- * - Temporal Reflection Accumulation + Temporal 3D Froxel Reprojection + Live GPU ASTC/GLB + Zero-Sync-Hazard Vulkan 1.3.
+ * - Hierarchical 5-Mip Hi-Z SSR + Instance-Aware GGX RT & Sky-Vis Bounce + Multi-Emitter Traffic Doppler / AAudio Exclusive Fallback.
  * - Android 16 BasicEnvelopeBuilder haptics + Android 17 PQC ML-DSA-65 Save Vault,
  *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
  *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
@@ -229,7 +229,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 10 TempRefl+TempFroxel+ASTC+GLB Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 11 HiZ-SSR+GGX-RT+DopplerAudio Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,

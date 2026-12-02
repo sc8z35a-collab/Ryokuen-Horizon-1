@@ -2,10 +2,12 @@
 
 #include "../core/math.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace ryokuen::audio {
 
@@ -15,6 +17,28 @@ enum class AcousticZone : uint8_t {
     GarageInterior = 2
 };
 
+enum class AudioSharingMode : uint8_t {
+    Uninitialized = 0,
+    Shared = 1,
+    Exclusive = 2
+};
+
+struct TrafficAudioCandidate {
+    math::Vec3 position{};
+    float speedMs{0.0f};
+    float headingRad{0.0f};
+    bool stoppedAtSignal{false};
+};
+
+struct TrafficAudioEmitter {
+    math::Vec3 position{};
+    math::Vec3 velocity{};
+    float speedMs{0.0f};
+    uint32_t active{0U};
+};
+
+inline constexpr uint32_t kMaxTrafficAudioEmitters = 4U;
+
 struct SpatialAudioParams {
     math::Vec3 listenerPos{};
     math::Vec3 listenerForward{0.0f, 0.0f, -1.0f};
@@ -22,16 +46,60 @@ struct SpatialAudioParams {
     float rainWetness{0.8f};
     float engineRpm{0.0f};
     bool inVehicle{false};
+    float vehicleSpeedKmh{0.0f};
+    float vehicleLateralG{0.0f};
+    bool absOrDriftActive{false};
     math::Vec3 ambientBeaconPos{0.0f, 9.0f, -50.0f};
     math::Vec3 ambientBeaconVel{0.0f, 0.0f, 0.0f};
     AcousticZone zone{AcousticZone::OpenStreet};
+    uint32_t activeTrafficEmitterCount{0U};
+    std::array<TrafficAudioEmitter, kMaxTrafficAudioEmitters> trafficEmitters{};
 };
+static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+              "SpatialAudioParams must remain a lock-free trivially copyable POD (Q105:A)");
 
 struct AudioReactiveSnapshot {
     float rainImpactEnergy{0.0f};
     float lowFreqRumbleEnergy{0.0f};
     float engineHarmonicEnergy{0.0f};
 };
+
+struct AudioStreamOpenResult {
+    bool opened{false};
+    AudioSharingMode activeMode{AudioSharingMode::Uninitialized};
+    bool fellBackToShared{false};
+};
+
+// Pure AAudio EXCLUSIVE->SHARED fallback policy (Q104:A): attempts EXCLUSIVE MMAP path first,
+// immediately falling back to SHARED mode if EXCLUSIVE open/start fails on the device HAL.
+template <typename TryOpenFn>
+[[nodiscard]] AudioStreamOpenResult openAudioStreamWithFallback(TryOpenFn&& tryOpenMode) {
+    AudioStreamOpenResult res{};
+    if (tryOpenMode(AudioSharingMode::Exclusive)) {
+        res.opened = true;
+        res.activeMode = AudioSharingMode::Exclusive;
+        res.fellBackToShared = false;
+        return res;
+    }
+    if (tryOpenMode(AudioSharingMode::Shared)) {
+        res.opened = true;
+        res.activeMode = AudioSharingMode::Shared;
+        res.fellBackToShared = true;
+        return res;
+    }
+    return res;
+}
+
+// Android low-latency double-buffer burst sizing helper (2 * framesPerBurst clamped safely to stream capacity, Q104:A)
+[[nodiscard]] int32_t computeDoubleBufferFrames(int32_t framesPerBurst,
+                                                int32_t capacityFrames) noexcept;
+
+// Zero-allocation nearest-N moving traffic vehicle emitter selection for pass-by Doppler spatialization (Q104:A, Q105:A)
+[[nodiscard]] uint32_t selectNearestTrafficAudioEmitters(
+    const math::Vec3& listenerPos,
+    std::span<const TrafficAudioCandidate> candidates,
+    std::array<TrafficAudioEmitter, kMaxTrafficAudioEmitters>& outEmitters,
+    float maxRangeMeters = 75.0f) noexcept;
 
 // Pure bounded exponential-backoff reconnect controller for AAudio device hot-plug recovery (Q87:A).
 // Disconnect notifications arrive on the AAudio error callback thread; actual stream stop/close/reopen
@@ -114,8 +182,9 @@ private:
 };
 
 // Lock-free procedural 3D spatial audio mixer (stereo ILD panning, inverse-square attenuation,
-// Doppler pitch shift, procedural rain/engine harmonics, and acoustic zone delay-line reverb).
-// Uses Android NDK AAudio low-latency callback + error callback hot-plug recovery on Android (minSdk 35+)
+// multi-emitter NPC traffic pass-by Doppler, wet-asphalt tire hydroplaning & ABS/drift screech,
+// procedural rain/engine harmonics, and 4-tap prime-spaced stereo early-reflection acoustic zoning).
+// Uses Android NDK AAudio EXCLUSIVE->SHARED low-latency callback + error callback hot-plug recovery on Android (minSdk 35+)
 // and pauses immediately on background lifecycle events to satisfy Android 17 Background audio hardening.
 class SpatialAudioEngine {
 public:
@@ -128,7 +197,7 @@ public:
     SpatialAudioEngine(const SpatialAudioEngine&) = delete;
     SpatialAudioEngine& operator=(const SpatialAudioEngine&) = delete;
 
-    // Starts platform AAudio stream on Android; no-op returning true on host unit tests
+    // Starts platform AAudio stream on Android (EXCLUSIVE first, safe SHARED fallback); host tests return true
     bool start();
     void stop();
 
@@ -140,10 +209,13 @@ public:
 
     void updateListenerParams(const SpatialAudioParams& params) noexcept;
 
-    // Lock-free real-time audio callback renderer (interleaved stereo float32)
+    // Lock-free real-time audio callback renderer (interleaved stereo float32, zero heap allocation)
     void renderStereoFrames(std::span<float> interleavedOut) noexcept;
 
     [[nodiscard]] bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
+    [[nodiscard]] AudioSharingMode activeSharingMode() const noexcept {
+        return activeSharingMode_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint32_t reconnectRecoveryCount() const noexcept { return reconnectController_.successfulRecoveries(); }
     [[nodiscard]] uint32_t disconnectEventCount() const noexcept { return reconnectController_.disconnectCount(); }
 
@@ -169,6 +241,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> streamActiveDesired_{false};
     std::atomic<bool> disconnectFlag_{false};
+    std::atomic<AudioSharingMode> activeSharingMode_{AudioSharingMode::Uninitialized};
     std::atomic<float> rainImpactEnergy_{0.0f};
     std::atomic<float> lowFreqRumbleEnergy_{0.0f};
     std::atomic<float> engineHarmonicEnergy_{0.0f};
@@ -178,8 +251,14 @@ private:
     uint32_t noiseState_{0x9E3779B9U};
     float rainFilterL_{0.0f};
     float rainFilterR_{0.0f};
+    float hydroLowL_{0.0f};
+    float hydroLowR_{0.0f};
+    float hydroHighL_{0.0f};
+    float hydroHighR_{0.0f};
     float enginePhase_{0.0f};
+    float tireScreechPhase_{0.0f};
     float beaconPhase_{0.0f};
+    std::array<float, kMaxTrafficAudioEmitters> trafficPhases_{};
     std::array<float, kDelayBufferFrames> reverbDelayL_{};
     std::array<float, kDelayBufferFrames> reverbDelayR_{};
     size_t delayWriteCursor_{0U};

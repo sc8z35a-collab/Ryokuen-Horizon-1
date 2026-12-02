@@ -57,7 +57,9 @@ struct alignas(16) SsrUniformsGpu {
     float resRoughness[4];
     float drsFullUvBounds[4]; // xy=fullUvScale, zw=fullUvMax (Q84:A)
     float drsHalfUvBounds[4]; // xy=halfUvScale, zw=halfUvMax (Q84:A)
+    float hizParams[4];       // x=maxHiZMip, y=halfAllocW, z=halfAllocH, w=maxTraceDist (Q102:A)
 };
+static_assert(sizeof(SsrUniformsGpu) == 208U, "SsrUniformsGpu must match ssr_stochastic.comp");
 static_assert(sizeof(SsrUniformsGpu) <= 512U, "SsrUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) Sgsr2UniformsGpu {
