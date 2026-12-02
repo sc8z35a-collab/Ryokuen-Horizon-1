@@ -90,8 +90,11 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
@@ -197,14 +200,15 @@ public final class RgenCodecSelfTest {
             throw new AssertionError("Primary rollback (24 < bak 26) was NOT rejected fail-closed!");
         }
 
-        // 7. Phase 14 (Q118:A, Q120:A) AsyncSaveDispatcher FIFO order, defensive clone, failure isolation & bounded flush
-        AsyncSaveDispatcher dispatcher = new AsyncSaveDispatcher();
+        // 7. Phase 14+17 (Q118:A, Q120:A, Q133:A) AsyncSaveDispatcher distinct-slot FIFO, defensive clone,
+        //    same-slot coalescing (latest snapshot always wins), MAX_PENDING_SLOTS=16 fail-closed cap & post-shutdown rejection
+        AsyncSaveDispatcher fifoDisp = new AsyncSaveDispatcher();
         List<Integer> observedOrder = Collections.synchronizedList(new ArrayList<>());
         byte[] mutableBuf = new byte[] { 1 };
         for (int i = 1; i <= 5; i++) {
             mutableBuf[0] = (byte) i;
             final int expectedSeq = i;
-            boolean enqueued = dispatcher.enqueueSave("autosave", mutableBuf, (slot, data) -> {
+            boolean enqueued = fifoDisp.enqueueSave("slot_" + i, mutableBuf, (slot, data) -> {
                 if (expectedSeq == 1) {
                     try { Thread.sleep(8L); } catch (InterruptedException ignored) {}
                 }
@@ -212,22 +216,68 @@ public final class RgenCodecSelfTest {
                 return expectedSeq != 3; // Inject single failure on save #3
             });
             if (!enqueued) {
-                throw new AssertionError("enqueueSave failed for seq=" + i);
+                throw new AssertionError("enqueueSave failed for distinct slot_" + i);
             }
             mutableBuf[0] = (byte) 99; // Mutate caller buffer immediately to prove defensive clone
         }
-        if (!dispatcher.flushAndShutdown(1500L)) {
-            throw new AssertionError("AsyncSaveDispatcher failed to flush within 1500ms");
+        if (!fifoDisp.flushAndShutdown(1500L)) {
+            throw new AssertionError("AsyncSaveDispatcher failed to flush distinct slots within 1500ms");
         }
         if (observedOrder.size() != 5 || observedOrder.get(0) != 1 || observedOrder.get(4) != 5) {
-            throw new AssertionError("FIFO save order violated: " + observedOrder);
+            throw new AssertionError("Distinct-slot FIFO save order violated: " + observedOrder);
         }
-        if (dispatcher.getCompletedSaveCount() != 4L || dispatcher.getFailedSaveCount() != 1L || dispatcher.hasLastSaveFailed()) {
-            throw new AssertionError("Unexpected save counters: ok=" + dispatcher.getCompletedSaveCount()
-                    + " fail=" + dispatcher.getFailedSaveCount() + " lastFail=" + dispatcher.hasLastSaveFailed());
+        if (fifoDisp.getCompletedSaveCount() != 4L || fifoDisp.getFailedSaveCount() != 1L || fifoDisp.hasLastSaveFailed()) {
+            throw new AssertionError("Unexpected save counters: ok=" + fifoDisp.getCompletedSaveCount()
+                    + " fail=" + fifoDisp.getFailedSaveCount() + " lastFail=" + fifoDisp.hasLastSaveFailed());
         }
-        if (dispatcher.enqueueSave("autosave", new byte[] { 7 }, (s, d) -> true)) {
+        if (fifoDisp.enqueueSave("autosave", new byte[] { 7 }, (s, d) -> true)) {
             throw new AssertionError("Post-shutdown enqueueSave must be rejected");
+        }
+
+        // 7b. Phase 17 same-slot burst coalescing & MAX_PENDING_SLOTS=16 bounded queue fail-closed cap
+        AsyncSaveDispatcher coalDisp = new AsyncSaveDispatcher();
+        CountDownLatch workerStarted = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        List<Integer> coalObserved = Collections.synchronizedList(new ArrayList<>());
+        if (!coalDisp.enqueueSave("blocker", new byte[] { 0 }, (s, d) -> {
+            workerStarted.countDown();
+            try { releaseWorker.await(1500L, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            return true;
+        })) {
+            throw new AssertionError("Failed to enqueue blocker save");
+        }
+        if (!workerStarted.await(1500L, TimeUnit.MILLISECONDS)) {
+            throw new AssertionError("Save worker did not start within 1500ms");
+        }
+        // Enqueue 6 rapid updates on the same "autosave" slot while worker is busy -> 5 must coalesce, latest (6) wins!
+        for (int v = 1; v <= 6; v++) {
+            if (!coalDisp.enqueueSave("autosave", new byte[] { (byte) v }, (s, d) -> {
+                coalObserved.add((int) d[0]);
+                return true;
+            })) {
+                throw new AssertionError("Same-slot coalesced enqueue failed at v=" + v);
+            }
+        }
+        // Fill remaining 15 distinct slots (total 16 pending including "autosave")
+        for (int sIdx = 1; sIdx < AsyncSaveDispatcher.MAX_PENDING_SLOTS; sIdx++) {
+            if (!coalDisp.enqueueSave("cap_slot_" + sIdx, new byte[] { 1 }, (s, d) -> true)) {
+                throw new AssertionError("Distinct slot within MAX_PENDING_SLOTS rejected at " + sIdx);
+            }
+        }
+        // 17th distinct queued slot MUST be rejected fail-closed to bound heap usage
+        if (coalDisp.enqueueSave("overflow_slot_17", new byte[] { 1 }, (s, d) -> true)) {
+            throw new AssertionError("Distinct slot above MAX_PENDING_SLOTS=16 was NOT rejected fail-closed!");
+        }
+        if (coalDisp.getFailedSaveCount() != 1L || !coalDisp.hasLastSaveFailed()) {
+            throw new AssertionError("Queue overflow did not record failure telemetry");
+        }
+        releaseWorker.countDown();
+        if (!coalDisp.flushAndShutdown(1500L)) {
+            throw new AssertionError("Coalescing dispatcher failed to flush within 1500ms");
+        }
+        if (coalDisp.getCoalescedSaveCount() != 5L || coalObserved.size() != 1 || coalObserved.get(0) != 6) {
+            throw new AssertionError("Coalescing mismatch: coalesced=" + coalDisp.getCoalescedSaveCount()
+                    + " observed=" + coalObserved);
         }
 
         // 8. Phase 14 (Q118:A) Android 17 QPR2 ApplicationExitInfo classifier
@@ -316,7 +366,33 @@ public final class RgenCodecSelfTest {
             throw new AssertionError("HapticsRateLimiter.sanitizeIntensity01 failed boundary/NaN checks");
         }
 
-        System.out.println("[Phase 16 Host JVM Gate] RGEN upgrade lock + AsyncSaveDispatcher FIFO + ExitInfo diagnosis + Desktop/Gamepad input + HapticsRateLimiter PASSED.");
+        // 11. Phase 17 (Q132:A) Crash-consistent POSIX ATOMIC_MOVE + parent dir fsync repeated overwrites (zero .tmp residue)
+        File atomicDir = Files.createTempDirectory("ryokuen_atomic_sync_").toFile();
+        File atomicTarget = new File(atomicDir, "slot_atomic.ryks");
+        for (int gen = 1; gen <= 12; gen++) {
+            byte[] payload = new byte[] { (byte) gen, (byte) (gen * 7), 0x5A, (byte) 0xA5 };
+            if (!KeystoreSaveVault.atomicWriteWithDirectorySync(atomicDir, atomicTarget, payload)) {
+                throw new AssertionError("atomicWriteWithDirectorySync failed at gen=" + gen);
+            }
+            byte[] readBack = Files.readAllBytes(atomicTarget.toPath());
+            if (!Arrays.equals(payload, readBack)) {
+                throw new AssertionError("Atomic overwrite payload mismatch at gen=" + gen);
+            }
+            if (!KeystoreSaveVault.writeAuthenticatedGenerationFloor(atomicDir, "slot_atomic", gen, key)) {
+                throw new AssertionError("RGEN atomic commit with dir sync failed at gen=" + gen);
+            }
+            File[] leftovers = atomicDir.listFiles((d, name) -> name.endsWith(".tmp"));
+            if (leftovers != null && leftovers.length > 0) {
+                throw new AssertionError("Stale .tmp residue left after atomic commit at gen=" + gen);
+            }
+        }
+        KeystoreSaveVault.GenerationReadResult finalFloor =
+                KeystoreSaveVault.readAndEnforceGenerationFloor(atomicDir, "slot_atomic", key);
+        if (finalFloor.tampered || finalFloor.generation != 12L) {
+            throw new AssertionError("Final atomic RGEN floor mismatch: gen=" + finalFloor.generation);
+        }
+
+        System.out.println("[Phase 17 Host JVM Gate] Crash-safe RGEN/AtomicSync + Bounded Coalescing AsyncSaveDispatcher + ExitInfo + Gamepad/Desktop + HapticsRateLimiter PASSED.");
     }
 }
 JAVA
@@ -372,5 +448,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 16 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 17 QUALITY GATES PASSED"
 echo "============================================================"

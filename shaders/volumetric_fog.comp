@@ -168,21 +168,26 @@ void main() {
         accumLight = clamp(accumLight + transmittance * stepInteg, vec3(0.0), vec3(4096.0));
         transmittance *= sliceTrans;
 
-        mediump vec4 outVal = vec4(accumLight, transmittance);
-        // Temporal 3D Froxel reprojection eliminates slice jitter on god-rays & headlight shafts (Q97:A)
+        mediump vec4 outVal = (any(isnan(accumLight)) || any(isinf(accumLight)) || isnan(transmittance) || isinf(transmittance))
+            ? vec4(0.0, 0.0, 0.0, 1.0)
+            : vec4(accumLight, clamp(transmittance, 0.05, 1.0));
+        // Temporal 3D Froxel reprojection eliminates slice jitter on god-rays & headlight shafts (Q97:A, Phase 17 Q136:A)
         if (useTemporal) {
             highp vec4 prevClip = uFroxel.prevViewProj * vec4(centerWorldPos, 1.0);
             if (prevClip.w > prevFogNear && prevClip.w <= prevFogMax) {
                 highp vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
                 if (all(greaterThanEqual(prevUv, vec2(0.005))) && all(lessThanEqual(prevUv, vec2(0.995)))) {
                     highp float prevSliceZ = clamp(log(prevClip.w / prevFogNear) * invLogPrevRange, 0.0, 1.0);
-                    mediump vec4 prevVol = clamp(textureLod(uPrevVolume, vec3(prevUv, prevSliceZ), 0.0),
-                                                 vec4(0.0, 0.0, 0.0, 0.05), vec4(4096.0, 4096.0, 4096.0, 1.0));
-                    mediump vec3 clampedPrevRgb = clamp(prevVol.rgb,
-                                                        max(accumLight * 0.25 - vec3(0.04), vec3(0.0)),
-                                                        min(accumLight * 2.5 + vec3(0.12), vec3(4096.0)));
-                    outVal = vec4(mix(clampedPrevRgb, accumLight, temporalAlpha),
-                                  clamp(mix(prevVol.a, transmittance, temporalAlpha), 0.05, 1.0));
+                    mediump vec4 rawPrevVol = textureLod(uPrevVolume, vec3(prevUv, prevSliceZ), 0.0);
+                    if (!any(isnan(rawPrevVol)) && !any(isinf(rawPrevVol))) {
+                        mediump vec4 prevVol = clamp(rawPrevVol,
+                                                     vec4(0.0, 0.0, 0.0, 0.05), vec4(4096.0, 4096.0, 4096.0, 1.0));
+                        mediump vec3 clampedPrevRgb = clamp(prevVol.rgb,
+                                                            max(outVal.rgb * 0.25 - vec3(0.04), vec3(0.0)),
+                                                            min(outVal.rgb * 2.5 + vec3(0.12), vec3(4096.0)));
+                        outVal = vec4(mix(clampedPrevRgb, outVal.rgb, temporalAlpha),
+                                      clamp(mix(prevVol.a, outVal.a, temporalAlpha), 0.05, 1.0));
+                    }
                 }
             }
         }

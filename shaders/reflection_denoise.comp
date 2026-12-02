@@ -56,6 +56,10 @@ vec3 octDecode(vec2 f) {
     return normalize(n);
 }
 
+vec4 safeFiniteRefl(vec4 v) {
+    return (any(isnan(v)) || any(isinf(v))) ? vec4(0.0) : clamp(v, vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= uDenoise.res.x || gid.y >= uDenoise.res.y) {
@@ -77,7 +81,7 @@ void main() {
     float centerRough = centerG1.b;
     float centerLinDepth = uDenoise.cameraNear / max(centerDepth, 1e-5);
 
-    vec4 centerRefl = clamp(textureLod(uRawReflection, centerHalfUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+    vec4 centerRefl = safeFiniteRefl(textureLod(uRawReflection, centerHalfUv, 0.0));
     float kernelScale = mix(0.65, 1.35, clamp(centerRough / 0.35, 0.0, 1.0));
 
     const float kSpatial[3] = float[3](0.25, 0.5, 0.25);
@@ -109,7 +113,7 @@ void main() {
             float wSpatial = kSpatial[dx + 1] * kSpatial[dy + 1];
             float w = wSpatial * wDepth * wNormal * wRough;
 
-            vec4 sRefl = clamp(textureLod(uRawReflection, sampleHalfUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+            vec4 sRefl = safeFiniteRefl(textureLod(uRawReflection, sampleHalfUv, 0.0));
             accumRgb += sRefl.rgb * w;
             accumSqRgb += (sRefl.rgb * sRefl.rgb) * w;
             accumConf += sRefl.a * w;
@@ -118,7 +122,7 @@ void main() {
     }
 
     vec4 spatialRefl = (weightSum > 1e-5)
-        ? vec4(accumRgb / weightSum, accumConf / weightSum)
+        ? safeFiniteRefl(vec4(accumRgb / weightSum, accumConf / weightSum))
         : centerRefl;
     vec3 mu = spatialRefl.rgb;
     vec3 variance = (weightSum > 1e-5) ? max(accumSqRgb / weightSum - mu * mu, vec3(0.0)) : vec3(0.0);
@@ -127,26 +131,30 @@ void main() {
     vec4 outRefl = spatialRefl;
     if (uDenoise.resetHistory == 0u && weightSum > 0.15) {
         vec2 vel = textureLod(uVelocity, centerFullUv, 0.0).xy;
-        vec2 prevUv = uv - vel;
-        bool inBounds = all(greaterThanEqual(prevUv, vec2(0.002))) &&
-                        all(lessThanEqual(prevUv, vec2(0.998)));
-        if (inBounds) {
-            vec4 prevHist = clamp(textureLod(uPrevReflHistory, toPrevDrsHalfUv(prevUv), 0.0),
-                                  vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
-            float gamma = clamp(uDenoise.varianceGamma, 0.5, 3.0);
-            vec3 boxMin = clamp(mu - gamma * sigma, vec3(0.0), vec3(4096.0));
-            vec3 boxMax = clamp(mu + gamma * sigma, boxMin, vec3(4096.0));
-            vec3 clampedHistRgb = clamp(prevHist.rgb, boxMin, boxMax);
+        if (!any(isnan(vel)) && !any(isinf(vel))) {
+            vec2 prevUv = uv - vel;
+            bool inBounds = all(greaterThanEqual(prevUv, vec2(0.002))) &&
+                            all(lessThanEqual(prevUv, vec2(0.998)));
+            if (inBounds) {
+                vec4 rawPrev = textureLod(uPrevReflHistory, toPrevDrsHalfUv(prevUv), 0.0);
+                if (!any(isnan(rawPrev)) && !any(isinf(rawPrev))) {
+                    vec4 prevHist = clamp(rawPrev, vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+                    float gamma = clamp(uDenoise.varianceGamma, 0.5, 3.0);
+                    vec3 boxMin = clamp(mu - gamma * sigma, vec3(0.0), vec3(4096.0));
+                    vec3 boxMax = clamp(mu + gamma * sigma, boxMin, vec3(4096.0));
+                    vec3 clampedHistRgb = clamp(prevHist.rgb, boxMin, boxMax);
 
-            float smoothBoost = (1.0 - clamp(centerRough / 0.35, 0.0, 1.0)) * 0.06;
-            float alpha = clamp(uDenoise.temporalAlpha + length(vel) * 5.0 + smoothBoost, 0.08, 0.92);
-            float confAlpha = max(alpha, 0.25);
-            outRefl = vec4(mix(clampedHistRgb, spatialRefl.rgb, alpha),
-                           mix(prevHist.a, spatialRefl.a, confAlpha));
+                    float smoothBoost = (1.0 - clamp(centerRough / 0.35, 0.0, 1.0)) * 0.06;
+                    float alpha = clamp(uDenoise.temporalAlpha + length(vel) * 5.0 + smoothBoost, 0.08, 0.92);
+                    float confAlpha = max(alpha, 0.25);
+                    outRefl = vec4(mix(clampedHistRgb, spatialRefl.rgb, alpha),
+                                   mix(prevHist.a, spatialRefl.a, confAlpha));
+                }
+            }
         }
     }
 
-    vec4 finalRefl = clamp(outRefl, vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+    vec4 finalRefl = safeFiniteRefl(outRefl);
     imageStore(uDenoisedOut, ivec2(gid), finalRefl);
     imageStore(uHistoryOut, ivec2(gid), finalRefl);
 }

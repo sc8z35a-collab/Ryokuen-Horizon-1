@@ -217,8 +217,9 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     if (!createSwapchainResources()) return failInit();
 
     initialized_ = true;
-    RYK_CTX_LOGI("Phase 16 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
+    RYK_CTX_LOGI("Phase 17 Vulkan RenderGraph ready (%zu passes, rgTracked=%llu KB, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
                  compiledGraph_.executionOrder.size(),
+                 static_cast<unsigned long long>(swapchainBudgetTracker_.trackedCategoryBytes(core::MemoryCategory::RenderTargets) / 1024ULL),
                  static_cast<unsigned long long>(aliasedMemoryPool_.allocatedBytes() / 1024ULL),
                  static_cast<unsigned long long>(physicalAliasPlan_.unaliasedBytes / 1024ULL),
                  hiZMipCount_,
@@ -332,6 +333,7 @@ void VulkanTbdrRenderer::shutdown() {
 
     geometryArena_.shutdown(device_);
     if (budgetRef_ != nullptr) {
+        swapchainBudgetTracker_.releaseAll(*budgetRef_);
         budgetTracker_.releaseAll(*budgetRef_);
         budgetRef_ = nullptr;
     }
@@ -390,9 +392,9 @@ bool VulkanTbdrRenderer::createInstance() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "RyokuenHorizon";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 16, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 17, 0);
     appInfo.pEngineName = "RyokuenTBDR";
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 16, 0);
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 17, 0);
     appInfo.apiVersion = apiVersion;
 
     VkInstanceCreateInfo ci{};

@@ -11,6 +11,7 @@
 #include "core/save_format.hpp"
 #include "core/telemetry.hpp"
 #include "core/thermal_governor.hpp"
+#include "core/triple_buffer.hpp"
 #include "gameplay/mission_director.hpp"
 #include "graphics/csm_calculator.hpp"
 #include "graphics/render_graph.hpp"
@@ -27,6 +28,7 @@
 #include "world/world_streamer.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -35,6 +37,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3454,6 +3457,214 @@ void testPhase16GltfStrictFailClosedAndRykcColliderInvariants() {
     RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(nanColChunk, rejectedCell));
 }
 
+void testPhase17PhysicalAliasPlanOverflowAndLargeAlignment() {
+    using namespace ryokuen::graphics;
+
+    // 1. Near-UINT64_MAX sizeBytes alignment overflow MUST fail closed (Q134:A)
+    const std::vector<PhysicalAliasRequest> overflowAlignReqs{
+        {1U, 0U, std::numeric_limits<uint64_t>::max() - 1024ULL, 65536ULL, 1U, 4U}
+    };
+    const PhysicalAliasPlan overflowAlignPlan = computePhysicalAliasPlan(overflowAlignReqs);
+    RYK_CHECK(!overflowAlignPlan.valid);
+
+    // 2. Cumulative unaliasedBytes sum overflow across two huge allocations MUST fail closed
+    const uint64_t halfPlus = (std::numeric_limits<uint64_t>::max() / 2ULL) + 131072ULL;
+    const std::vector<PhysicalAliasRequest> overflowSumReqs{
+        {1U, 0U, halfPlus, 65536ULL, 1U, 2U},
+        {2U, 0U, halfPlus, 65536ULL, 3U, 4U}
+    };
+    const PhysicalAliasPlan overflowSumPlan = computePhysicalAliasPlan(overflowSumReqs);
+    RYK_CHECK(!overflowSumPlan.valid);
+
+    // 3. Large 256 KiB alignment + mixed overlapping & disjoint lifetimes -> strict divisibility, aliasing savings, zero overlap
+    constexpr uint64_t kAlign256K = 256ULL * 1024ULL;
+    const std::vector<PhysicalAliasRequest> alignReqs{
+        {10U, 0U, 300ULL * 1024ULL, kAlign256K, 1U, 2U},
+        {11U, 0U, 400ULL * 1024ULL, kAlign256K, 1U, 3U}, // overlaps 10U
+        {12U, 0U, 280ULL * 1024ULL, kAlign256K, 3U, 5U}, // disjoint from 10U -> can alias 10U
+        {13U, 0U, 350ULL * 1024ULL, kAlign256K, 4U, 6U}, // disjoint from 10U & 11U
+        {14U, 0U, 128ULL * 1024ULL, 65536ULL,   6U, 8U}
+    };
+    const PhysicalAliasPlan alignPlan = computePhysicalAliasPlan(alignReqs);
+    RYK_CHECK(alignPlan.valid);
+    RYK_CHECK(alignPlan.bindings.size() == alignReqs.size());
+    RYK_CHECK(alignPlan.aliasedBytes < alignPlan.unaliasedBytes);
+
+    for (const auto& b : alignPlan.bindings) {
+        uint64_t reqAlign = 65536ULL;
+        for (const auto& r : alignReqs) {
+            if (r.resource == b.resource) {
+                reqAlign = r.alignmentBytes;
+                break;
+            }
+        }
+        RYK_CHECK((b.offsetBytes % reqAlign) == 0ULL);
+    }
+    for (size_t i = 0U; i < alignPlan.bindings.size(); ++i) {
+        for (size_t j = i + 1U; j < alignPlan.bindings.size(); ++j) {
+            const auto& a = alignPlan.bindings[i];
+            const auto& b = alignPlan.bindings[j];
+            if (a.heapIndex != b.heapIndex) continue;
+            const bool timeOverlap = !(a.lastOrder < b.firstOrder || b.lastOrder < a.firstOrder);
+            if (timeOverlap) {
+                const bool memOverlap =
+                    (a.offsetBytes < (b.offsetBytes + b.sizeBytes)) &&
+                    (b.offsetBytes < (a.offsetBytes + a.sizeBytes));
+                RYK_CHECK(!memOverlap);
+            }
+        }
+    }
+}
+
+void testPhase17TripleBufferWaitFreeConcurrencyAndAudioParams() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::audio;
+
+    struct ChecksumPacket {
+        uint64_t seq{0ULL};
+        uint64_t invSeq{~0ULL};
+        std::array<uint64_t, 4> lanes{0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t checksum{0ULL};
+    };
+    auto makePacket = [](uint64_t seq) noexcept -> ChecksumPacket {
+        ChecksumPacket p{};
+        p.seq = seq;
+        p.invSeq = ~seq;
+        p.lanes[0] = seq * 3ULL + 1ULL;
+        p.lanes[1] = seq * 7ULL + 5ULL;
+        p.lanes[2] = seq * 13ULL + 11ULL;
+        p.lanes[3] = seq * 29ULL + 17ULL;
+        p.checksum = p.seq ^ p.invSeq ^ p.lanes[0] ^ p.lanes[1] ^ p.lanes[2] ^ p.lanes[3];
+        return p;
+    };
+    auto isValidPacket = [](const ChecksumPacket& p) noexcept -> bool {
+        if (p.invSeq != ~p.seq) return false;
+        if (p.lanes[0] != p.seq * 3ULL + 1ULL) return false;
+        if (p.lanes[1] != p.seq * 7ULL + 5ULL) return false;
+        if (p.lanes[2] != p.seq * 13ULL + 11ULL) return false;
+        if (p.lanes[3] != p.seq * 29ULL + 17ULL) return false;
+        const uint64_t expected = p.seq ^ p.invSeq ^ p.lanes[0] ^ p.lanes[1] ^ p.lanes[2] ^ p.lanes[3];
+        return p.checksum == expected;
+    };
+
+    // 1. Single-thread coalescing & reset semantics (Q135:A)
+    TripleBuffer<ChecksumPacket> tb(makePacket(0ULL));
+    RYK_CHECK(isValidPacket(tb.readLatest()) && tb.readLatest().seq == 0ULL);
+    tb.write(makePacket(1ULL));
+    tb.write(makePacket(2ULL));
+    tb.write(makePacket(3ULL));
+    const ChecksumPacket afterBurst = tb.readLatest();
+    RYK_CHECK(isValidPacket(afterBurst) && afterBurst.seq == 3ULL);
+    // Repeated read without new write must keep returning slot 3 cleanly
+    RYK_CHECK(tb.readLatest().seq == 3ULL);
+    tb.reset(makePacket(0ULL));
+    RYK_CHECK(isValidPacket(tb.readLatest()) && tb.readLatest().seq == 0ULL);
+
+    // 2. Real 2-thread concurrent wait-free stress test (50,000 sequential publishes, zero torn reads!)
+    constexpr uint64_t kTotalPublishes = 50000ULL;
+    std::atomic<bool> producerDone{false};
+    std::thread producer([&]() {
+        for (uint64_t s = 1ULL; s <= kTotalPublishes; ++s) {
+            tb.write(makePacket(s));
+        }
+        producerDone.store(true, std::memory_order_release);
+    });
+
+    uint64_t prevSeq = 0ULL;
+    uint64_t validReads = 0ULL;
+    bool tornReadDetected = false;
+    bool nonMonotonicDetected = false;
+    while (true) {
+        const ChecksumPacket snap = tb.readLatest();
+        if (!isValidPacket(snap)) {
+            tornReadDetected = true;
+            break;
+        }
+        if (snap.seq < prevSeq) {
+            nonMonotonicDetected = true;
+            break;
+        }
+        prevSeq = snap.seq;
+        ++validReads;
+        if (producerDone.load(std::memory_order_acquire) && prevSeq == kTotalPublishes) {
+            break;
+        }
+    }
+    producer.join();
+    RYK_CHECK(!tornReadDetected);
+    RYK_CHECK(!nonMonotonicDetected);
+    RYK_CHECK(prevSeq == kTotalPublishes);
+    RYK_CHECK(validReads > 0ULL);
+
+    // 3. SpatialAudioEngine TripleBuffer integration: rapid listener parameter bursts + stereo output integrity
+    SpatialAudioEngine audioEng{};
+    for (uint32_t k = 1U; k <= 32U; ++k) {
+        SpatialAudioParams p{};
+        p.rainWetness = 0.85f;
+        p.inVehicle = (k % 2U == 0U);
+        p.engineRpm = 2400.0f + static_cast<float>(k) * 50.0f;
+        p.vehicleSpeedKmh = 65.0f;
+        p.zone = AcousticZone::UnderpassEcho;
+        audioEng.updateListenerParams(p);
+    }
+    std::vector<float> stereoOut(512U * 2U, 0.0f);
+    audioEng.renderStereoFrames(stereoOut);
+    bool allFiniteBounded = true;
+    for (float sample : stereoOut) {
+        if (!std::isfinite(sample) || std::fabs(sample) > 1.0f) {
+            allFiniteBounded = false;
+            break;
+        }
+    }
+    RYK_CHECK(allFiniteBounded);
+    const auto snap = audioEng.latestReactiveSnapshot();
+    RYK_CHECK(snap.engineHarmonicEnergy > 0.01f && snap.rainImpactEnergy > 0.01f);
+}
+
+void testPhase17RenderTargetsBudgetTrackerSwapchainCycle() {
+    using namespace ryokuen::core;
+
+    // 1. Independent swapchainBudgetTracker_ vs persistent static budgetTracker_ across 50 resize cycles (Q134:A)
+    MemoryBudgetManager budget(12ULL * 1024ULL * 1024ULL * 1024ULL, 768ULL * 1024ULL * 1024ULL);
+    GpuBudgetTracker staticTracker{};
+    GpuBudgetTracker swapchainTracker{};
+
+    constexpr uint64_t kStaticGeomBytes = 48ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kStaticTexBytes = 12ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kCsmTargetBytes = 8ULL * 1024ULL * 1024ULL;
+    RYK_CHECK(staticTracker.tryAllocate(budget, MemoryCategory::Geometry, kStaticGeomBytes));
+    RYK_CHECK(staticTracker.tryAllocate(budget, MemoryCategory::Textures, kStaticTexBytes));
+    RYK_CHECK(staticTracker.tryAllocate(budget, MemoryCategory::RenderTargets, kCsmTargetBytes));
+
+    const std::array<uint64_t, 3> rgResSizes{{
+        54ULL * 1024ULL * 1024ULL,  // 1080p persistent + aliased RenderGraph (lazy gbuf0/gbuf2 = 0B)
+        96ULL * 1024ULL * 1024ULL,  // 2772x1280 POCO F7 native RenderGraph
+        34ULL * 1024ULL * 1024ULL   // 720p split-screen window RenderGraph
+    }};
+
+    for (uint32_t cycle = 0U; cycle < 50U; ++cycle) {
+        const uint64_t rgBytes = rgResSizes[cycle % rgResSizes.size()];
+        swapchainTracker.releaseAll(budget);
+        RYK_CHECK(swapchainTracker.trackedTotalBytes() == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == kCsmTargetBytes);
+        RYK_CHECK(swapchainTracker.tryAllocate(budget, MemoryCategory::RenderTargets, rgBytes));
+        RYK_CHECK(swapchainTracker.trackedCategoryBytes(MemoryCategory::RenderTargets) == rgBytes);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == kCsmTargetBytes + rgBytes);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::Geometry) == kStaticGeomBytes);
+    }
+
+    // 2. Over-budget swapchain allocation fails closed cleanly without disturbing static allocations
+    swapchainTracker.releaseAll(budget);
+    RYK_CHECK(!swapchainTracker.tryAllocate(budget, MemoryCategory::RenderTargets, 760ULL * 1024ULL * 1024ULL));
+    RYK_CHECK(swapchainTracker.trackedTotalBytes() == 0ULL);
+    RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == kCsmTargetBytes);
+
+    // 3. Full shutdown releases both trackers to exact 0-byte residual
+    swapchainTracker.releaseAll(budget);
+    staticTracker.releaseAll(budget);
+    RYK_CHECK(budget.totalUsedBytes() == 0ULL);
+}
+
 } // namespace
 
 int main() {
@@ -3519,7 +3730,10 @@ int main() {
     testPhase16GpuBudgetTrackerLifecycleAndRollback();
     testPhase16GeometryArenaAndBlasQuarantineSafety();
     testPhase16GltfStrictFailClosedAndRykcColliderInvariants();
+    testPhase17PhysicalAliasPlanOverflowAndLargeAlignment();
+    testPhase17TripleBufferWaitFreeConcurrencyAndAudioParams();
+    testPhase17RenderTargetsBudgetTrackerSwapchainCycle();
 
-    std::printf("[Ryokuen Phase 16 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 17 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

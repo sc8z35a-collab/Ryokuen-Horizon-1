@@ -38,6 +38,10 @@ vec3 yCoCgToRgb(vec3 y) {
     );
 }
 
+vec3 safeFiniteRgb(vec3 c) {
+    return (any(isnan(c)) || any(isinf(c))) ? vec3(0.0) : clamp(c, vec3(0.0), vec3(4096.0));
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= uTaau.displaySize.x || gid.y >= uTaau.displaySize.y) {
@@ -49,7 +53,7 @@ void main() {
     vec2 subUvMax = max((vec2(uTaau.renderSize) - vec2(0.5)) * uTaau.invDisplaySize, vec2(0.0));
     vec2 currUv = clamp(uv * subUvScale, vec2(0.0), subUvMax);
 
-    vec3 currRgb = max(textureLod(uCurrentColor, currUv, 0.0).rgb, vec3(0.0));
+    vec3 currRgb = safeFiniteRgb(textureLod(uCurrentColor, currUv, 0.0).rgb);
     if (uTaau.resetHistory != 0u) {
         vec4 resetCol = vec4(currRgb, 1.0);
         imageStore(uOutHistory, ivec2(gid), resetCol);
@@ -63,7 +67,7 @@ void main() {
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             vec2 sUv = clamp(currUv + vec2(dx, dy) * uTaau.invDisplaySize, vec2(0.0), subUvMax);
-            vec3 ycc = rgbToYCoCg(max(textureLod(uCurrentColor, sUv, 0.0).rgb, vec3(0.0)));
+            vec3 ycc = rgbToYCoCg(safeFiniteRgb(textureLod(uCurrentColor, sUv, 0.0).rgb));
             m1 += ycc;
             m2 += ycc * ycc;
         }
@@ -75,16 +79,20 @@ void main() {
     vec3 boxMax = mu + gamma * sigma;
 
     vec2 vel = textureLod(uVelocity, currUv, 0.0).xy;
-    vec2 prevUv = uv - vel;
-    bool validPrev = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
-
     vec3 outRgb = currRgb;
-    if (validPrev) {
-        vec3 histYcc = rgbToYCoCg(max(textureLod(uPrevHistory, prevUv, 0.0).rgb, vec3(0.0)));
-        histYcc = clamp(histYcc, boxMin, boxMax);
-        vec3 currYcc = rgbToYCoCg(currRgb);
-        float alpha = clamp(uTaau.blendAlpha + clamp(length(vel) * 8.0, 0.0, 0.35), 0.05, 0.95);
-        outRgb = max(yCoCgToRgb(mix(histYcc, currYcc, alpha)), vec3(0.0));
+    if (!any(isnan(vel)) && !any(isinf(vel))) {
+        vec2 prevUv = uv - vel;
+        bool validPrev = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+        if (validPrev) {
+            vec3 rawHist = textureLod(uPrevHistory, prevUv, 0.0).rgb;
+            if (!any(isnan(rawHist)) && !any(isinf(rawHist))) {
+                vec3 histYcc = rgbToYCoCg(clamp(rawHist, vec3(0.0), vec3(4096.0)));
+                histYcc = clamp(histYcc, boxMin, boxMax);
+                vec3 currYcc = rgbToYCoCg(currRgb);
+                float alpha = clamp(uTaau.blendAlpha + clamp(length(vel) * 8.0, 0.0, 0.35), 0.05, 0.95);
+                outRgb = safeFiniteRgb(yCoCgToRgb(mix(histYcc, currYcc, alpha)));
+            }
+        }
     }
 
     vec4 finalCol = vec4(outRgb, 1.0);

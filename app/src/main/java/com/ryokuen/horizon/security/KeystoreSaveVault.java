@@ -12,7 +12,12 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -180,12 +185,49 @@ public final class KeystoreSaveVault {
         return buf;
     }
 
+    private static void syncDirectory(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return;
+        }
+        try (FileChannel dirChannel = FileChannel.open(dir.toPath(), StandardOpenOption.READ)) {
+            dirChannel.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Best-effort directory fsync if underlying virtual FS rejects O_RDONLY directory channel
+        }
+    }
+
+    private static void moveAtomicReplace(File src, File dst) throws IOException {
+        try {
+            Files.move(src.toPath(), dst.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException fallback) {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    /**
+     * Crash-consistent atomic write: writes and fsyncs a sibling .tmp file, atomically renames over target
+     * without ever unlinking target first, and fsyncs the parent directory (Q132:A).
+     */
+    public static boolean atomicWriteWithDirectorySync(File dir, File target, byte[] bytes) {
+        return writeAtomicBytes(dir, target, bytes);
+    }
+
     private static boolean writeAtomicBytes(File dir, File target, byte[] bytes) {
+        if (dir == null || target == null || bytes == null) {
+            return false;
+        }
         File tmpFile = new File(dir, target.getName() + ".tmp");
-        try (FileOutputStream fos = new FileOutputStream(tmpFile, false)) {
-            fos.write(bytes);
-            fos.flush();
-            fos.getFD().sync();
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmpFile, false)) {
+                fos.write(bytes);
+                fos.flush();
+                fos.getFD().sync();
+            }
+            moveAtomicReplace(tmpFile, target);
+            syncDirectory(dir);
+            return true;
         } catch (IOException ignored) {
             if (tmpFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -193,23 +235,6 @@ public final class KeystoreSaveVault {
             }
             return false;
         }
-        if (target.exists() && !tmpFile.renameTo(target)) {
-            // Fallback atomic replace on filesystems where renameTo does not overwrite
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            if (!tmpFile.renameTo(target)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmpFile.delete();
-                return false;
-            }
-            return true;
-        }
-        if (!target.exists() && !tmpFile.renameTo(target)) {
-            //noinspection ResultOfMethodCallIgnored
-            tmpFile.delete();
-            return false;
-        }
-        return true;
     }
 
     /**
@@ -586,19 +611,33 @@ public final class KeystoreSaveVault {
             fos.flush();
             fos.getFD().sync();
         }
-        if (primary.exists()) {
-            if (backup.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                backup.delete();
+        // Crash-consistent backup copy (Q132:A): write primary bytes to backup.tmp -> fsync -> ATOMIC_MOVE -> dir fsync.
+        // Never unlinks primary or backup prior to replacement, eliminating zero-file power-loss windows.
+        if (primary.exists() && primary.isFile()) {
+            long prevLen = primary.length();
+            int maxAllowed = MAX_SAVE_FILE_BYTES + MAX_PQC_SIGNATURE_BYTES + 128;
+            if (prevLen > 0L && prevLen <= maxAllowed) {
+                byte[] prevBytes = readExactBytes(primary, (int) prevLen);
+                File backupTmp = new File(saveDir, backup.getName() + ".tmp");
+                try {
+                    try (FileOutputStream bfos = new FileOutputStream(backupTmp, false)) {
+                        bfos.write(prevBytes);
+                        bfos.flush();
+                        bfos.getFD().sync();
+                    }
+                    moveAtomicReplace(backupTmp, backup);
+                    syncDirectory(saveDir);
+                } finally {
+                    if (backupTmp.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        backupTmp.delete();
+                    }
+                }
             }
-            //noinspection ResultOfMethodCallIgnored
-            primary.renameTo(backup);
         }
-        boolean promoted = tmp.renameTo(primary);
-        if (promoted) {
-            writeMonotonicGeneration(slot, genFile, nextGeneration, key);
-        }
-        return promoted;
+        moveAtomicReplace(tmp, primary);
+        syncDirectory(saveDir);
+        return writeMonotonicGeneration(slot, genFile, nextGeneration, key);
     }
 
     public byte[] loadWithFallback(String rawSlotName) {
@@ -648,9 +687,9 @@ public final class KeystoreSaveVault {
         return readAndEnforceGenerationFloor(parentDir, slot, key);
     }
 
-    private void writeMonotonicGeneration(String slot, File genFile, long generation, SecretKey key) {
+    private boolean writeMonotonicGeneration(String slot, File genFile, long generation, SecretKey key) {
         File parentDir = (genFile != null && genFile.getParentFile() != null) ? genFile.getParentFile() : saveDir;
-        writeAuthenticatedGenerationFloor(parentDir, slot, generation, key);
+        return writeAuthenticatedGenerationFloor(parentDir, slot, generation, key);
     }
 
     private DecryptedBlob tryDecryptFile(String slot, File file, long minAcceptedGeneration) {

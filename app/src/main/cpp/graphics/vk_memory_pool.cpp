@@ -1,15 +1,29 @@
 #include "vk_memory_pool.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <unordered_map>
 
 namespace ryokuen::graphics {
 
 namespace {
 
-uint64_t alignUp64(uint64_t value, uint64_t alignment) noexcept {
+bool checkedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > (std::numeric_limits<uint64_t>::max() - a)) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+bool checkedAlignUp64(uint64_t value, uint64_t alignment, uint64_t& out) noexcept {
     const uint64_t a = std::max<uint64_t>(alignment, 65536ULL);
-    return ((value + a - 1ULL) / a) * a;
+    uint64_t padded = 0ULL;
+    if (!checkedAddU64(value, a - 1ULL, padded)) {
+        return false;
+    }
+    out = (padded / a) * a;
+    return true;
 }
 
 bool lifetimesOverlap(uint32_t aFirst, uint32_t aLast, uint32_t bFirst, uint32_t bLast) noexcept {
@@ -31,7 +45,12 @@ PhysicalAliasPlan computePhysicalAliasPlan(const std::vector<PhysicalAliasReques
         if (r.sizeBytes == 0ULL || r.firstOrder > r.lastOrder) {
             return plan; // Fail-closed on invalid request
         }
-        plan.unaliasedBytes += alignUp64(r.sizeBytes, r.alignmentBytes);
+        uint64_t reqAligned = 0ULL;
+        if (!checkedAlignUp64(r.sizeBytes, r.alignmentBytes, reqAligned) ||
+            !checkedAddU64(plan.unaliasedBytes, reqAligned, plan.unaliasedBytes)) {
+            plan = PhysicalAliasPlan{};
+            return plan;
+        }
         byMemType[r.memoryTypeIndex].push_back(r);
     }
 
@@ -63,21 +82,38 @@ PhysicalAliasPlan computePhysicalAliasPlan(const std::vector<PhysicalAliasReques
         uint64_t heapHighWater = 0ULL;
 
         for (const auto& req : group) {
-            const uint64_t alignedSize = alignUp64(req.sizeBytes, req.alignmentBytes);
             const uint64_t alignStep = std::max<uint64_t>(req.alignmentBytes, 65536ULL);
+            uint64_t alignedSize = 0ULL;
+            if (!checkedAlignUp64(req.sizeBytes, alignStep, alignedSize)) {
+                plan = PhysicalAliasPlan{};
+                return plan;
+            }
 
-            // Candidate offsets: 0 plus every end of an existing span (aligned up)
+            // Candidate offsets: 0 plus every end of an existing span (strictly aligned to alignStep)
             std::vector<uint64_t> candidates{0ULL};
             candidates.reserve(placed.size() + 1U);
             for (const auto& sp : placed) {
-                candidates.push_back(alignUp64(sp.end, alignStep));
+                uint64_t alignedCand = 0ULL;
+                if (!checkedAlignUp64(sp.end, alignStep, alignedCand)) {
+                    plan = PhysicalAliasPlan{};
+                    return plan;
+                }
+                candidates.push_back(alignedCand);
             }
             std::sort(candidates.begin(), candidates.end());
             candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 
-            uint64_t chosenOffset = heapHighWater;
+            uint64_t chosenOffset = 0ULL;
+            if (!checkedAlignUp64(heapHighWater, alignStep, chosenOffset)) {
+                plan = PhysicalAliasPlan{};
+                return plan;
+            }
             for (uint64_t cand : candidates) {
-                const uint64_t candEnd = cand + alignedSize;
+                uint64_t candEnd = 0ULL;
+                if (!checkedAddU64(cand, alignedSize, candEnd)) {
+                    plan = PhysicalAliasPlan{};
+                    return plan;
+                }
                 bool conflict = false;
                 for (const auto& sp : placed) {
                     if (!lifetimesOverlap(req.firstOrder, req.lastOrder, sp.firstOrder, sp.lastOrder)) {
@@ -94,7 +130,11 @@ PhysicalAliasPlan computePhysicalAliasPlan(const std::vector<PhysicalAliasReques
                 }
             }
 
-            const uint64_t endByte = chosenOffset + alignedSize;
+            uint64_t endByte = 0ULL;
+            if (!checkedAddU64(chosenOffset, alignedSize, endByte)) {
+                plan = PhysicalAliasPlan{};
+                return plan;
+            }
             placed.push_back({chosenOffset, endByte, req.firstOrder, req.lastOrder});
             heapHighWater = std::max(heapHighWater, endByte);
 
@@ -109,8 +149,11 @@ PhysicalAliasPlan computePhysicalAliasPlan(const std::vector<PhysicalAliasReques
             plan.bindings.push_back(b);
         }
 
+        if (!checkedAddU64(plan.aliasedBytes, heapHighWater, plan.aliasedBytes)) {
+            plan = PhysicalAliasPlan{};
+            return plan;
+        }
         plan.heaps.push_back({heapIndex, memType, heapHighWater});
-        plan.aliasedBytes += heapHighWater;
     }
 
     plan.valid = true;

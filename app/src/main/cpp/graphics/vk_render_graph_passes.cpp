@@ -62,9 +62,11 @@ bool VulkanTbdrRenderer::createImageResource(VkExtent3D extent, VkFormat format,
     VkMemoryRequirements memReq{};
     vkGetImageMemoryRequirements(device_, out.image, &memReq);
     uint32_t memIdx = UINT32_MAX;
+    bool usedLazy = false;
     if (lazyPreferred && caps_.useTransientLazilyAllocatedGBuffer) {
         memIdx = findMemoryType(memReq.memoryTypeBits,
                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+        usedLazy = (memIdx != UINT32_MAX);
     }
     if (memIdx == UINT32_MAX) {
         memIdx = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -80,6 +82,7 @@ bool VulkanTbdrRenderer::createImageResource(VkExtent3D extent, VkFormat format,
         destroyImageResource(out);
         return false;
     }
+    out.allocatedBytes = usedLazy ? 0ULL : memReq.size;
     if (!createImageViewForResource(out)) {
         destroyImageResource(out);
         return false;
@@ -100,12 +103,17 @@ void VulkanTbdrRenderer::destroyImageResource(GpuImageResource& img) {
         vkFreeMemory(device_, img.memory, nullptr);
         img.memory = VK_NULL_HANDLE;
     }
+    img.allocatedBytes = 0ULL;
     img.aliased = false;
     img.mipLevels = 1U;
     img.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
 bool VulkanTbdrRenderer::createRenderGraphImages() {
+    if (budgetRef_ != nullptr) {
+        swapchainBudgetTracker_.releaseAll(*budgetRef_);
+    }
+
     const uint32_t w = swapchainExtent_.width;
     const uint32_t h = swapchainExtent_.height;
     const uint32_t halfW = std::max(w / 2U, 16U);
@@ -224,6 +232,41 @@ bool VulkanTbdrRenderer::createRenderGraphImages() {
             return false;
         }
     }
+
+    // Phase 17 (Q134:A): Charge all persistent non-lazy RenderGraph images + PhysicalAliasPool into RenderTargets budget
+    const std::array<uint64_t, 15> rgByteTerms{{
+        static_cast<uint64_t>(gbuf0_.allocatedBytes),
+        static_cast<uint64_t>(gbuf1_.allocatedBytes),
+        static_cast<uint64_t>(gbuf2_.allocatedBytes),
+        static_cast<uint64_t>(velocityTex_.allocatedBytes),
+        static_cast<uint64_t>(depth_.allocatedBytes),
+        static_cast<uint64_t>(hdrScene_.allocatedBytes),
+        static_cast<uint64_t>(skyLutTex_.allocatedBytes),
+        static_cast<uint64_t>(froxelFogA_.allocatedBytes),
+        static_cast<uint64_t>(froxelFogB_.allocatedBytes),
+        static_cast<uint64_t>(reflHistoryA_.allocatedBytes),
+        static_cast<uint64_t>(reflHistoryB_.allocatedBytes),
+        static_cast<uint64_t>(historyA_.allocatedBytes),
+        static_cast<uint64_t>(historyB_.allocatedBytes),
+        static_cast<uint64_t>(hiZTex_.allocatedBytes),
+        aliasedMemoryPool_.allocatedBytes()
+    }};
+    uint64_t totalRgBytes = 0ULL;
+    for (uint64_t term : rgByteTerms) {
+        if (term > (UINT64_MAX - totalRgBytes)) {
+            RYK_PASS_LOGE("RenderGraph RenderTargets byte total overflow");
+            destroyRenderGraphImages();
+            return false;
+        }
+        totalRgBytes += term;
+    }
+    if (budgetRef_ != nullptr &&
+        !swapchainBudgetTracker_.tryAllocate(*budgetRef_, core::MemoryCategory::RenderTargets, totalRgBytes)) {
+        RYK_PASS_LOGE("RenderGraph RenderTargets budget cap exceeded (%llu KB)",
+                      static_cast<unsigned long long>(totalRgBytes / 1024ULL));
+        destroyRenderGraphImages();
+        return false;
+    }
     return true;
 }
 
@@ -262,6 +305,10 @@ void VulkanTbdrRenderer::destroyRenderGraphImages() {
     destroyImageResource(gbuf2_);
     destroyImageResource(gbuf1_);
     destroyImageResource(gbuf0_);
+
+    if (budgetRef_ != nullptr) {
+        swapchainBudgetTracker_.releaseAll(*budgetRef_);
+    }
 }
 
 bool VulkanTbdrRenderer::buildComputePipeline(const char* spvPath,

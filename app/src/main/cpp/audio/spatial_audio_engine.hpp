@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../core/math.hpp"
+#include "../core/triple_buffer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -248,9 +249,9 @@ public:
                                      const math::Vec3& sourceVel) noexcept;
 
 private:
-    // Lock-free double-buffered parameter exchange (game thread writes inactive slot, audio thread reads active)
-    std::array<SpatialAudioParams, 2> paramBuffers_{};
-    std::atomic<uint32_t> activeParamIndex_{0U};
+    // Phase 17 (Q135:A): Wait-free SPSC 3-slot triple-buffer eliminates 2-slot torn-read data races
+    // between game thread writes and AAudio RT callback reads regardless of cadence ratio.
+    core::TripleBuffer<SpatialAudioParams> paramTripleBuffer_{};
     std::atomic<bool> running_{false};
     std::atomic<bool> streamActiveDesired_{false};
     std::atomic<bool> disconnectFlag_{false};

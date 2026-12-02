@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 17,
+  "version": 18,
   "metadata": {
-    "timestamp": "2026-12-02T07:22:00Z",
+    "timestamp": "2026-12-02T07:45:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.16.0-phase16",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Idempotent GpuBudgetTracker Zero-Leak Lifecycle & Partial-Init Rollback, Zero-Extra-VRAM kFramesInFlight=2 Retirement Quarantine for GeometryArena & ArenaBLAS, Overflow-Safe Fail-Closed glTF 2.0/GLB Strict Loader (UNSIGNED_BYTE/16/32, byteStride==0, Finite Vertices) & RYKC Collider Geometry Invariants, Android 16 Zero-Terminated Active-Braking HapticsEngine + HapticsRateLimiter Binder IPC Throttling, Pre-Clamp NaN/Inf Firewall in post_agx_hdr.frag, Khronos Per-Swapchain-Image Present Semaphores, Zero-Poison SGSR 2.0/TAAU Reset Guard, Self-Verifying RYKPSO1 PSO Cache Envelope, Android 17 Two-Tier onTrimMemory(20/40), Bounded DeviceLostRecoveryController, C++ JNI Trust-Boundary Input Sanitizer, Formal CMake Validation/APA Toggles, Save Schema v4 + Monotonic RGEN v1 Lock, and Android 17 PQC ML-DSA-65 Save Vault v3."
+      "version": "0.17.0-phase17",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Crash-Consistent KeystoreSaveVault (POSIX ATOMIC_MOVE + Parent Directory fsync + Zero-Window Backup + Generation-Write Propagation), Bounded MAX_PENDING_SLOTS=16 Per-Slot Coalescing FIFO AsyncSaveDispatcher, Wait-Free 3-Slot SPSC TripleBuffer<SpatialAudioParams>, Full RenderGraph RenderTargets Budget Accounting (swapchainBudgetTracker_) + Overflow-Safe PhysicalAliasPool + Thermal-Skipped Aliased Target Read Gates in post_agx_hdr.frag, Pre-Clamp Temporal NaN/Inf Firewalls across reflection_denoise/taau_fallback/volumetric_fog, Idempotent GpuBudgetTracker Zero-Leak Lifecycle, kFramesInFlight=2 Arena/BLAS Retirement Quarantine, Overflow-Safe Fail-Closed glTF 2.0/GLB Strict Loader & RYKC Collider Invariants, Android 16 Zero-Terminated Haptics + HapticsRateLimiter, Per-Swapchain-Image Present Semaphores, Self-Verifying RYKPSO1 PSO Cache Envelope, and Android 17 PQC ML-DSA-65 Save Vault v3."
     }
   },
   "components": [

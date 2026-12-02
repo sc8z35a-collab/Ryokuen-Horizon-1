@@ -142,38 +142,49 @@ void main() {
     // Keep Reverse-Z depth read in highp FP32
     highp float depth = textureLod(uDepthTex, fullSubUv, 0.0).r;
     if (depth > 1e-6) {
-        mediump vec2 aoContact = textureLod(uGtaoTex, halfSubUv, 0.0).rg;
+        // Phase 17 (Q134:A): Gate aliased compute target fetches behind >0.005 weights so thermally skipped
+        // passes (whose physical VkDeviceMemory may be overwritten by earlier aliased stages) are never sampled.
         mediump float aoWeight = clamp(uPost.gtaoStrength, 0.0, 1.0);
-        scene *= mix(1.0, clamp(aoContact.r, 0.25, 1.0), aoWeight);
-        // Reverse-Z Screen-Space Contact Shadows packed in channel G (Q92:A)
-        scene *= mix(1.0, clamp(aoContact.g, 0.35, 1.0), aoWeight);
-
-        // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A)
-        mediump vec4 refl = safeFiniteRgba(textureLod(uReflectionTex, halfSubUv, 0.0));
-        if (refl.a > 0.005 && uPost.reflectionBlend > 0.005) {
-            vec4 g1 = textureLod(uGbuf1, fullSubUv, 0.0);
-            vec3 worldN = octDecode(g1.rg);
-            mediump float roughness = clamp(g1.b, 0.0, 1.0);
-            bool isClearCoat = (int(round(g1.a * 3.0)) == 1);
-            vec3 viewDir = normalize(-uPost.cameraForward.xyz);
-            mediump float nDotV = clamp(dot(worldN, viewDir), 0.05, 1.0);
-            mediump float f0 = isClearCoat ? 0.08 : 0.04;
-            mediump float oneMinusNv = 1.0 - nDotV;
-            mediump float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
-            mediump float fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow5;
-            mediump float specWeight = clamp(refl.a * uPost.reflectionBlend * mix(0.28, 1.0, fresnel) * (1.0 - roughness * 0.75), 0.0, 0.85);
-            scene = safeFiniteRgb(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight);
+        if (aoWeight > 0.005) {
+            mediump vec2 aoContact = textureLod(uGtaoTex, halfSubUv, 0.0).rg;
+            if (!any(isnan(aoContact)) && !any(isinf(aoContact))) {
+                scene *= mix(1.0, clamp(aoContact.r, 0.25, 1.0), aoWeight);
+                // Reverse-Z Screen-Space Contact Shadows packed in channel G (Q92:A)
+                scene *= mix(1.0, clamp(aoContact.g, 0.35, 1.0), aoWeight);
+            }
         }
 
-        // Exact inverse-exponential Froxel Z coordinate matching volumetric_fog.comp (Q78:A)
+        // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A, gated Q134:A)
+        if (uPost.reflectionBlend > 0.005) {
+            mediump vec4 refl = safeFiniteRgba(textureLod(uReflectionTex, halfSubUv, 0.0));
+            if (refl.a > 0.005) {
+                vec4 g1 = textureLod(uGbuf1, fullSubUv, 0.0);
+                vec3 worldN = octDecode(g1.rg);
+                mediump float roughness = clamp(g1.b, 0.0, 1.0);
+                bool isClearCoat = (int(round(g1.a * 3.0)) == 1);
+                vec3 viewDir = normalize(-uPost.cameraForward.xyz);
+                mediump float nDotV = clamp(dot(worldN, viewDir), 0.05, 1.0);
+                mediump float f0 = isClearCoat ? 0.08 : 0.04;
+                mediump float oneMinusNv = 1.0 - nDotV;
+                mediump float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
+                mediump float fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow5;
+                mediump float specWeight = clamp(refl.a * uPost.reflectionBlend * mix(0.28, 1.0, fresnel) * (1.0 - roughness * 0.75), 0.0, 0.85);
+                scene = safeFiniteRgb(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight);
+            }
+        }
+
+        // Exact inverse-exponential Froxel Z coordinate matching volumetric_fog.comp (Q78:A, gated Q134:A)
         highp float camNear = max(uPost.fogRangeParams.x, 0.01);
-        highp float fogNear = max(uPost.fogRangeParams.y, 0.05);
-        highp float fogMax = max(uPost.fogRangeParams.z, fogNear + 1.0);
         highp float linearDist = camNear / max(depth, 1e-5);
-        highp float sliceZ = clamp(log(clamp(linearDist, fogNear, fogMax) / fogNear) / log(fogMax / fogNear), 0.0, 1.0);
-        mediump vec4 froxel = safeFiniteRgba(textureLod(uFroxelFogTex, vec3(sampleUv, sliceZ), 0.0));
-        mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
-        scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
+        mediump float fogWeight = clamp(uPost.fogBlend, 0.0, 1.0);
+        if (fogWeight > 0.005) {
+            highp float fogNear = max(uPost.fogRangeParams.y, 0.05);
+            highp float fogMax = max(uPost.fogRangeParams.z, fogNear + 1.0);
+            highp float sliceZ = clamp(log(clamp(linearDist, fogNear, fogMax) / fogNear) / log(fogMax / fogNear), 0.0, 1.0);
+            mediump vec4 froxel = safeFiniteRgba(textureLod(uFroxelFogTex, vec3(sampleUv, sliceZ), 0.0));
+            mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
+            scene = mix(scene, fogged, fogWeight);
+        }
 
         // Diegetic "Horizon-Log" Cryptographic Visor Scanner (zero extra render passes, Q58:A)
         mediump float scanIntensity = clamp(uPost.scannerParams.x, 0.0, 1.0);
@@ -211,8 +222,12 @@ void main() {
 
     scene += vec3(0.75, 0.86, 1.0) * rainRimSpec;
 
-    mediump vec3 bloom = safeFiniteRgb(textureLod(uBloomTex, sampleUv, 0.0).rgb);
-    mediump vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
+    mediump vec3 combined = scene;
+    mediump float bloomWeight = clamp(uPost.bloomStrength, 0.0, 0.35);
+    if (bloomWeight > 0.005) {
+        mediump vec3 bloom = safeFiniteRgb(textureLod(uBloomTex, sampleUv, 0.0).rgb);
+        combined = mix(scene, bloom, bloomWeight);
+    }
 
     // Closed-loop GPU auto-exposure SSBO with pre-clamp NaN/Inf firewall & safe CPU fallback (Q79:A, Q90:A, Phase 16 Q131:A)
     highp float safeCpuExposure = (isnan(uPost.exposureScale) || isinf(uPost.exposureScale))

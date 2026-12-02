@@ -90,6 +90,7 @@ struct GpuImageResource {
     VkExtent3D extent{1U, 1U, 1U};
     VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
     VkImageLayout currentLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDeviceSize allocatedBytes{0ULL};
     uint32_t mipLevels{1U};
     bool is3D{false};
     bool aliased{false};
@@ -173,6 +174,9 @@ public:
     [[nodiscard]] bool geometryArenaHasPendingUploads() const noexcept { return geometryArena_.hasPendingUploads(); }
     [[nodiscard]] uint64_t physicalAliasedPoolBytes() const noexcept { return aliasedMemoryPool_.allocatedBytes(); }
     [[nodiscard]] uint64_t physicalUnaliasedBytes() const noexcept { return physicalAliasPlan_.unaliasedBytes; }
+    [[nodiscard]] uint64_t trackedRenderTargetBytes() const noexcept {
+        return swapchainBudgetTracker_.trackedCategoryBytes(core::MemoryCategory::RenderTargets);
+    }
     [[nodiscard]] uint32_t lastDrsRenderWidth() const noexcept { return lastRenderWidth_; }
     [[nodiscard]] uint32_t lastDrsRenderHeight() const noexcept { return lastRenderHeight_; }
     [[nodiscard]] bool isAstcDetailTextureLive() const noexcept { return asphaltDetailIsAstc_; }
@@ -260,6 +264,7 @@ private:
     std::string cacheDir_;
     core::MemoryBudgetManager* budgetRef_{nullptr};
     core::GpuBudgetTracker budgetTracker_{};
+    core::GpuBudgetTracker swapchainBudgetTracker_{};
     security::AssetIntegrityManifest integrityManifest_{};
     VulkanCapabilityDecision caps_{};
     CompiledRenderGraph compiledGraph_{};

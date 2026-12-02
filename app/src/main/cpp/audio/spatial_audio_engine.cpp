@@ -130,10 +130,7 @@ SpatialAudioEngine::~SpatialAudioEngine() {
 }
 
 void SpatialAudioEngine::updateListenerParams(const SpatialAudioParams& params) noexcept {
-    const uint32_t cur = activeParamIndex_.load(std::memory_order_relaxed);
-    const uint32_t next = 1U - cur;
-    paramBuffers_[next] = params;
-    activeParamIndex_.store(next, std::memory_order_release);
+    paramTripleBuffer_.write(params);
 }
 
 float SpatialAudioEngine::computeDopplerRatio(const math::Vec3& listenerPos,
@@ -282,7 +279,7 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
     const size_t numFrames = interleavedOut.size() / 2U;
     if (numFrames == 0U) return;
 
-    const SpatialAudioParams rawP = paramBuffers_[activeParamIndex_.load(std::memory_order_acquire)];
+    const SpatialAudioParams rawP = paramTripleBuffer_.readLatest();
 
     const math::Vec3 listenerPos = sanitizeVec3(rawP.listenerPos, 10000.0f, {0.0f, 1.7f, 0.0f});
     const math::Vec3 rawFwd = sanitizeVec3(rawP.listenerForward, 100.0f, {0.0f, 0.0f, -1.0f});
