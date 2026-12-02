@@ -25,11 +25,22 @@ float VehiclePhysics::pacejkaNormalized(float slip, float b, float c, float d, f
     return d * std::sin(c * std::atan(bx - e * (bx - std::atan(bx))));
 }
 
+float VehiclePhysics::computeImpactHapticIntensity01(float impactSpeedMs) noexcept {
+    if (!std::isfinite(impactSpeedMs) || impactSpeedMs < 1.5f) {
+        return 0.0f;
+    }
+    return std::clamp((impactSpeedMs - 1.5f) / 16.5f, 0.15f, 1.0f);
+}
+
 void VehiclePhysics::step(float dtSeconds,
                           const VehicleInput& input,
                           float rainWetness,
-                          std::span<const AabbCollider> colliders) noexcept {
-    const float dt = std::clamp(dtSeconds, 0.0f, 0.05f);
+                          std::span<const AabbCollider> colliders,
+                          std::span<const DynamicVehicleObstacle> trafficObstacles) noexcept {
+    cockpit_.lastImpactSpeedMs = 0.0f;
+    cockpit_.hitTrafficVehicle = false;
+
+    const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.05f) : 0.0f;
     if (dt <= 1e-6f) return;
 
     constexpr float kMassKg = 1480.0f;
@@ -41,7 +52,7 @@ void VehiclePhysics::step(float dtSeconds,
     constexpr float kMaxBrakeForceN = 14500.0f;
 
     // Rain wetness physically reduces peak tire-asphalt friction coefficient (dry ~1.06 -> heavy rain ~0.58)
-    const float wetness = std::clamp(rainWetness, 0.0f, 1.0f);
+    const float wetness = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
     const float muPeak = 1.06f - 0.48f * wetness;
     cockpit_.surfaceGripMu = muPeak;
 
@@ -119,12 +130,13 @@ void VehiclePhysics::step(float dtSeconds,
     pitch_ += (targetPitch - pitch_) * std::min(dt * 8.0f, 1.0f);
     roll_ += (targetRoll - roll_) * std::min(dt * 8.0f, 1.0f);
 
-    // Integrate & resolve world AABB collisions with impulse damping across full 2.25 km^2 city (Q77:A)
+    // Integrate & resolve world AABB + NPC traffic vehicle collisions with impulse velocity telemetry (Q77:A, Q109:A)
     math::Vec3 candidate = position_ + velocity_ * dt;
     constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
     candidate.x = std::clamp(candidate.x, -kBound, kBound);
     candidate.z = std::clamp(candidate.z, -kBound, kBound);
     constexpr float kCarRadius = 1.25f;
+    float maxImpactSpeed = 0.0f;
     for (const auto& box : colliders) {
         if (box.isVehicleTrigger || box.maxBounds.y < 0.25f || box.minBounds.y > 2.2f) continue;
         const float minX = box.minBounds.x - kCarRadius;
@@ -137,12 +149,64 @@ void VehiclePhysics::step(float dtSeconds,
             const float db = std::fabs(candidate.z - minZ);
             const float df = std::fabs(maxZ - candidate.z);
             const float m = std::min({dl, dr, db, df});
-            if (m == dl) { candidate.x = minX; velocity_.x = std::min(velocity_.x, 0.0f) * -0.25f; }
-            else if (m == dr) { candidate.x = maxX; velocity_.x = std::max(velocity_.x, 0.0f) * -0.25f; }
-            else if (m == db) { candidate.z = minZ; velocity_.z = std::min(velocity_.z, 0.0f) * -0.25f; }
-            else { candidate.z = maxZ; velocity_.z = std::max(velocity_.z, 0.0f) * -0.25f; }
+            if (m == dl) {
+                maxImpactSpeed = std::max(maxImpactSpeed, std::max(velocity_.x, 0.0f));
+                candidate.x = minX;
+                velocity_.x = std::min(velocity_.x, 0.0f) * -0.25f;
+            } else if (m == dr) {
+                maxImpactSpeed = std::max(maxImpactSpeed, std::max(-velocity_.x, 0.0f));
+                candidate.x = maxX;
+                velocity_.x = std::max(velocity_.x, 0.0f) * -0.25f;
+            } else if (m == db) {
+                maxImpactSpeed = std::max(maxImpactSpeed, std::max(velocity_.z, 0.0f));
+                candidate.z = minZ;
+                velocity_.z = std::min(velocity_.z, 0.0f) * -0.25f;
+            } else {
+                maxImpactSpeed = std::max(maxImpactSpeed, std::max(-velocity_.z, 0.0f));
+                candidate.z = maxZ;
+                velocity_.z = std::max(velocity_.z, 0.0f) * -0.25f;
+            }
         }
     }
+
+    // Player-vs-NPC traffic vehicle collision separation & relative impulse telemetry (Q109:A)
+    for (const auto& obs : trafficObstacles) {
+        if (!std::isfinite(obs.position.x) || !std::isfinite(obs.position.z)) {
+            continue;
+        }
+        const float obsRadius = std::isfinite(obs.radiusMeters) ? std::clamp(obs.radiusMeters, 0.8f, 3.0f) : 1.55f;
+        const float minSep = kCarRadius + obsRadius;
+        const float dx = candidate.x - obs.position.x;
+        const float dz = candidate.z - obs.position.z;
+        const float distSq = dx * dx + dz * dz;
+        if (distSq < minSep * minSep) {
+            const float dist = std::sqrt(distSq);
+            const float nx = (dist > 1e-4f) ? (dx / dist) : right.x;
+            const float nz = (dist > 1e-4f) ? (dz / dist) : right.z;
+            const float pushOut = std::min(minSep - dist + 0.05f, minSep);
+            candidate.x = std::clamp(candidate.x + nx * pushOut, -kBound, kBound);
+            candidate.z = std::clamp(candidate.z + nz * pushOut, -kBound, kBound);
+
+            const float obsVx = std::isfinite(obs.velocity.x) ? std::clamp(obs.velocity.x, -60.0f, 60.0f) : 0.0f;
+            const float obsVz = std::isfinite(obs.velocity.z) ? std::clamp(obs.velocity.z, -60.0f, 60.0f) : 0.0f;
+            const float relVx = velocity_.x - obsVx;
+            const float relVz = velocity_.z - obsVz;
+            const float relNormal = relVx * nx + relVz * nz;
+            if (relNormal < 0.0f) {
+                const float closingSpeed = -relNormal;
+                maxImpactSpeed = std::max(maxImpactSpeed, closingSpeed);
+                // Damped inelastic rebound (restitution 0.25) preserving tangential slide
+                const float impulse = closingSpeed * 1.25f;
+                velocity_.x += nx * impulse;
+                velocity_.z += nz * impulse;
+                velocity_.x *= 0.88f;
+                velocity_.z *= 0.88f;
+            }
+            cockpit_.hitTrafficVehicle = true;
+        }
+    }
+
+    cockpit_.lastImpactSpeedMs = std::clamp(maxImpactSpeed, 0.0f, 60.0f);
     position_ = candidate;
 
     // Update wheel & 6-speed automatic cockpit telemetry
@@ -153,7 +217,8 @@ void VehiclePhysics::step(float dtSeconds,
         wheels_[i].grounded = true;
     }
 
-    const float kmh = std::fabs(newVLong) * 3.6f;
+    const float finalVLong = math::dot(velocity_, forward);
+    const float kmh = std::fabs(finalVLong) * 3.6f;
     cockpit_.speedKmh = kmh;
     static constexpr std::array<float, 6> kGearMaxKmh{46.0f, 82.0f, 124.0f, 168.0f, 218.0f, 275.0f};
     uint32_t gear = 1U;

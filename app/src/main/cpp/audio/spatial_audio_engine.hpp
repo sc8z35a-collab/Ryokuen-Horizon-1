@@ -54,6 +54,15 @@ struct SpatialAudioParams {
     AcousticZone zone{AcousticZone::OpenStreet};
     uint32_t activeTrafficEmitterCount{0U};
     std::array<TrafficAudioEmitter, kMaxTrafficAudioEmitters> trafficEmitters{};
+    // Phase 12 lock-free one-shot acoustic impulses triggered via monotonic event IDs (Q108:A, Q109:A, Q110:A)
+    uint32_t thunderEventId{0U};
+    float thunderGain{0.0f};      // [0..1]
+    float thunderPan{0.0f};       // [-1..1]
+    uint32_t impactEventId{0U};
+    float impactIntensity{0.0f};  // [0..1]
+    uint32_t footstepEventId{0U};
+    float footstepIntensity{0.0f}; // [0..1]
+    float footstepPan{0.0f};       // [-1..1]
 };
 static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
               "SpatialAudioParams must remain a lock-free trivially copyable POD (Q105:A)");
@@ -262,6 +271,26 @@ private:
     std::array<float, kDelayBufferFrames> reverbDelayL_{};
     std::array<float, kDelayBufferFrames> reverbDelayR_{};
     size_t delayWriteCursor_{0U};
+
+    // Phase 12 audio-thread private impulse synthesis state (Q108:A, Q109:A)
+    uint32_t lastThunderEventId_{0U};
+    float thunderEnv_{0.0f};
+    float thunderPan_{0.0f};
+    float thunderLpL_{0.0f};
+    float thunderLpR_{0.0f};
+    float thunderSubPhase_{0.0f};
+
+    uint32_t lastImpactEventId_{0U};
+    float impactEnv_{0.0f};
+    float impactPhase_{0.0f};
+
+    uint32_t lastFootstepEventId_{0U};
+    float footstepEnv_{0.0f};
+    float footstepPan_{0.0f};
+    float footstepBandL_{0.0f};
+    float footstepBandR_{0.0f};
+    float footstepHighL_{0.0f};
+    float footstepHighR_{0.0f};
 
 #ifdef __ANDROID__
     void* aaudioStream_{nullptr};

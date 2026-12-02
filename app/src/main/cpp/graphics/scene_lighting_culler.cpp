@@ -890,8 +890,9 @@ HiZSsrTraversalResult evaluateHiZSsrTraversalHost(const HiZSsrTraversalInput& in
     const uint32_t maxMip = std::min(input.maxHiZMip, 4U);
     uint32_t mip = 0U;
     const float thickness = std::max(std::isfinite(input.thickness) ? input.thickness : 0.045f, 0.015f);
+    const uint32_t dynamicMaxSteps = std::clamp(input.maxSteps, kMinHiZSsrSteps, kMaxHiZSsrSteps);
 
-    for (uint32_t step = 0U; step < kMaxHiZSsrSteps; ++step) {
+    for (uint32_t step = 0U; step < dynamicMaxSteps; ++step) {
         if (t >= 1.0f) {
             break;
         }
@@ -1003,6 +1004,109 @@ math::Vec3 computeRtGgxReflectionRayHost(const math::Vec3& V,
     const math::Vec3 H = math::normalize(tangent * hLocal.x + bitangent * hLocal.y + nUnit * hLocal.z);
     const math::Vec3 rCone = math::normalize(H * (2.0f * math::dot(vUnit, H)) - vUnit);
     return (math::dot(rCone, nUnit) > 0.02f) ? rCone : mirrorR;
+}
+
+float computeTriangularOledDitherHost(float pixelX,
+                                      float pixelY,
+                                      uint32_t framePhase,
+                                      bool hdr10Pq) noexcept {
+    if (!std::isfinite(pixelX) || !std::isfinite(pixelY)) {
+        return 0.0f;
+    }
+    auto fractF = [](float v) noexcept -> float {
+        return v - std::floor(v);
+    };
+    const float phaseShift = fractF(static_cast<float>(framePhase & 0xFFFFU) * 0.61803398875f) * 64.0f;
+    const float x0 = pixelX + phaseShift;
+    const float y0 = pixelY + phaseShift * 0.73f;
+    const float x1 = pixelX + phaseShift * 0.73f + 17.0f;
+    const float y1 = pixelY + phaseShift + 31.0f;
+    const float ign0 = fractF(52.9829189f * fractF(x0 * 0.06711056f + y0 * 0.00583715f));
+    const float ign1 = fractF(52.9829189f * fractF(x1 * 0.06711056f + y1 * 0.00583715f));
+    const float tri = std::clamp(ign0 - ign1, -1.0f, 1.0f);
+    const float lsbScale = hdr10Pq ? (1.0f / 1023.0f) : (1.0f / 255.0f);
+    return tri * lsbScale;
+}
+
+void StormLightningScheduler::reset(uint32_t seed) noexcept {
+    rngState_ = (seed != 0U) ? seed : 0x51A7F00DU;
+    nextStrikeCooldownSec_ = 5.5f;
+    flashIntensity_ = 0.0f;
+    pendingThunder_ = false;
+    pendingThunderDelaySec_ = 0.0f;
+    pendingThunderDistMeters_ = 0.0f;
+    pendingThunderAzimuthRad_ = 0.0f;
+    totalStrikes_ = 0U;
+}
+
+float StormLightningScheduler::nextUnitFloat() noexcept {
+    uint32_t x = rngState_;
+    x ^= x << 13U;
+    x ^= x >> 17U;
+    x ^= x << 5U;
+    rngState_ = (x != 0U) ? x : 0x51A7F00DU;
+    return static_cast<float>(rngState_ & 0x00FFFFFFU) / static_cast<float>(0x01000000U);
+}
+
+StormLightningState StormLightningScheduler::update(float dtSeconds,
+                                                    float rainWetness,
+                                                    core::ThermalTier tier) noexcept {
+    const float dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.1f) : 0.0f;
+    const float rain = std::isfinite(rainWetness) ? std::clamp(rainWetness, 0.0f, 1.0f) : 0.0f;
+
+    StormLightningState out{};
+
+    // Decay active optical flash smoothly; under Severe thermal tier, suppress immediately so odd-frame Sky LUT never forces extra work
+    if (tier == core::ThermalTier::Severe) {
+        flashIntensity_ = 0.0f;
+    } else if (flashIntensity_ > 0.0f) {
+        flashIntensity_ *= std::exp(-dt * 7.5f);
+        if (flashIntensity_ < 0.005f) {
+            flashIntensity_ = 0.0f;
+        }
+    }
+
+    // Advance acoustic thunder wave propagation (t = d / 343 m/s)
+    if (pendingThunder_) {
+        pendingThunderDelaySec_ -= dt;
+        if (pendingThunderDelaySec_ <= 0.0f) {
+            pendingThunder_ = false;
+            pendingThunderDelaySec_ = 0.0f;
+            const float distGain = std::clamp(1.0f - (pendingThunderDistMeters_ - 350.0f) / 1450.0f, 0.35f, 1.0f);
+            out.thunderTriggerGain = distGain;
+            out.thunderAzimuthRad = pendingThunderAzimuthRad_;
+            out.thunderDistanceMeters = pendingThunderDistMeters_;
+        }
+    }
+
+    // Schedule next lightning strike ONLY during heavy rain (>= 0.72) and non-Severe thermal headroom
+    if (rain >= kRainTriggerThreshold && tier != core::ThermalTier::Severe) {
+        nextStrikeCooldownSec_ -= dt;
+        if (nextStrikeCooldownSec_ <= 0.0f) {
+            const float uDist = nextUnitFloat();
+            const float uAz = nextUnitFloat();
+            const float uNext = nextUnitFloat();
+            const float distMeters = 350.0f + uDist * 1050.0f; // [350..1400] m
+            const float azimuthRad = (uAz * 2.0f - 1.0f) * math::kPi;
+
+            flashIntensity_ = 1.0f;
+            pendingThunder_ = true;
+            pendingThunderDistMeters_ = distMeters;
+            pendingThunderAzimuthRad_ = azimuthRad;
+            pendingThunderDelaySec_ = distMeters / kSpeedOfSoundMps;
+            nextStrikeCooldownSec_ = 7.0f + uNext * 9.0f;
+            ++totalStrikes_;
+        }
+    }
+
+    out.flashIntensity = flashIntensity_;
+    out.strikePendingThunder = pendingThunder_;
+    out.totalStrikes = totalStrikes_;
+    if (pendingThunder_ && out.thunderTriggerGain <= 0.0f) {
+        out.thunderAzimuthRad = pendingThunderAzimuthRad_;
+        out.thunderDistanceMeters = pendingThunderDistMeters_;
+    }
+    return out;
 }
 
 } // namespace ryokuen::graphics

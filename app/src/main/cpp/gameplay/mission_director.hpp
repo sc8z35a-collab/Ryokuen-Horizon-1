@@ -31,6 +31,8 @@ struct ScannerRenderState {
     math::Vec3 pulseOrigin{};
     math::Vec3 nearestTargetPos{};
     float nearestTargetDistance{9999.0f};
+    float triangulationSignal01{0.0f}; // 0..1 continuous proximity & bearing signal strength (Q109:A)
+    float targetBearingCos{0.0f};      // [-1..1] horizontal bearing alignment toward nearest node
 };
 
 // 5-Act Story State Machine, Act 5 Three-Branch Verdict (Q68:A) & Diegetic "Horizon-Log" Scanner (Q58:A)
@@ -60,9 +62,11 @@ public:
     // Locks Act 5 three-branch verdict once all 6 civic relay nodes have been decrypted (Q68:A)
     bool selectAct5Verdict(VerdictEnding choice) noexcept;
 
-    // Steps active scan wave, checks proximity decryption, advances Acts 1..5.
+    // Steps active scan wave, checks proximity decryption, computes continuous triangulation signal, advances Acts 1..5.
     // Returns true if a new civic relay node was decrypted on this tick (triggers haptic feedback).
-    bool update(float dtSeconds, const math::Vec3& playerPos) noexcept;
+    bool update(float dtSeconds,
+                const math::Vec3& playerPos,
+                const math::Vec3& playerForward = {0.0f, 0.0f, -1.0f}) noexcept;
 
     [[nodiscard]] uint32_t activeAct() const noexcept { return activeAct_; }
     [[nodiscard]] uint32_t scannedNodeMask() const noexcept { return scannedNodeMask_; }

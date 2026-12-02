@@ -2170,6 +2170,342 @@ void testPhase11AAudioExclusiveFallbackPolicy() {
     RYK_CHECK(computeDoubleBufferFrames(192, -1) == 0);
 }
 
+void testPhase12DynamicSsrStepBudgetAndTriangularOledDither() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+
+    // 1. Dynamic RenderGraphSchedule::ssrMaxSteps clamped strictly to [4..32] (Q107:A)
+    auto emptySkySampler = [](ryokuen::math::Vec2 /*uv*/, uint32_t /*mip*/, const void* /*ctx*/) noexcept -> float {
+        return 0.0f; // All geometry behind ray -> forces traversal to run until step budget or t>=1
+    };
+
+    // Use a very small step span so traversal hits the dynamic step budget before t reaches 1.0
+    HiZSsrTraversalInput baseIn{};
+    baseIn.rayStartUvZ = {0.10f, 0.50f, 0.50f};
+    baseIn.rayEndUvZ   = {0.95f, 0.50f, 0.45f};
+    baseIn.halfRenderWidth = 640U;
+    baseIn.halfRenderHeight = 360U;
+    baseIn.maxHiZMip = 0U; // Mip 0 only -> 1 texel per step -> hits step cap deterministically
+    baseIn.sampleClosestReverseZ = emptySkySampler;
+
+    baseIn.maxSteps = 0U; // Below floor -> clamps to kMinHiZSsrSteps (4)
+    const auto floorRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(floorRes.stepsExecuted == kMinHiZSsrSteps);
+
+    baseIn.maxSteps = 12U; // Balanced tier budget
+    const auto balRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(balRes.stepsExecuted == 12U);
+
+    baseIn.maxSteps = 16U; // High tier budget
+    const auto highRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(highRes.stepsExecuted == 16U);
+
+    baseIn.maxSteps = 28U; // Ultra tier budget
+    const auto ultraRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(ultraRes.stepsExecuted == 28U);
+
+    baseIn.maxSteps = 999U; // Above ceiling -> clamps strictly to kMaxHiZSsrSteps (32 TDR cap)
+    const auto capRes = evaluateHiZSsrTraversalHost(baseIn);
+    RYK_CHECK(capRes.stepsExecuted == kMaxHiZSsrSteps);
+
+    // Confirm RenderGraphGovernor schedule budgets align with dynamic SSR clamping
+    RenderGraphGovernor gov{};
+    QualityControlState nom{};
+    nom.tier = ThermalTier::Nominal;
+    nom.targetFps = 60U;
+    const auto schedNom = gov.evaluate(8.0f, 8.0f, nom, false, true);
+    RYK_CHECK(schedNom.ssrMaxSteps == 28U);
+
+    // 2. Bit-depth-aware Triangular-PDF OLED dithering bounds, zero-mean symmetry & NaN safety (Q107:A)
+    double sumSdr = 0.0;
+    double sumPq = 0.0;
+    bool sdrBoundsOk = true;
+    bool pqBoundsOk = true;
+    constexpr int kPatch = 64;
+    for (int y = 0; y < kPatch; ++y) {
+        for (int x = 0; x < kPatch; ++x) {
+            const float dSdr = computeTriangularOledDitherHost(static_cast<float>(x), static_cast<float>(y), 42U, false);
+            const float dPq = computeTriangularOledDitherHost(static_cast<float>(x), static_cast<float>(y), 42U, true);
+            if (!std::isfinite(dSdr) || std::fabs(dSdr) > (1.0f / 255.0f) + 1e-7f) {
+                sdrBoundsOk = false;
+            }
+            if (!std::isfinite(dPq) || std::fabs(dPq) > (1.0f / 1023.0f) + 1e-7f) {
+                pqBoundsOk = false;
+            }
+            sumSdr += static_cast<double>(dSdr);
+            sumPq += static_cast<double>(dPq);
+        }
+    }
+    RYK_CHECK(sdrBoundsOk);
+    RYK_CHECK(pqBoundsOk);
+    const double meanSdr = sumSdr / static_cast<double>(kPatch * kPatch);
+    const double meanPq = sumPq / static_cast<double>(kPatch * kPatch);
+    RYK_CHECK(std::fabs(meanSdr) < 0.0005);
+    RYK_CHECK(std::fabs(meanPq) < 0.0002);
+
+    // Temporal decorrelation across frame phase + NaN/Inf safety
+    const float p0 = computeTriangularOledDitherHost(123.0f, 77.0f, 10U, false);
+    const float p1 = computeTriangularOledDitherHost(123.0f, 77.0f, 11U, false);
+    RYK_CHECK(std::fabs(p0 - p1) > 1e-6f);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    RYK_CHECK(computeTriangularOledDitherHost(qnan, 10.0f, 1U, false) == 0.0f);
+    RYK_CHECK(computeTriangularOledDitherHost(10.0f, inf, 1U, true) == 0.0f);
+}
+
+void testPhase12StormLightningAndDelayedThunderAcoustics() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+    using namespace ryokuen::audio;
+
+    // 1. Dry/light-rain weather (< 0.72) never fires lightning strikes (Q108:A)
+    StormLightningScheduler drySched(12345U);
+    for (int i = 0; i < 400; ++i) {
+        const auto st = drySched.update(0.05f, 0.55f, ThermalTier::Nominal);
+        RYK_CHECK(st.flashIntensity == 0.0f && st.thunderTriggerGain == 0.0f);
+    }
+    RYK_CHECK(drySched.totalStrikes() == 0U);
+
+    // 2. Severe thermal tier suppresses lightning strikes & zeroes flash immediately (no odd-frame Sky LUT override)
+    StormLightningScheduler severeSched(12345U);
+    for (int i = 0; i < 400; ++i) {
+        const auto st = severeSched.update(0.05f, 0.95f, ThermalTier::Severe);
+        RYK_CHECK(st.flashIntensity == 0.0f);
+    }
+    RYK_CHECK(severeSched.totalStrikes() == 0U);
+
+    // 3. Heavy storm (>= 0.72, Nominal) triggers strike flash and delayed thunder at t ~= d / 343 m/s
+    StormLightningScheduler stormSched(0xCAFEBABEU);
+    bool sawStrike = false;
+    bool sawThunder = false;
+    float strikeTime = 0.0f;
+    float thunderTime = 0.0f;
+    float recordedDist = 0.0f;
+    float peakFlash = 0.0f;
+    float decayedFlash = 1.0f;
+    float elapsed = 0.0f;
+    for (int i = 0; i < 300; ++i) {
+        elapsed += 0.05f;
+        const auto st = stormSched.update(0.05f, 0.88f, ThermalTier::Nominal);
+        if (!sawStrike && st.totalStrikes == 1U) {
+            sawStrike = true;
+            strikeTime = elapsed;
+            recordedDist = st.thunderDistanceMeters;
+            peakFlash = st.flashIntensity;
+        } else if (sawStrike && !sawThunder) {
+            decayedFlash = std::min(decayedFlash, st.flashIntensity);
+        }
+        if (st.thunderTriggerGain > 0.0f) {
+            sawThunder = true;
+            thunderTime = elapsed;
+            RYK_CHECK(st.thunderTriggerGain >= 0.35f && st.thunderTriggerGain <= 1.0f);
+            RYK_CHECK(std::fabs(st.thunderAzimuthRad) <= ryokuen::math::kPi + 1e-4f);
+            break;
+        }
+    }
+    RYK_CHECK(sawStrike && sawThunder);
+    RYK_CHECK(peakFlash >= 0.99f && decayedFlash < peakFlash);
+    RYK_CHECK(recordedDist >= 350.0f && recordedDist <= 1400.0f);
+    const float expectedDelay = recordedDist / StormLightningScheduler::kSpeedOfSoundMps;
+    const float measuredDelay = thunderTime - strikeTime;
+    RYK_CHECK(std::fabs(measuredDelay - expectedDelay) < 0.12f); // Within ~2 simulation ticks
+
+    // 4. Delayed thunder impulse triggers rolling sub-bass rumble cleanly in SpatialAudioEngine
+    SpatialAudioEngine quietEng{};
+    SpatialAudioParams quietP{};
+    quietP.rainWetness = 0.0f;
+    quietEng.updateListenerParams(quietP);
+    std::vector<float> quietBuf(1024U * 2U, 0.0f);
+    quietEng.renderStereoFrames(quietBuf);
+    const auto quietSnap = quietEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine thunderEng{};
+    SpatialAudioParams thunderP = quietP;
+    thunderP.thunderEventId = 1U;
+    thunderP.thunderGain = 0.92f;
+    thunderP.thunderPan = -0.55f;
+    thunderEng.updateListenerParams(thunderP);
+    std::vector<float> thunderBuf(1024U * 2U, 0.0f);
+    thunderEng.renderStereoFrames(thunderBuf);
+    const auto thunderSnap = thunderEng.latestReactiveSnapshot();
+    RYK_CHECK(thunderSnap.lowFreqRumbleEnergy > quietSnap.lowFreqRumbleEnergy + 0.05f);
+}
+
+void testPhase12VehicleCollisionFootstepsAndTriangulation() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::gameplay;
+    using namespace ryokuen::math;
+
+    // 1. Static AABB wall impact reports positive lastImpactSpeedMs & continuous haptic intensity (Q109:A)
+    VehiclePhysics car{};
+    car.reset({0.0f, 0.0f, 0.0f}, 0.0f); // Facing -Z
+    const std::array<AabbCollider, 1> wall{{
+        {{-6.0f, 0.0f, -12.0f}, {6.0f, 4.0f, -9.0f}, false}
+    }};
+    VehicleInput accel{};
+    accel.throttle = 1.0f;
+    float maxWallImpact = 0.0f;
+    for (int i = 0; i < 90; ++i) {
+        car.step(0.03f, accel, 0.1f, wall);
+        maxWallImpact = std::max(maxWallImpact, car.cockpit().lastImpactSpeedMs);
+        if (maxWallImpact > 2.0f) {
+            break;
+        }
+    }
+    RYK_CHECK(maxWallImpact > 2.0f);
+    const float wallHaptic = VehiclePhysics::computeImpactHapticIntensity01(maxWallImpact);
+    RYK_CHECK(wallHaptic >= 0.15f && wallHaptic <= 1.0f);
+    RYK_CHECK(VehiclePhysics::computeImpactHapticIntensity01(0.5f) == 0.0f);
+    RYK_CHECK(VehiclePhysics::computeImpactHapticIntensity01(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+
+    // 2. Player-vs-NPC traffic vehicle collision separation & closing speed impulse telemetry (Q109:A)
+    VehiclePhysics car2{};
+    car2.reset({0.0f, 0.0f, 0.0f}, 0.0f); // Facing -Z
+    const std::array<DynamicVehicleObstacle, 1> oncomingNpc{{
+        {{0.0f, 0.0f, -11.0f}, {0.0f, 0.0f, 8.0f}, 1.55f} // Moving +Z toward player
+    }};
+    bool hitNpc = false;
+    float npcImpactSpeed = 0.0f;
+    for (int i = 0; i < 90; ++i) {
+        car2.step(0.03f, accel, 0.15f, {}, oncomingNpc);
+        if (car2.cockpit().hitTrafficVehicle) {
+            hitNpc = true;
+            npcImpactSpeed = std::max(npcImpactSpeed, car2.cockpit().lastImpactSpeedMs);
+            break;
+        }
+    }
+    RYK_CHECK(hitNpc);
+    RYK_CHECK(npcImpactSpeed > 8.0f); // Relative head-on closing speed exceeds oncoming NPC speed
+    const float sepDist = length(Vec3{car2.position().x - oncomingNpc[0].position.x, 0.0f,
+                                      car2.position().z - oncomingNpc[0].position.z});
+    RYK_CHECK(sepDist >= 2.75f); // Cleanly pushed outside kCarRadius(1.25) + obsRadius(1.55)
+
+    // 3. FirstPersonController wet-asphalt footstep cadence & left/right alternation (Q109:A)
+    FirstPersonController fps{};
+    PlayerInputState idleIn{};
+    fps.update(0.03f, idleIn, {});
+    RYK_CHECK(!fps.footstepTriggered() && fps.footstepIntensity() == 0.0f);
+
+    PlayerInputState walkIn{};
+    walkIn.moveForward = 1.0f;
+    uint32_t walkSteps = 0U;
+    bool sawLeftFoot = false;
+    bool sawRightFoot = false;
+    float walkIntensity = 0.0f;
+    for (int i = 0; i < 60; ++i) {
+        fps.update(0.025f, walkIn, {});
+        if (fps.footstepTriggered()) {
+            ++walkSteps;
+            walkIntensity = fps.footstepIntensity();
+            if (fps.footstepRightFoot()) sawRightFoot = true;
+            else sawLeftFoot = true;
+        }
+    }
+    RYK_CHECK(walkSteps >= 2U && sawLeftFoot && sawRightFoot);
+    RYK_CHECK(std::fabs(walkIntensity - 0.65f) < 1e-4f);
+
+    PlayerInputState sprintIn{};
+    sprintIn.moveForward = 1.0f;
+    sprintIn.sprint = true;
+    float sprintIntensity = 0.0f;
+    for (int i = 0; i < 40; ++i) {
+        fps.update(0.025f, sprintIn, {});
+        if (fps.footstepTriggered()) {
+            sprintIntensity = fps.footstepIntensity();
+            break;
+        }
+    }
+    RYK_CHECK(sprintIntensity > walkIntensity);
+
+    // 4. MissionDirector continuous proximity & bearing triangulation signal monotonicity (Q109:A)
+    MissionDirector md{};
+    // Act 1 node 0 sits at {0, 3.2, -48} (node 1 at {24, 4.0, -12}); at {0, 1.7, -35} node 0 is strictly nearest along -Z
+    md.update(0.016f, {0.0f, 1.7f, 120.0f}, {0.0f, 0.0f, -1.0f}); // Far, facing target
+    const float farSignal = md.scannerRenderState().triangulationSignal01;
+    md.update(0.016f, {0.0f, 1.7f, -35.0f}, {0.0f, 0.0f, 1.0f});  // Near node 0, facing AWAY (+Z)
+    const float nearAwaySignal = md.scannerRenderState().triangulationSignal01;
+    md.update(0.016f, {0.0f, 1.7f, -35.0f}, {0.0f, 0.0f, -1.0f}); // Near node 0, facing directly AT (-Z)
+    const float nearFacingSignal = md.scannerRenderState().triangulationSignal01;
+
+    RYK_CHECK(farSignal > 0.0f && farSignal < nearAwaySignal);
+    RYK_CHECK(nearFacingSignal > nearAwaySignal);
+    RYK_CHECK(nearFacingSignal <= 1.0f && md.scannerRenderState().targetBearingCos > 0.99f);
+    const std::string hudObj = md.objectiveSummary({0.0f, 1.7f, -35.0f});
+    RYK_CHECK(hudObj.find("SIG=") != std::string::npos);
+}
+
+void testPhase12AudioImpulseBoundarySanitizationAndMix() {
+    using namespace ryokuen::audio;
+
+    static_assert(std::is_trivially_copyable_v<SpatialAudioParams>,
+                  "SpatialAudioParams must remain lock-free trivially copyable POD in Phase 12");
+
+    // 1. Vehicle collision thud & wet-asphalt footstep splash each raise target acoustic band
+    SpatialAudioEngine baseEng{};
+    SpatialAudioParams baseP{};
+    baseP.rainWetness = 0.0f;
+    baseP.inVehicle = false;
+    baseEng.updateListenerParams(baseP);
+    std::vector<float> baseBuf(512U * 2U, 0.0f);
+    baseEng.renderStereoFrames(baseBuf);
+    const auto baseSnap = baseEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine impEng{};
+    SpatialAudioParams impP = baseP;
+    impP.impactEventId = 1U;
+    impP.impactIntensity = 0.85f;
+    impEng.updateListenerParams(impP);
+    std::vector<float> impBuf(512U * 2U, 0.0f);
+    impEng.renderStereoFrames(impBuf);
+    const auto impSnap = impEng.latestReactiveSnapshot();
+    RYK_CHECK(impSnap.lowFreqRumbleEnergy > baseSnap.lowFreqRumbleEnergy + 0.05f);
+
+    SpatialAudioEngine footEng{};
+    SpatialAudioParams footP = baseP;
+    footP.rainWetness = 0.85f;
+    footP.footstepEventId = 1U;
+    footP.footstepIntensity = 1.0f;
+    footP.footstepPan = 0.18f;
+    footEng.updateListenerParams(footP);
+    std::vector<float> footBuf(512U * 2U, 0.0f);
+    footEng.renderStereoFrames(footBuf);
+    const auto footSnap = footEng.latestReactiveSnapshot();
+
+    SpatialAudioEngine rainOnlyEng{};
+    SpatialAudioParams rainOnlyP = baseP;
+    rainOnlyP.rainWetness = 0.85f;
+    rainOnlyEng.updateListenerParams(rainOnlyP);
+    std::vector<float> rainOnlyBuf(512U * 2U, 0.0f);
+    rainOnlyEng.renderStereoFrames(rainOnlyBuf);
+    const auto rainOnlySnap = rainOnlyEng.latestReactiveSnapshot();
+    RYK_CHECK(footSnap.rainImpactEnergy > rainOnlySnap.rainImpactEnergy);
+
+    // 2. Adversarial NaN/Inf/out-of-range Phase 12 impulse boundary sanitization (Q110:A)
+    SpatialAudioEngine advEng{};
+    SpatialAudioParams advP{};
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    advP.thunderEventId = 1U;
+    advP.thunderGain = inf;
+    advP.thunderPan = qnan;
+    advP.impactEventId = 2U;
+    advP.impactIntensity = -inf;
+    advP.footstepEventId = 3U;
+    advP.footstepIntensity = 9999.0f;
+    advP.footstepPan = inf;
+    advEng.updateListenerParams(advP);
+    std::vector<float> advBuf(512U * 2U, 0.0f);
+    advEng.renderStereoFrames(advBuf);
+    bool allClean = true;
+    for (float s : advBuf) {
+        if (!std::isfinite(s) || std::fabs(s) > 1.0f) {
+            allClean = false;
+            break;
+        }
+    }
+    RYK_CHECK(allClean);
+}
+
 } // namespace
 
 int main() {
@@ -2219,7 +2555,11 @@ int main() {
     testPhase11InstanceAwareRtReflectionsAndSkyVisGate();
     testPhase11MultiEmitterDopplerAndWetTireAudioDsp();
     testPhase11AAudioExclusiveFallbackPolicy();
+    testPhase12DynamicSsrStepBudgetAndTriangularOledDither();
+    testPhase12StormLightningAndDelayedThunderAcoustics();
+    testPhase12VehicleCollisionFootstepsAndTriangulation();
+    testPhase12AudioImpulseBoundarySanitizationAndMix();
 
-    std::printf("[Ryokuen Phase 11 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 12 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

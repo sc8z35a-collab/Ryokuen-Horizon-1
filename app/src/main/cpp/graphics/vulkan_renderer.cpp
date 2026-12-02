@@ -32,7 +32,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
                                      const world::WorldStreamer& worldStreamer,
                                      const gameplay::ScannerRenderState& scannerState,
                                      core::FrameTelemetry& telemetry,
-                                     uint64_t usedRamBytes) {
+                                     uint64_t usedRamBytes,
+                                     float lightningFlashIntensity) {
     if (!initialized_ || deviceLost_) return false;
     // Android 17 App Bubbles / PiP minimized surface guard: skip frame cleanly without erroring (Q82:A)
     if (surfaceMinimized_ || swapchain_ == VK_NULL_HANDLE ||
@@ -207,10 +208,15 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
 
     auto* compBase = static_cast<uint8_t*>(computeParamsUbos_[currentFrame_].mapped);
 
+    const float safeLightningFlash = (std::isfinite(lightningFlashIntensity) &&
+                                      thermalState.tier != core::ThermalTier::Severe)
+                                         ? std::clamp(lightningFlashIntensity, 0.0f, 1.0f)
+                                         : 0.0f;
     SkyLutUniformsGpu skyU{};
     skyU.sunDirTurbidity[0] = sunDir.x; skyU.sunDirTurbidity[1] = sunDir.y;
     skyU.sunDirTurbidity[2] = sunDir.z; skyU.sunDirTurbidity[3] = 2.2f + rainWetness * 2.5f;
-    skyU.weatherParams[0] = rainWetness; skyU.weatherParams[1] = fogDensity; skyU.weatherParams[2] = elapsedSeconds;
+    skyU.weatherParams[0] = rainWetness; skyU.weatherParams[1] = fogDensity;
+    skyU.weatherParams[2] = elapsedSeconds; skyU.weatherParams[3] = safeLightningFlash;
     skyU.lutSize[0] = skyLutTex_.extent.width; skyU.lutSize[1] = skyLutTex_.extent.height;
     std::memcpy(compBase + 1U * kComputeSlotStride, &skyU, sizeof(skyU));
 
@@ -282,6 +288,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ssrU.hizParams[1] = static_cast<float>(halfW);
     ssrU.hizParams[2] = static_cast<float>(halfH);
     ssrU.hizParams[3] = 48.0f;
+    ssrU.stepParams[0] = std::clamp(rgSchedule.ssrMaxSteps, kMinHiZSsrSteps, kMaxHiZSsrSteps);
     std::memcpy(compBase + 4U * kComputeSlotStride, &ssrU, sizeof(ssrU));
 
     Sgsr2UniformsGpu sgsrU{};
@@ -433,8 +440,9 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ++drawCalls;
     }
 
-    // Always populate Sky LUT on frame 0 (or every 2nd frame) so deferred_lighting & RT always sample valid layout (Q71:A)
-    if (totalFrameCounter_ == 0U || (rgSchedule.enableSkyLut && (totalFrameCounter_ % 2U) == 0U)) {
+    // Always populate Sky LUT on frame 0, every 2nd frame, or immediately on storm lightning flash frames (Q71:A, Q108:A)
+    const bool forceLightningSkyUpdate = (safeLightningFlash > 0.01f);
+    if (totalFrameCounter_ == 0U || (rgSchedule.enableSkyLut && ((totalFrameCounter_ % 2U) == 0U || forceLightningSkyUpdate))) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SkyViewLut", 0.3f, 0.6f, 0.95f);
         const VkAccessFlags prevReadAccess = (skyLutTex_.currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
             ? 0U : VK_ACCESS_SHADER_READ_BIT;

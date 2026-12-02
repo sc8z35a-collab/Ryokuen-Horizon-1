@@ -374,6 +374,40 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
     const float engineFreqHz = rawP.inVehicle ? std::clamp(engineRpm / 60.0f * 2.0f, 28.0f, 260.0f) : 0.0f;
     const float beaconFreqHz = 110.0f * doppler;
 
+    // 5. Lock-free one-shot acoustic impulse triggers with strict finite/range boundary guards (Q108:A, Q109:A, Q110:A)
+    if (rawP.thunderEventId != lastThunderEventId_) {
+        lastThunderEventId_ = rawP.thunderEventId;
+        const float tGain = sanitizeFinite(rawP.thunderGain, 0.0f, 1.0f, 0.0f);
+        if (tGain > 0.01f) {
+            thunderEnv_ = std::max(thunderEnv_, tGain);
+            thunderPan_ = sanitizeFinite(rawP.thunderPan, -1.0f, 1.0f, 0.0f);
+        }
+    }
+    if (rawP.impactEventId != lastImpactEventId_) {
+        lastImpactEventId_ = rawP.impactEventId;
+        const float impGain = sanitizeFinite(rawP.impactIntensity, 0.0f, 1.0f, 0.0f);
+        if (impGain > 0.01f) {
+            impactEnv_ = std::max(impactEnv_, impGain);
+            impactPhase_ = 0.0f;
+        }
+    }
+    if (rawP.footstepEventId != lastFootstepEventId_) {
+        lastFootstepEventId_ = rawP.footstepEventId;
+        const float stepGain = sanitizeFinite(rawP.footstepIntensity, 0.0f, 1.0f, 0.0f);
+        if (stepGain > 0.01f) {
+            footstepEnv_ = std::max(footstepEnv_, stepGain);
+            footstepPan_ = sanitizeFinite(rawP.footstepPan, -1.0f, 1.0f, 0.0f);
+        }
+    }
+
+    const float thunderPanL = std::sqrt(0.5f * (1.0f - thunderPan_));
+    const float thunderPanR = std::sqrt(0.5f * (1.0f + thunderPan_));
+    const float footPanL = std::sqrt(0.5f * (1.0f - footstepPan_));
+    const float footPanR = std::sqrt(0.5f * (1.0f + footstepPan_));
+    const float thunderDecay = std::exp(-invSr * 1.45f);  // ~2.2s atmospheric rolling decay
+    const float impactDecay = std::exp(-invSr * 14.0f);   // ~180ms chassis thud decay
+    const float footstepDecay = std::exp(-invSr * 36.0f); // ~65ms crisp heel + wet splash
+
     float accumRain = 0.0f;
     float accumRumble = 0.0f;
     float accumEngine = 0.0f;
@@ -413,6 +447,59 @@ void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noe
             sampleL += carL;
             sampleR += carR;
             accumRumble += (std::fabs(carL) + std::fabs(carR)) * 0.5f;
+        }
+
+        // Delayed storm thunder sub-bass rolling crackle (Q108:A)
+        if (thunderEnv_ > 1e-4f) {
+            thunderLpL_ += (wnL - thunderLpL_) * 0.022f;
+            thunderLpR_ += (wnR - thunderLpR_) * 0.022f;
+            thunderSubPhase_ = std::fmod(thunderSubPhase_ + (38.0f + 16.0f * thunderEnv_) * invSr, 1.0f);
+            const float sub = std::sin(thunderSubPhase_ * 2.0f * math::kPi) * 0.32f;
+            const float tL = (thunderLpL_ * 1.45f + sub) * thunderEnv_ * 0.42f * thunderPanL;
+            const float tR = (thunderLpR_ * 1.45f + sub) * thunderEnv_ * 0.42f * thunderPanR;
+            sampleL += tL;
+            sampleR += tR;
+            accumRumble += (std::fabs(tL) + std::fabs(tR)) * 0.85f;
+            thunderEnv_ *= thunderDecay;
+            if (thunderEnv_ < 1e-4f) {
+                thunderEnv_ = 0.0f;
+            }
+        }
+
+        // Vehicle collision chassis thud + damped crunch transient (Q109:A)
+        if (impactEnv_ > 1e-4f) {
+            const float thudHz = 44.0f + 78.0f * impactEnv_;
+            impactPhase_ = std::fmod(impactPhase_ + thudHz * invSr, 1.0f);
+            const float bodyThud = std::sin(impactPhase_ * 2.0f * math::kPi) * 0.72f;
+            const float crunchL = wnL * 0.28f * impactEnv_;
+            const float crunchR = wnR * 0.28f * impactEnv_;
+            const float impL = (bodyThud + crunchL) * impactEnv_ * 0.46f;
+            const float impR = (bodyThud + crunchR) * impactEnv_ * 0.46f;
+            sampleL += impL;
+            sampleR += impR;
+            accumRumble += (std::fabs(impL) + std::fabs(impR)) * 0.90f;
+            impactEnv_ *= impactDecay;
+            if (impactEnv_ < 1e-4f) {
+                impactEnv_ = 0.0f;
+            }
+        }
+
+        // First-person wet-asphalt footstep splash & heel tap (Q109:A)
+        if (footstepEnv_ > 1e-4f) {
+            footstepBandL_ += (wnL - footstepBandL_) * 0.34f;
+            footstepBandR_ += (wnR - footstepBandR_) * 0.34f;
+            footstepHighL_ += (footstepBandL_ - footstepHighL_) * 0.09f;
+            footstepHighR_ += (footstepBandR_ - footstepHighR_) * 0.09f;
+            const float splashScale = 0.08f + 0.20f * rainWetness;
+            const float stepL = (footstepBandL_ - footstepHighL_) * footstepEnv_ * splashScale * footPanL;
+            const float stepR = (footstepBandR_ - footstepHighR_) * footstepEnv_ * splashScale * footPanR;
+            sampleL += stepL;
+            sampleR += stepR;
+            accumRain += (std::fabs(stepL) + std::fabs(stepR)) * 0.80f;
+            footstepEnv_ *= footstepDecay;
+            if (footstepEnv_ < 1e-4f) {
+                footstepEnv_ = 0.0f;
+            }
         }
 
         // Procedural multi-harmonic vehicle engine + wet-asphalt tire hydroplaning + ABS/drift screech

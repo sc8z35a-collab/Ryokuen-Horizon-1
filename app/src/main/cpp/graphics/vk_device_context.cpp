@@ -208,7 +208,7 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     if (!createSwapchainResources()) return false;
 
     initialized_ = true;
-    RYK_CTX_LOGI("Phase 11 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
+    RYK_CTX_LOGI("Phase 12 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
                  compiledGraph_.executionOrder.size(),
                  static_cast<unsigned long long>(aliasedMemoryPool_.allocatedBytes() / 1024ULL),
                  static_cast<unsigned long long>(physicalAliasPlan_.unaliasedBytes / 1024ULL),
@@ -757,7 +757,7 @@ void VulkanTbdrRenderer::destroyBufferResource(GpuBufferResource& buf) {
 bool VulkanTbdrRenderer::loadOrCreatePipelineCache() {
     std::vector<char> initialData;
     if (!cacheDir_.empty()) {
-        const std::string path = cacheDir_ + "/ryokuen_pso_v11.cache";
+        const std::string path = cacheDir_ + "/ryokuen_pso_v12.cache";
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (ifs.is_open()) {
             const auto sz = ifs.tellg();
@@ -782,8 +782,8 @@ void VulkanTbdrRenderer::savePipelineCache() const {
         dataSize == 0U || dataSize > kMaxPsoCacheBytes) return;
     std::vector<char> bytes(dataSize);
     if (vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, bytes.data()) != VK_SUCCESS) return;
-    const std::string tmpPath = cacheDir_ + "/ryokuen_pso_v11.cache.tmp";
-    const std::string finalPath = cacheDir_ + "/ryokuen_pso_v11.cache";
+    const std::string tmpPath = cacheDir_ + "/ryokuen_pso_v12.cache.tmp";
+    const std::string finalPath = cacheDir_ + "/ryokuen_pso_v12.cache";
     std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
     if (ofs.is_open()) {
         ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));

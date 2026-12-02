@@ -214,10 +214,21 @@ void main() {
     highp float effectiveExposure = mix(uPost.exposureScale, gpuExposure, clamp(uPost.fogRangeParams.w, 0.0, 1.0));
     mediump vec3 exposed = clamp(combined * effectiveExposure, vec3(0.0), vec3(4096.0));
 
+    // Bit-depth-aware Triangular-PDF OLED dithering (8-bit sRGB: +/-1/255, 10-bit ST.2084 PQ: +/-1/1023, Q107:A)
+    highp float framePhase = float((uPost.hdrOutputMode >> 8u) & 0xFFFFu);
+    highp float phaseShift = fract(framePhase * 0.61803398875) * 64.0;
+    highp vec2 ditherCoord0 = gl_FragCoord.xy + vec2(phaseShift, phaseShift * 0.73);
+    highp vec2 ditherCoord1 = gl_FragCoord.xy + vec2(phaseShift * 0.73 + 17.0, phaseShift + 31.0);
+    highp float ign0 = fract(52.9829189 * fract(dot(ditherCoord0, vec2(0.06711056, 0.00583715))));
+    highp float ign1 = fract(52.9829189 * fract(dot(ditherCoord1, vec2(0.06711056, 0.00583715))));
+    highp float triDither = ign0 - ign1; // Symmetric Triangular PDF in [-1, +1] with zero mean bias
+
     if ((uPost.hdrOutputMode & 1u) == 1u) {
         vec3 mapped = vec3(agxToneMap(exposed * 0.55)) * max(uPost.maxNits, 1000.0);
-        outColor = vec4(linearToPQ(mapped), 1.0);
+        vec3 pqOut = clamp(linearToPQ(mapped) + vec3(triDither * (1.0 / 1023.0)), vec3(0.0), vec3(1.0));
+        outColor = vec4(pqOut, 1.0);
     } else {
-        outColor = vec4(agxToneMap(exposed), 1.0);
+        vec3 sdrOut = clamp(vec3(agxToneMap(exposed)) + vec3(triDither * (1.0 / 255.0)), vec3(0.0), vec3(1.0));
+        outColor = vec4(sdrOut, 1.0);
     }
 }

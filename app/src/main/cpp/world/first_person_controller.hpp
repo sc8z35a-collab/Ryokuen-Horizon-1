@@ -46,6 +46,9 @@ public:
     [[nodiscard]] float pitch() const noexcept { return pitch_; }
     [[nodiscard]] bool inVehicle() const noexcept { return inVehicle_; }
     [[nodiscard]] const WeatherCycleState& weather() const noexcept { return weather_; }
+    [[nodiscard]] bool footstepTriggered() const noexcept { return footstepTriggered_; }
+    [[nodiscard]] float footstepIntensity() const noexcept { return footstepIntensity_; }
+    [[nodiscard]] bool footstepRightFoot() const noexcept { return footstepRightFoot_; }
 
     void restoreState(const math::Vec3& footPos, float yawRad, float pitchRad,
                       float timeOfDay, float rainWetness) noexcept;
@@ -64,6 +67,9 @@ private:
     float pitch_{-0.04f};
     float eyeHeight_{1.72f};
     float walkBobPhase_{0.0f};
+    bool footstepTriggered_{false};
+    float footstepIntensity_{0.0f};
+    bool footstepRightFoot_{false};
     bool inVehicle_{false};
     bool prevToggleVehicle_{false};
     bool prevCycleWeather_{false};

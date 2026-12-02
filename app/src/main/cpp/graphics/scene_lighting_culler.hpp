@@ -262,6 +262,9 @@ struct FroxelReprojectionResult {
 // Phase 11 (Q102:A, Q105:A): Hierarchical 5-Mip Reverse-Z Hi-Z SSR Traversal & TDR Step-Cap Host Mirror
 using HiZClosestDepthFn = float (*)(math::Vec2 drsHalfUv, uint32_t mip, const void* userCtx) noexcept;
 
+inline constexpr uint32_t kMaxHiZSsrSteps = 32U;
+inline constexpr uint32_t kMinHiZSsrSteps = 4U;
+
 struct HiZSsrTraversalInput {
     math::Vec3 rayStartUvZ{0.5f, 0.5f, 0.5f}; // xy=logicalUv [0..1], z=Reverse-Z (0..1]
     math::Vec3 rayEndUvZ{0.8f, 0.5f, 0.2f};
@@ -274,6 +277,7 @@ struct HiZSsrTraversalInput {
     float initialJitter{0.5f};
     HiZClosestDepthFn sampleClosestReverseZ{nullptr};
     const void* sampleCtx{nullptr};
+    uint32_t maxSteps{kMaxHiZSsrSteps}; // Dynamic budget from RenderGraphSchedule::ssrMaxSteps, clamped [4..32] (Q107:A)
 };
 
 struct HiZSsrTraversalResult {
@@ -284,8 +288,6 @@ struct HiZSsrTraversalResult {
     uint32_t maxMipReached{0U};
     bool clampedToDrsBounds{true};
 };
-
-inline constexpr uint32_t kMaxHiZSsrSteps = 32U;
 
 [[nodiscard]] HiZSsrTraversalResult evaluateHiZSsrTraversalHost(
     const HiZSsrTraversalInput& input) noexcept;
@@ -317,5 +319,54 @@ struct RtInstanceSurfelPolicy {
                                                        const math::Vec3& N,
                                                        float roughness,
                                                        math::Vec2 xi) noexcept;
+
+// Phase 12 (Q107:A): Bit-depth-aware Triangular-PDF OLED dithering host mirror of shaders/post_agx_hdr.frag
+// Returns symmetric Triangular-PDF offset strictly within [-1/255, +1/255] (8-bit sRGB) or [-1/1023, +1/1023] (10-bit PQ).
+[[nodiscard]] float computeTriangularOledDitherHost(float pixelX,
+                                                    float pixelY,
+                                                    uint32_t framePhase,
+                                                    bool hdr10Pq) noexcept;
+
+// Phase 12 (Q108:A): Deterministic Storm Lightning & Physically Delayed (d / 343 m/s) Thunder Scheduler
+struct StormLightningState {
+    float flashIntensity{0.0f};        // [0..1] fed to SkyLutUniformsGpu::weatherParams[3]
+    float thunderTriggerGain{0.0f};    // [0..1] one-shot impulse when acoustic wave arrives (t >= d / 343 m/s)
+    float thunderAzimuthRad{0.0f};     // world azimuth [-pi..pi]
+    float thunderDistanceMeters{0.0f}; // [350..1400] m
+    bool strikePendingThunder{false};
+    uint32_t totalStrikes{0U};
+};
+
+class StormLightningScheduler {
+public:
+    static constexpr float kRainTriggerThreshold = 0.72f;
+    static constexpr float kSpeedOfSoundMps = 343.0f; // 20 C air acoustic propagation (~2.92 s/km)
+
+    StormLightningScheduler() noexcept = default;
+    explicit StormLightningScheduler(uint32_t seed) noexcept : rngState_(seed != 0U ? seed : 0x51A7F00DU) {}
+
+    void reset(uint32_t seed = 0x51A7F00DU) noexcept;
+
+    [[nodiscard]] StormLightningState update(float dtSeconds,
+                                             float rainWetness,
+                                             core::ThermalTier tier) noexcept;
+
+    [[nodiscard]] float currentFlashIntensity() const noexcept { return flashIntensity_; }
+    [[nodiscard]] bool hasPendingThunder() const noexcept { return pendingThunder_; }
+    [[nodiscard]] float pendingThunderDelaySeconds() const noexcept { return pendingThunderDelaySec_; }
+    [[nodiscard]] uint32_t totalStrikes() const noexcept { return totalStrikes_; }
+
+private:
+    float nextUnitFloat() noexcept;
+
+    uint32_t rngState_{0x51A7F00DU};
+    float nextStrikeCooldownSec_{5.5f};
+    float flashIntensity_{0.0f};
+    bool pendingThunder_{false};
+    float pendingThunderDelaySec_{0.0f};
+    float pendingThunderDistMeters_{0.0f};
+    float pendingThunderAzimuthRad_{0.0f};
+    uint32_t totalStrikes_{0U};
+};
 
 } // namespace ryokuen::graphics

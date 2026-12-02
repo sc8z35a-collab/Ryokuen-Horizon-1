@@ -35,10 +35,10 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 11).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 12).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
- * - Hierarchical 5-Mip Hi-Z SSR + Instance-Aware GGX RT & Sky-Vis Bounce + Multi-Emitter Traffic Doppler / AAudio Exclusive Fallback.
- * - Android 16 BasicEnvelopeBuilder haptics + Android 17 PQC ML-DSA-65 Save Vault,
+ * - Dynamic SSR Step Budget + Triangular-PDF OLED Dithering + Night Lunar/Starfield/Storm Lightning & Delayed Thunder + Vehicle Collision/Footstep/Triangulation Telemetry + AES-GCM Authenticated .gen Save Counter.
+ * - Android 16 BasicEnvelopeBuilder velocity-scaled haptics + Android 17 PQC ML-DSA-65 Save Vault,
  *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
  *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
  * - Android Game State API (GameManager.setGameState) synchronized with 3x3 arena streaming state.
@@ -229,7 +229,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 11 HiZ-SSR+GGX-RT+DopplerAudio Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 12 DynSSR+OledDither+Storm+AuthGen Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -519,13 +519,16 @@ public final class MainActivity extends Activity
 
             int frameFlags = nativeRenderFrame(engineHandle);
             long nowMs = System.currentTimeMillis();
+            int quantizedImpact = (frameFlags >>> 8) & 0xF;
+            float impactStrength = (quantizedImpact > 0) ? clamp(quantizedImpact / 15.0f, 0.15f, 1.0f) : 0.45f;
+            boolean heavyCollision = (quantizedImpact >= 9);
             if ((frameFlags & 4) != 0) {
                 hapticsEngine.playImpactThud(0.75f);
             } else if ((frameFlags & 1) != 0) {
                 hapticsEngine.playGearShiftPulse();
-            } else if ((frameFlags & 2) != 0 && (nowMs - lastDriftHapticMs) > 220L) {
+            } else if ((frameFlags & 2) != 0 && (heavyCollision || (nowMs - lastDriftHapticMs) > 220L)) {
                 lastDriftHapticMs = nowMs;
-                hapticsEngine.playImpactThud(0.45f);
+                hapticsEngine.playImpactThud(impactStrength);
             }
 
             // Couple Android Game State API isLoading with live 3x3 arena DMA streaming (Q69:A)

@@ -147,7 +147,8 @@ public:
                      const world::WorldStreamer& worldStreamer,
                      const gameplay::ScannerRenderState& scannerState,
                      core::FrameTelemetry& telemetry,
-                     uint64_t usedRamBytes);
+                     uint64_t usedRamBytes,
+                     float lightningFlashIntensity = 0.0f);
 
     [[nodiscard]] bool isInitialized() const noexcept { return initialized_; }
     [[nodiscard]] bool isDeviceLost() const noexcept { return deviceLost_; }

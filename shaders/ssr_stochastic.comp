@@ -13,6 +13,7 @@ layout(set = 0, binding = 0) uniform SsrParams {
     vec4 drsFullUvBounds;  // xy=fullUvScale, zw=fullUvMax (Q84:A)
     vec4 drsHalfUvBounds;  // xy=halfUvScale, zw=halfUvMax (Q84:A)
     vec4 hizParams;        // x=maxHiZMip, y=halfAllocW, z=halfAllocH, w=maxTraceDist (Q102:A)
+    uvec4 stepParams;      // x=dynamicMaxSteps [4..32] from RenderGraphSchedule::ssrMaxSteps (Q107:A)
 } uSsr;
 
 layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
@@ -173,8 +174,9 @@ void main() {
     highp float hitT = 1.0;
     highp float thickness = max(uSsr.resRoughness.w, 0.015);
 
-    // Hierarchical Reverse-Z Hi-Z cell-skipping traversal strictly bounded by kMaxHiZSteps (Q102:A, Q105:A)
-    for (int step = 0; step < kMaxHiZSteps; ++step) {
+    // Hierarchical Reverse-Z Hi-Z cell-skipping traversal bounded dynamically by RenderGraphSchedule::ssrMaxSteps <= kMaxHiZSteps (Q102:A, Q107:A)
+    int dynamicMaxSteps = clamp(int(uSsr.stepParams.x), 4, kMaxHiZSteps);
+    for (int step = 0; step < dynamicMaxSteps; ++step) {
         if (t >= 1.0) {
             break;
         }

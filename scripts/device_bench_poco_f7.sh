@@ -123,7 +123,7 @@ MEM_FILE="${OUT_DIR}/meminfo.txt"
 THERMAL_FILE="${OUT_DIR}/thermalservice.txt"
 EXIT_FILE="${OUT_DIR}/exit_info.txt"
 
-adb logcat -d -s RyokuenVk RyokuenVkPass vulkan Validation:* > "${LOG_FILE}" || true
+adb logcat -d -s RyokuenVk RyokuenVkCtx RyokuenVkPass RyokuenBridge vulkan Validation:* > "${LOG_FILE}" || true
 adb shell dumpsys gfxinfo "${PKG}" framestats > "${GFX_FILE}" || true
 adb shell dumpsys meminfo "${PKG}" > "${MEM_FILE}" || true
 adb shell dumpsys thermalservice > "${THERMAL_FILE}" || true
@@ -159,6 +159,7 @@ exit_txt = read_text(exit_path)
 
 val_errors = len(re.findall(r"VUID-|Validation Error", log_txt))
 val_warnings = len(re.findall(r"Validation Warning", log_txt))
+integrity_errors = len(re.findall(r"Startup integrity failure|SHA-256 integrity mismatch|Rejected unsafe relative asset path", log_txt))
 mem_limiter_kills = len(re.findall(r"MemoryLimiter", exit_txt))
 
 def extract_ms(pattern, text):
@@ -184,6 +185,8 @@ thermal_status = int(thermal_m.group(1)) if thermal_m else None
 failures = []
 if val_errors > 0:
     failures.append(f"vulkanValidationErrors={val_errors} > 0")
+if integrity_errors > 0:
+    failures.append(f"assetIntegrityErrors={integrity_errors} > 0")
 if mem_limiter_kills > 0:
     failures.append(f"memoryLimiterExits={mem_limiter_kills} > 0")
 if p95 is not None and p95 > p95_budget_ms:
@@ -198,6 +201,7 @@ report = {
     "soakSeconds": int(soak_sec),
     "vulkanValidationErrors": val_errors,
     "vulkanValidationWarnings": val_warnings,
+    "assetIntegrityErrors": integrity_errors,
     "memoryLimiterExits": mem_limiter_kills,
     "gfxinfoFrameTimeMs": {
         "p50": p50,
@@ -219,7 +223,7 @@ report = {
         "passed": len(failures) == 0,
         "failures": failures,
     },
-    "passed": (val_errors == 0 and mem_limiter_kills == 0 and (not enforce_budget or len(failures) == 0)),
+    "passed": (val_errors == 0 and integrity_errors == 0 and mem_limiter_kills == 0 and (not enforce_budget or len(failures) == 0)),
 }
 
 with open(report_path, "w", encoding="utf-8") as f:

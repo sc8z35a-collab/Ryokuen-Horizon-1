@@ -72,6 +72,75 @@ echo " [4/5] Direct Android Debug & Stripped Release APK Gate"
 echo "============================================================"
 ./scripts/build_apk_direct.sh
 
+# Live JVM AES-256-GCM cryptographic self-test of KeystoreSaveVault RGEN v1 .gen counter & legacy migration (Q110:A)
+if command -v java >/dev/null 2>&1; then
+    RGEN_TEST_DIR="${ROOT_DIR}/build/direct-apk/rgen-test"
+    mkdir -p "${RGEN_TEST_DIR}"
+    cat > "${RGEN_TEST_DIR}/RgenCodecSelfTest.java" <<'JAVA'
+import com.ryokuen.horizon.security.KeystoreSaveVault;
+import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+
+public final class RgenCodecSelfTest {
+    public static void main(String[] args) throws Exception {
+        KeyGenerator kg = KeyGenerator.getInstance("AES");
+        kg.init(256);
+        SecretKey key = kg.generateKey();
+
+        // 1. Authenticated RGEN v1 round-trip
+        byte[] blob = KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 42L, key);
+        if (blob.length != 44) {
+            throw new AssertionError("Expected 44-byte RGEN blob, got " + blob.length);
+        }
+        long decoded = KeystoreSaveVault.decodeAuthenticatedGenerationBlob("autosave", blob, key);
+        if (decoded != 42L) {
+            throw new AssertionError("Round-trip mismatch: " + decoded);
+        }
+
+        // 2. Single-bit ciphertext tamper must fail closed
+        byte[] tampered = blob.clone();
+        tampered[25] ^= 0x01;
+        try {
+            KeystoreSaveVault.decodeAuthenticatedGenerationBlob("autosave", tampered, key);
+            throw new AssertionError("Tampered RGEN blob was not rejected!");
+        } catch (GeneralSecurityException expected) {
+            // Expected fail-closed rejection
+        }
+
+        // 3. Cross-slot AAD replay must fail closed
+        try {
+            KeystoreSaveVault.decodeAuthenticatedGenerationBlob("slot2", blob, key);
+            throw new AssertionError("Cross-slot RGEN replay was not rejected!");
+        } catch (GeneralSecurityException expected) {
+            // Expected fail-closed rejection
+        }
+
+        // 4. Legacy 8-byte .gen backward-compatible migration decode
+        ByteBuffer legacy = ByteBuffer.allocate(8);
+        legacy.putLong(19L);
+        long legacyDecoded = KeystoreSaveVault.decodeAuthenticatedGenerationBlob("autosave", legacy.array(), key);
+        if (legacyDecoded != 19L) {
+            throw new AssertionError("Legacy 8-byte .gen decode mismatch: " + legacyDecoded);
+        }
+
+        // 5. Truncated / malformed length must fail closed
+        try {
+            KeystoreSaveVault.decodeAuthenticatedGenerationBlob("autosave", new byte[16], key);
+            throw new AssertionError("Malformed length .gen was not rejected!");
+        } catch (GeneralSecurityException expected) {
+            // Expected fail-closed rejection
+        }
+        System.out.println("[SaveVault RGEN Gate] AES-256-GCM .gen round-trip, tamper, cross-slot AAD & legacy migration PASSED.");
+    }
+}
+JAVA
+    PLATFORM_JAR="${ANDROID_HOME:-/opt/android-sdk}/platforms/android-36/android.jar"
+    javac --release 17 -cp "${ROOT_DIR}/build/direct-apk/classes:${PLATFORM_JAR}" -d "${RGEN_TEST_DIR}" "${RGEN_TEST_DIR}/RgenCodecSelfTest.java"
+    java -cp "${RGEN_TEST_DIR}:${ROOT_DIR}/build/direct-apk/classes:${PLATFORM_JAR}" RgenCodecSelfTest
+fi
+
 echo "============================================================"
 echo " [5/5] 16 KB ELF Page-Size & GNU_RELRO Verification Gate"
 echo "============================================================"
@@ -119,5 +188,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 11 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 12 QUALITY GATES PASSED"
 echo "============================================================"
