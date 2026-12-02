@@ -35,7 +35,9 @@ struct alignas(16) FroxelUniformsGpu {
     float sunDirDensity[4];
     float weatherParams[4];
     uint32_t gridDimsLights[4];
+    uint32_t shadowFlags[4]; // x=enableCsmGodRays(0/1), y=frameIndex, z/w=reserved (Q78:A)
 };
+static_assert(sizeof(FroxelUniformsGpu) <= 256U, "FroxelUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) SsrUniformsGpu {
     float viewProj[16];
@@ -103,6 +105,44 @@ struct HistPushGpu {
     float minLogLum;
     float invLogLumRange;
 };
+
+// Closed-loop GPU auto-exposure reduction push constants (Q79:A, 48B <= 128B)
+struct ExposureReducePushGpu {
+    float minLogLum;
+    float logLumRange;
+    float dtSeconds;
+    float adaptUpSpeed;
+    float adaptDownSpeed;
+    float lowPercentile;
+    float highPercentile;
+    float keyValue;
+    float minExposure;
+    float maxExposure;
+    float cpuFallbackExposure;
+    uint32_t enableGpuAdaptation;
+};
+static_assert(sizeof(ExposureReducePushGpu) == 48U, "ExposureReducePushGpu must match auto_exposure_reduce.comp");
+
+struct alignas(16) ExposureStateGpu {
+    float adaptedExposure;
+    float avgLuminance;
+    float targetExposure;
+    float pad0;
+};
+static_assert(sizeof(ExposureStateGpu) == 16U, "ExposureStateGpu must match std430 layout");
+
+// 3x3 depth/normal/roughness-aware Joint-Bilateral reflection denoiser push constants (Q80:A, 32B)
+struct ReflDenoisePushGpu {
+    uint32_t width;
+    uint32_t height;
+    float invWidth;
+    float invHeight;
+    float cameraNear;
+    float depthSigma;
+    float normalPower;
+    float roughnessSigma;
+};
+static_assert(sizeof(ReflDenoisePushGpu) == 32U, "ReflDenoisePushGpu must match reflection_denoise.comp");
 
 struct ClusterBoundsGpu {
     float sphereCenterRadius[4];

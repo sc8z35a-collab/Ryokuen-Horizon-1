@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 7,
+  "version": 8,
   "metadata": {
-    "timestamp": "2026-12-01T19:00:00Z",
+    "timestamp": "2026-12-01T22:55:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.6.0-phase6",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with unified Sky LUT atmosphere/IBL/RT sampling, view-space GTAO normal correction, dynamic 32-light vehicle/urban/district light streaming, end-to-end 6-plane Reverse-Z GPU frustum culling via vkCmdDrawIndexedIndirectCount (with CPU fallback), live 16-bone batched GPU-skinned crowd rendering, 9-slot pre-allocated async Arena BLAS + world-space RT hit-point surfel radiance, VK_KHR_dynamic_rendering_local_read, Android 17 hardware ML-DSA-65 Save Vault v3, APK Signature Scheme v3.2 PQC dual-signer readiness, and APA custom Perfetto real-device benchmark harness."
+      "version": "0.7.0-phase7",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with full 2.25 km^2 5-district traversal & global 4-CSM depth invariance, district-following crowd/traffic AI, vehicle-to-foot handoff, 4-CSM shadowed 3D Froxel volumetric god-rays with exact inverse-exponential depth sync, closed-loop 256-bin GPU auto-exposure eye adaptation, 3x3 Joint-Bilateral reflection denoiser with energy-conserving Fresnel compositing, modularized Vulkan device/pipeline/frame units with VK_QCOM_tile_memory_heap probing, Android 17 App Bubbles resize-guard hardening, NaN/Inf & world-bounds fail-closed Save Vault v3 (ML-DSA-65), APK Signature Scheme v3.2 PQC dual-signer readiness, and APA custom Perfetto real-device benchmark harness."
     }
   },
   "components": [

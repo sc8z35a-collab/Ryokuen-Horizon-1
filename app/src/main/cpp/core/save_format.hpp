@@ -3,6 +3,7 @@
 #include "checked_reader.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -210,7 +211,16 @@ public:
         if (!reader.readPod(storedChecksum)) return false;
         if (storedChecksum != expectedChecksum) return false;
 
-        // Domain sanity & anti-rollback validation (fail-closed)
+        // Domain sanity, finite-float, 2.25 km^2 world bounds & anti-rollback validation (fail-closed, Q82:A)
+        constexpr float kMaxSavedCoordXZ = 735.0f;
+        if (!std::isfinite(parsed.playerX) || !std::isfinite(parsed.playerY) || !std::isfinite(parsed.playerZ) ||
+            !std::isfinite(parsed.playerYaw) || !std::isfinite(parsed.playerPitch) ||
+            !std::isfinite(parsed.timeOfDayHours) || !std::isfinite(parsed.rainWetness)) {
+            return false;
+        }
+        if (std::fabs(parsed.playerX) > kMaxSavedCoordXZ || std::fabs(parsed.playerZ) > kMaxSavedCoordXZ) return false;
+        if (parsed.playerY < -5.0f || parsed.playerY > 120.0f) return false;
+        if (std::fabs(parsed.playerPitch) > 1.57f) return false;
         if (parsed.activeChapter == 0U || parsed.activeChapter > 5U) return false;
         if (!(parsed.timeOfDayHours >= 0.0f && parsed.timeOfDayHours <= 24.0f)) return false;
         if (!(parsed.rainWetness >= 0.0f && parsed.rainWetness <= 1.0f)) return false;

@@ -13,8 +13,8 @@ android {
         // Targeting Android 16-17+ flagship baseline (POCO F7 / HyperOS 3+)
         minSdk = 35
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.6.0-phase6"
+        versionCode = 7
+        versionName = "0.7.0-phase7"
 
         ndk {
             // 64-bit ARMv8 only (16 KB page size & modern Vulkan 1.3 baseline)

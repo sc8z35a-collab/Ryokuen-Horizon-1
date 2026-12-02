@@ -56,4 +56,41 @@ struct FrustumPlanes {
     uint32_t maxLights,
     std::array<world::CityLightGpu, 32>& outLights) noexcept;
 
+// Exact inverse-exponential Froxel slice coordinate mirror of shaders/volumetric_fog.comp & post_agx_hdr.frag (Q78:A)
+[[nodiscard]] float computeFroxelSliceZHost(float reverseZDepth,
+                                            float cameraNear,
+                                            float fogNear,
+                                            float fogMaxDist) noexcept;
+
+// Exact host mirror of shaders/auto_exposure_reduce.comp 256-bin trimmed-percentile eye adaptation (Q79:A)
+[[nodiscard]] ExposureStateGpu evaluateAutoExposureReduceHost(
+    std::span<const uint32_t, 256> histogramBins,
+    float prevAdaptedExposure,
+    const ExposureReducePushGpu& params) noexcept;
+
+// Energy-conserving Fresnel reflection blend mirror of shaders/post_agx_hdr.frag (Q80:A)
+[[nodiscard]] math::Vec3 compositeEnergyConservingReflectionHost(
+    const math::Vec3& sceneHdr,
+    const math::Vec3& reflHdr,
+    float reflConfidence,
+    float roughness,
+    float nDotV,
+    bool isClearCoat,
+    float reflectionBlendScale) noexcept;
+
+// Android 17 App Bubbles / PiP / Rapid-Resize swapchain guard (Q82:A)
+struct SwapchainResizeDecision {
+    bool shouldSkipRendering{false};
+    bool shouldRecreateSwapchain{false};
+    uint32_t clampedWidth{0U};
+    uint32_t clampedHeight{0U};
+};
+
+[[nodiscard]] SwapchainResizeDecision evaluateSwapchainResizeGuard(
+    uint32_t requestedWidth,
+    uint32_t requestedHeight,
+    uint32_t currentWidth,
+    uint32_t currentHeight,
+    uint32_t consecutiveOutOfDateCount) noexcept;
+
 } // namespace ryokuen::graphics

@@ -266,4 +266,150 @@ uint32_t buildDynamicUrbanLightList(
     return outCount;
 }
 
+float computeFroxelSliceZHost(float reverseZDepth,
+                              float cameraNear,
+                              float fogNear,
+                              float fogMaxDist) noexcept {
+    const float camNear = std::max(cameraNear, 0.01f);
+    const float fNear = std::max(fogNear, 0.05f);
+    const float fMax = std::max(fogMaxDist, fNear + 1.0f);
+    const float clampedDepth = std::max(std::isfinite(reverseZDepth) ? reverseZDepth : 1e-5f, 1e-5f);
+    const float linearDist = camNear / clampedDepth;
+    const float clampedDist = std::clamp(linearDist, fNear, fMax);
+    return std::clamp(std::log(clampedDist / fNear) / std::log(fMax / fNear), 0.0f, 1.0f);
+}
+
+ExposureStateGpu evaluateAutoExposureReduceHost(std::span<const uint32_t, 256> histogramBins,
+                                                float prevAdaptedExposure,
+                                                const ExposureReducePushGpu& params) noexcept {
+    ExposureStateGpu out{};
+    const float minExp = std::max(params.minExposure, 0.05f);
+    const float maxExp = std::max(params.maxExposure, minExp);
+    const float fallbackExp = std::clamp(
+        std::isfinite(params.cpuFallbackExposure) ? params.cpuFallbackExposure : 1.0f,
+        minExp, maxExp);
+    const float prevExp = std::clamp(
+        std::isfinite(prevAdaptedExposure) ? prevAdaptedExposure : fallbackExp,
+        minExp, maxExp);
+
+    if (params.enableGpuAdaptation == 0U) {
+        out.adaptedExposure = fallbackExp;
+        out.avgLuminance = params.keyValue / std::max(fallbackExp, 1e-4f);
+        out.targetExposure = fallbackExp;
+        return out;
+    }
+
+    uint64_t totalNonZeroPixels = 0ULL;
+    for (uint32_t i = 1U; i < 256U; ++i) {
+        totalNonZeroPixels += static_cast<uint64_t>(histogramBins[i]);
+    }
+    if (totalNonZeroPixels == 0ULL) {
+        out.adaptedExposure = fallbackExp;
+        out.avgLuminance = params.keyValue / std::max(fallbackExp, 1e-4f);
+        out.targetExposure = fallbackExp;
+        return out;
+    }
+
+    const float lowPct = std::clamp(params.lowPercentile, 0.0f, 0.45f);
+    const float highPct = std::clamp(params.highPercentile, lowPct + 0.05f, 1.0f);
+    const double lowCount = static_cast<double>(totalNonZeroPixels) * static_cast<double>(lowPct);
+    const double highCount = static_cast<double>(totalNonZeroPixels) * static_cast<double>(highPct);
+
+    double accumCount = 0.0;
+    double weightedLogSum = 0.0;
+    double weightedWeight = 0.0;
+    for (uint32_t i = 1U; i < 256U; ++i) {
+        const double c = static_cast<double>(histogramBins[i]);
+        const double binStart = accumCount;
+        const double binEnd = accumCount + c;
+        accumCount = binEnd;
+        const double overlapStart = std::max(binStart, lowCount);
+        const double overlapEnd = std::min(binEnd, highCount);
+        const double keep = std::max(0.0, overlapEnd - overlapStart);
+        if (keep > 0.0) {
+            const double normBin = (static_cast<double>(i) - 0.5) / 254.0;
+            const double logLum = static_cast<double>(params.minLogLum) +
+                                  normBin * static_cast<double>(params.logLumRange);
+            weightedLogSum += keep * logLum;
+            weightedWeight += keep;
+        }
+    }
+
+    const double avgLogLum = (weightedWeight > 0.0) ? (weightedLogSum / weightedWeight) : -2.0;
+    const float avgLum = static_cast<float>(std::exp2(std::clamp(avgLogLum, -10.0, 12.0)));
+    const float targetExp = std::clamp(params.keyValue / std::max(avgLum, 1e-4f), minExp, maxExp);
+    const float dt = std::clamp(std::isfinite(params.dtSeconds) ? params.dtSeconds : 0.016f, 0.0f, 0.25f);
+    // Asymmetric human-eye adaptation: brighter scenes reduce exposure quickly, dark scenes recover slowly
+    const float speed = (targetExp < prevExp)
+                            ? std::max(params.adaptUpSpeed, 0.1f)
+                            : std::max(params.adaptDownSpeed, 0.1f);
+    const float alpha = 1.0f - std::exp(-dt * speed);
+    const float adapted = std::clamp(prevExp + (targetExp - prevExp) * alpha, minExp, maxExp);
+
+    out.adaptedExposure = std::isfinite(adapted) ? adapted : fallbackExp;
+    out.avgLuminance = std::isfinite(avgLum) ? avgLum : 0.18f;
+    out.targetExposure = std::isfinite(targetExp) ? targetExp : fallbackExp;
+    return out;
+}
+
+math::Vec3 compositeEnergyConservingReflectionHost(const math::Vec3& sceneHdr,
+                                                   const math::Vec3& reflHdr,
+                                                   float reflConfidence,
+                                                   float roughness,
+                                                   float nDotV,
+                                                   bool isClearCoat,
+                                                   float reflectionBlendScale) noexcept {
+    const float r = std::clamp(roughness, 0.0f, 1.0f);
+    const float nv = std::clamp(nDotV, 0.05f, 1.0f);
+    const float f0 = isClearCoat ? 0.08f : 0.04f;
+    const float oneMinusNv = 1.0f - nv;
+    const float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
+    const float fresnel = f0 + (std::max(1.0f - r, f0) - f0) * pow5;
+    const float fresnelMix = 0.28f + (1.0f - 0.28f) * fresnel;
+    const float specWeight = std::clamp(
+        std::clamp(reflConfidence, 0.0f, 1.0f) *
+        std::clamp(reflectionBlendScale, 0.0f, 1.0f) *
+        fresnelMix * (1.0f - r * 0.75f),
+        0.0f, 0.85f);
+    const float diffuseAtten = 1.0f - specWeight * 0.55f;
+    return {
+        std::clamp(sceneHdr.x * diffuseAtten + std::clamp(reflHdr.x, 0.0f, 4096.0f) * specWeight, 0.0f, 4096.0f),
+        std::clamp(sceneHdr.y * diffuseAtten + std::clamp(reflHdr.y, 0.0f, 4096.0f) * specWeight, 0.0f, 4096.0f),
+        std::clamp(sceneHdr.z * diffuseAtten + std::clamp(reflHdr.z, 0.0f, 4096.0f) * specWeight, 0.0f, 4096.0f)
+    };
+}
+
+SwapchainResizeDecision evaluateSwapchainResizeGuard(uint32_t requestedWidth,
+                                                     uint32_t requestedHeight,
+                                                     uint32_t currentWidth,
+                                                     uint32_t currentHeight,
+                                                     uint32_t consecutiveOutOfDateCount) noexcept {
+    constexpr uint32_t kMinDrawableExtent = 64U;
+    constexpr uint32_t kMaxDrawableExtent = 8192U;
+    constexpr uint32_t kMaxConsecutiveRetries = 4U;
+
+    SwapchainResizeDecision d{};
+    if (requestedWidth < kMinDrawableExtent || requestedHeight < kMinDrawableExtent) {
+        d.shouldSkipRendering = true;
+        d.shouldRecreateSwapchain = false;
+        d.clampedWidth = 0U;
+        d.clampedHeight = 0U;
+        return d;
+    }
+
+    d.clampedWidth = std::min(requestedWidth, kMaxDrawableExtent);
+    d.clampedHeight = std::min(requestedHeight, kMaxDrawableExtent);
+    if (consecutiveOutOfDateCount >= kMaxConsecutiveRetries) {
+        // Prevent tight OUT_OF_DATE thrashing during continuous Android 17 App Bubble drag resize
+        d.shouldSkipRendering = true;
+        d.shouldRecreateSwapchain = false;
+        return d;
+    }
+
+    d.shouldSkipRendering = false;
+    d.shouldRecreateSwapchain = (d.clampedWidth != currentWidth) || (d.clampedHeight != currentHeight) ||
+                                (consecutiveOutOfDateCount > 0U);
+    return d;
+}
+
 } // namespace ryokuen::graphics

@@ -1,0 +1,118 @@
+#version 460
+
+// Closed-Loop GPU Auto-Exposure Reduction Pass (Phase 7 / Q79:A)
+// Consumes the 256-bin log-luminance histogram from auto_exposure_hist.comp,
+// computes a 5%..95% trimmed percentile average luminance, and temporally adapts
+// EV exposure asymmetrically (fast dark->bright, slow bright->dark) with zero CPU readback.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer HistogramBuffer {
+    uint bins[256];
+};
+
+layout(std430, set = 0, binding = 1) buffer ExposureStateBuffer {
+    float adaptedExposure;
+    float avgLuminance;
+    float targetExposure;
+    float pad0;
+} uState;
+
+layout(push_constant) uniform ExposureReducePush {
+    float minLogLum;
+    float logLumRange;
+    float dtSeconds;
+    float adaptUpSpeed;
+    float adaptDownSpeed;
+    float lowPercentile;
+    float highPercentile;
+    float keyValue;
+    float minExposure;
+    float maxExposure;
+    float cpuFallbackExposure;
+    uint  enableGpuAdaptation;
+} uExp;
+
+shared uint sBins[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    sBins[lid] = bins[lid];
+    barrier();
+
+    if (lid != 0u) {
+        return;
+    }
+
+    float minExp = max(uExp.minExposure, 0.05);
+    float maxExp = max(uExp.maxExposure, minExp);
+    float fallbackExp = clamp(uExp.cpuFallbackExposure, minExp, maxExp);
+    if (isnan(fallbackExp) || isinf(fallbackExp)) {
+        fallbackExp = 1.0;
+    }
+
+    float prevExp = uState.adaptedExposure;
+    if (isnan(prevExp) || isinf(prevExp) || prevExp <= 0.0) {
+        prevExp = fallbackExp;
+    }
+    prevExp = clamp(prevExp, minExp, maxExp);
+
+    if (uExp.enableGpuAdaptation == 0u) {
+        uState.adaptedExposure = fallbackExp;
+        uState.avgLuminance = uExp.keyValue / max(fallbackExp, 1e-4);
+        uState.targetExposure = fallbackExp;
+        return;
+    }
+
+    float totalPixels = 0.0;
+    for (uint i = 1u; i < 256u; ++i) {
+        totalPixels += float(sBins[i]);
+    }
+
+    if (totalPixels < 1.0) {
+        uState.adaptedExposure = fallbackExp;
+        uState.avgLuminance = uExp.keyValue / max(fallbackExp, 1e-4);
+        uState.targetExposure = fallbackExp;
+        return;
+    }
+
+    float lowPct = clamp(uExp.lowPercentile, 0.0, 0.45);
+    float highPct = clamp(uExp.highPercentile, lowPct + 0.05, 1.0);
+    float lowCount = totalPixels * lowPct;
+    float highCount = totalPixels * highPct;
+
+    float accum = 0.0;
+    float weightedLogSum = 0.0;
+    float weightedWeight = 0.0;
+    for (uint i = 1u; i < 256u; ++i) {
+        float c = float(sBins[i]);
+        float binStart = accum;
+        float binEnd = accum + c;
+        accum = binEnd;
+        float overlapStart = max(binStart, lowCount);
+        float overlapEnd = min(binEnd, highCount);
+        float keep = max(0.0, overlapEnd - overlapStart);
+        if (keep > 0.0) {
+            float normBin = (float(i) - 0.5) / 254.0;
+            float logLum = uExp.minLogLum + normBin * uExp.logLumRange;
+            weightedLogSum += keep * logLum;
+            weightedWeight += keep;
+        }
+    }
+
+    float avgLogLum = (weightedWeight > 0.0) ? (weightedLogSum / weightedWeight) : -2.0;
+    float avgLum = exp2(clamp(avgLogLum, -10.0, 12.0));
+    float targetExp = clamp(uExp.keyValue / max(avgLum, 1e-4), minExp, maxExp);
+    float dt = clamp(uExp.dtSeconds, 0.0, 0.25);
+    float speed = (targetExp < prevExp) ? max(uExp.adaptUpSpeed, 0.1) : max(uExp.adaptDownSpeed, 0.1);
+    float alpha = 1.0 - exp(-dt * speed);
+    float adapted = clamp(prevExp + (targetExp - prevExp) * alpha, minExp, maxExp);
+
+    if (isnan(adapted) || isinf(adapted)) {
+        adapted = fallbackExp;
+    }
+
+    uState.adaptedExposure = adapted;
+    uState.avgLuminance = avgLum;
+    uState.targetExposure = targetExp;
+}

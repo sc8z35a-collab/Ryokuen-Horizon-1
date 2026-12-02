@@ -119,5 +119,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 6 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 7 QUALITY GATES PASSED"
 echo "============================================================"

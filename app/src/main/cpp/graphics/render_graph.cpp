@@ -370,9 +370,10 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
     RenderGraphBuilder rg;
 
     // Buffers
-    const auto skinnedVerts = rg.declareBuffer("SkinnedPedestrianVerts", 512ULL * 1024ULL, true);
-    const auto indirectCmds = rg.declareBuffer("GpuCullIndirectCmds", 64ULL * 1024ULL, true);
-    const auto histogramBuf = rg.declareBuffer("AutoExposureHistogram", 256ULL * 4ULL, false, true);
+    const auto skinnedVerts     = rg.declareBuffer("SkinnedPedestrianVerts", 512ULL * 1024ULL, true);
+    const auto indirectCmds     = rg.declareBuffer("GpuCullIndirectCmds", 64ULL * 1024ULL, true);
+    const auto histogramBuf     = rg.declareBuffer("AutoExposureHistogram", 256ULL * 4ULL, false, true);
+    const auto exposureStateBuf = rg.declareBuffer("AutoExposureState", 64ULL, false, true);
 
     // Shadow & G-Buffer + Motion Vectors
     const auto csmDepthArr  = rg.declareImage("CsmShadowArray4x1024", 1024U, 1024U, 4U, 4U, true, false, true);
@@ -390,6 +391,7 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
     const auto froxelFogTex = rg.declareImage("FroxelFog_160x90x32", 160U, 90U, 32U, 8U, false, false, true);
     const auto ssrOutTex    = rg.declareImage("Ssr_HalfRes_RGBA16F", halfW, halfH, 1U, 8U, false, true);
     const auto rtReflOutTex = rg.declareImage("RtReflection_HalfRes", halfW, halfH, 1U, 8U, false, true);
+    const auto denoisedRefl = rg.declareImage("ReflDenoised_HalfRes", halfW, halfH, 1U, 8U, false, true);
     const auto sgsrMdaTex   = rg.declareImage("Sgsr2_MotionDepthAlpha", w, h, 1U, 8U, false, true);
     const auto sgsrYcocgTex = rg.declareImage("Sgsr2_YCoCg_R32U", w, h, 1U, 4U, false, true);
     const auto upscaledTex  = rg.declareImage("UpscaledHdr_RGBA16F", w, h, 1U, 8U, false, true);
@@ -441,9 +443,11 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
                {{sceneDepth, RgUsage::SampledRead}, {gbuf1, RgUsage::SampledRead}},
                {{gtaoTex, RgUsage::StorageWrite}});
 
-    // 7. 3D Froxel Volumetric Fog
+    // 7. 3D Froxel Volumetric Fog with optional 4-CSM shadowed god-rays (Q78:A)
+    std::vector<RgAccess> fogReads;
+    if (schedule.enableCsm) fogReads.push_back({csmDepthArr, RgUsage::SampledRead});
     rg.addPass("Compute_VolumetricFog", RgPassType::Compute, schedule.enableVolumetricFog,
-               {}, {{froxelFogTex, RgUsage::StorageWrite}});
+               std::move(fogReads), {{froxelFogTex, RgUsage::StorageWrite}});
 
     // 8. Half-Res Stochastic SSR
     rg.addPass("Compute_StochasticSSR", RgPassType::Compute, schedule.enableSsr,
@@ -462,6 +466,21 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
                    {ssrOutTex, RgUsage::SampledRead}
                },
                {{rtReflOutTex, RgUsage::StorageWrite}});
+
+    // 9b. 3x3 Depth/Normal/Roughness-Aware Joint-Bilateral Reflection Denoiser (Q80:A)
+    const bool enableReflDenoise = schedule.enableSsr || schedule.enableSelectiveRayQuery;
+    std::vector<RgAccess> denoiseReads{
+        {hiZTex, RgUsage::SampledRead},
+        {gbuf1, RgUsage::SampledRead}
+    };
+    if (schedule.enableSelectiveRayQuery) {
+        denoiseReads.push_back({rtReflOutTex, RgUsage::SampledRead});
+    } else if (schedule.enableSsr) {
+        denoiseReads.push_back({ssrOutTex, RgUsage::SampledRead});
+    }
+    rg.addPass("Compute_ReflectionDenoise", RgPassType::Compute, enableReflDenoise,
+               std::move(denoiseReads),
+               {{denoisedRefl, RgUsage::StorageWrite}});
 
     // 10. Temporal Upscaler: Qualcomm SGSR 2.0 (2-pass) OR Generic TAAU Fallback
     if (schedule.useSgsr2Upscaler) {
@@ -490,10 +509,13 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
                    {{upscaledTex, RgUsage::StorageWrite}});
     }
 
-    // 11. 256-Bin Log-Luminance Auto-Exposure Histogram
+    // 11. 256-Bin Log-Luminance Auto-Exposure Histogram + Closed-Loop GPU Eye-Adaptation Reduce (Q79:A)
     rg.addPass("Compute_AutoExposureHist", RgPassType::Compute, schedule.enableAutoExposure,
                {{upscaledTex, RgUsage::SampledRead}},
                {{histogramBuf, RgUsage::StorageWrite}});
+    rg.addPass("Compute_AutoExposureReduce", RgPassType::Compute, schedule.enableAutoExposure,
+               {{histogramBuf, RgUsage::StorageRead}},
+               {{exposureStateBuf, RgUsage::StorageWrite}});
 
     // 12. Dual-Kawase Bloom Chain (Downsample 0 -> Downsample 1 -> Upsample)
     rg.addPass("Compute_BloomDown0", RgPassType::Compute, schedule.enableBloom,
@@ -506,18 +528,16 @@ CompiledRenderGraph buildRyokuenPhase3RenderGraph(uint32_t width,
                {{bloomMip1, RgUsage::SampledRead}},
                {{bloomUpTex, RgUsage::StorageWrite}});
 
-    // 13. Final Post-Process Composite: GTAO + Reflections + Froxel Fog + Bloom + DoF + CAS + AgX + HDR10 PQ
+    // 13. Final Post-Process Composite: GTAO + Denoised Fresnel Reflections + Exact Froxel Fog + GPU Eye Adaptation + Bloom + AgX + HDR10 PQ
     std::vector<RgAccess> postReads{
         {upscaledTex, RgUsage::SampledRead},
-        {sceneDepth, RgUsage::SampledRead}
+        {sceneDepth, RgUsage::SampledRead},
+        {gbuf1, RgUsage::SampledRead}
     };
+    if (schedule.enableAutoExposure) postReads.push_back({exposureStateBuf, RgUsage::StorageRead});
     if (schedule.enableBloom) postReads.push_back({bloomUpTex, RgUsage::SampledRead});
     if (schedule.enableGtao) postReads.push_back({gtaoTex, RgUsage::SampledRead});
-    if (schedule.enableSelectiveRayQuery) {
-        postReads.push_back({rtReflOutTex, RgUsage::SampledRead});
-    } else if (schedule.enableSsr) {
-        postReads.push_back({ssrOutTex, RgUsage::SampledRead});
-    }
+    if (enableReflDenoise) postReads.push_back({denoisedRefl, RgUsage::SampledRead});
     if (schedule.enableVolumetricFog) postReads.push_back({froxelFogTex, RgUsage::SampledRead});
 
     rg.addPass("Graphics_PostAgxHdrPresent", RgPassType::Graphics, true,

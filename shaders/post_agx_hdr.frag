@@ -2,10 +2,10 @@
 precision highp float;
 precision highp int;
 
-// Phase 4 Render-Graph Final Post-Process Composite:
-// Upscaled HDR Scene (SGSR2/TAAU) + Half-Res GTAO + Reflections (SSR/Selective Ray Query)
-// + 3D Froxel Volumetric Fog + Dual-Kawase Bloom + Selective DoF + Diegetic Horizon-Log Visor Scanner
-// + CAS + Selective FP16 (mediump) color math + AgX + HDR10 PQ / sRGB.
+// Phase 7 Render-Graph Final Post-Process Composite:
+// Upscaled HDR Scene (SGSR2/TAAU) + Half-Res GTAO + 3x3 Joint-Bilateral Denoised Reflections (Energy-Conserving Fresnel)
+// + Exact Inverse-Exponential 3D Froxel Volumetric God-Rays + Closed-Loop GPU Auto-Exposure
+// + Dual-Kawase Bloom + Selective DoF + Diegetic Horizon-Log Visor Scanner + CAS + AgX + HDR10 PQ / sRGB.
 
 layout(set = 0, binding = 0) uniform sampler2D uHdrScene;
 layout(set = 0, binding = 1) uniform sampler2D uBloomTex;
@@ -13,6 +13,13 @@ layout(set = 0, binding = 2) uniform sampler2D uDepthTex;
 layout(set = 0, binding = 3) uniform sampler2D uGtaoTex;
 layout(set = 0, binding = 4) uniform sampler2D uReflectionTex;
 layout(set = 0, binding = 5) uniform sampler3D uFroxelFogTex;
+layout(set = 0, binding = 6) uniform sampler2D uGbuf1;
+layout(std430, set = 0, binding = 7) readonly buffer ExposureStateBuffer {
+    float adaptedExposure;
+    float avgLuminance;
+    float targetExposure;
+    float pad0;
+} uExposure;
 
 layout(push_constant) uniform PostParams {
     vec2  invResolution;
@@ -27,10 +34,21 @@ layout(push_constant) uniform PostParams {
     float reflectionBlend; // 0..1
     float fogBlend;        // 0..1
     vec4  scannerParams;   // x=pulseIntensity(0..1), y=pulseRadiusNorm(0..1), zw=targetScreenUv(-1 if offscreen)
+    vec4  fogRangeParams;  // x=cameraNear(0.12), y=fogNear(0.25), z=fogMaxDist(180.0), w=gpuAutoExposureBlend(0..1)
+    vec4  cameraForward;   // xyz=worldCameraForward, w=reserved
 } uPost;
 
 layout(location = 0) in vec2 inUv;
 layout(location = 0) out vec4 outColor;
+
+vec3 octDecode(vec2 f) {
+    f = f * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
+}
 
 mediump vec3 agxToneMap(mediump vec3 color) {
     const mediump mat3 agxMat = mat3(
@@ -83,10 +101,29 @@ void main() {
         mediump float ao = textureLod(uGtaoTex, inUv, 0.0).r;
         scene *= mix(1.0, clamp(ao, 0.25, 1.0), clamp(uPost.gtaoStrength, 0.0, 1.0));
 
+        // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A)
         mediump vec4 refl = clamp(textureLod(uReflectionTex, inUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
-        scene = mix(scene, max(scene, refl.rgb), clamp(refl.a * uPost.reflectionBlend, 0.0, 0.85));
+        if (refl.a > 0.005 && uPost.reflectionBlend > 0.005) {
+            vec4 g1 = textureLod(uGbuf1, inUv, 0.0);
+            vec3 worldN = octDecode(g1.rg);
+            mediump float roughness = clamp(g1.b, 0.0, 1.0);
+            bool isClearCoat = (int(round(g1.a * 3.0)) == 1);
+            vec3 viewDir = normalize(-uPost.cameraForward.xyz);
+            mediump float nDotV = clamp(dot(worldN, viewDir), 0.05, 1.0);
+            mediump float f0 = isClearCoat ? 0.08 : 0.04;
+            mediump float oneMinusNv = 1.0 - nDotV;
+            mediump float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
+            mediump float fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow5;
+            mediump float specWeight = clamp(refl.a * uPost.reflectionBlend * mix(0.28, 1.0, fresnel) * (1.0 - roughness * 0.75), 0.0, 0.85);
+            scene = clamp(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight, vec3(0.0), vec3(4096.0));
+        }
 
-        highp float sliceZ = clamp(1.0 - pow(clamp(depth, 0.0, 1.0), 0.35), 0.02, 0.98);
+        // Exact inverse-exponential Froxel Z coordinate matching volumetric_fog.comp (Q78:A)
+        highp float camNear = max(uPost.fogRangeParams.x, 0.01);
+        highp float fogNear = max(uPost.fogRangeParams.y, 0.05);
+        highp float fogMax = max(uPost.fogRangeParams.z, fogNear + 1.0);
+        highp float linearDist = camNear / max(depth, 1e-5);
+        highp float sliceZ = clamp(log(clamp(linearDist, fogNear, fogMax) / fogNear) / log(fogMax / fogNear), 0.0, 1.0);
         mediump vec4 froxel = clamp(textureLod(uFroxelFogTex, vec3(inUv, sliceZ), 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
         mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
         scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
@@ -94,7 +131,7 @@ void main() {
         // Diegetic "Horizon-Log" Cryptographic Visor Scanner (zero extra render passes, Q58:A)
         mediump float scanIntensity = clamp(uPost.scannerParams.x, 0.0, 1.0);
         if (scanIntensity > 0.005) {
-            highp float linearDistNorm = clamp((0.12 / max(depth, 0.002)) / 48.0, 0.0, 1.0);
+            highp float linearDistNorm = clamp(linearDist / 48.0, 0.0, 1.0);
             highp float ringBand = smoothstep(0.06, 0.0, abs(linearDistNorm - uPost.scannerParams.y));
             highp float depthEdge = clamp((abs(dFdx(depth)) + abs(dFdy(depth))) * 180.0, 0.0, 1.0);
             mediump vec3 scanCyan = vec3(0.06, 0.92, 1.05);
@@ -126,7 +163,14 @@ void main() {
 
     mediump vec3 bloom = clamp(textureLod(uBloomTex, inUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
     mediump vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
-    mediump vec3 exposed = clamp(combined * uPost.exposureScale, vec3(0.0), vec3(4096.0));
+
+    // Closed-loop GPU auto-exposure SSBO with safe CPU fallback blend (Q79:A)
+    highp float gpuExposure = clamp(uExposure.adaptedExposure, 0.25, 4.0);
+    if (isnan(gpuExposure) || isinf(gpuExposure)) {
+        gpuExposure = uPost.exposureScale;
+    }
+    highp float effectiveExposure = mix(uPost.exposureScale, gpuExposure, clamp(uPost.fogRangeParams.w, 0.0, 1.0));
+    mediump vec3 exposed = clamp(combined * effectiveExposure, vec3(0.0), vec3(4096.0));
 
     if (uPost.hdrOutputMode == 1u) {
         vec3 mapped = vec3(agxToneMap(exposed * 0.55)) * max(uPost.maxNits, 1000.0);

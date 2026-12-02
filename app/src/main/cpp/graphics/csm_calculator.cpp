@@ -73,10 +73,12 @@ CsmCascadeResult computeStabilizedCsmCascades(const math::Vec3& cameraPos,
         const float snappedY = std::floor(centerLS.y / worldUnitsPerTexel) * worldUnitsPerTexel;
 
         const float zExtent = radius * 2.5f + 160.0f;
+        // Right-handed light view looks down -Z: orthoVulkan maps z_ndc = (-z_view - nearZ) / (farZ - nearZ).
+        // Centering [nearZ, farZ] on -centerLS.z keeps sphereCenter at z_ndc = 0.5 anywhere across the 2.25 km^2 world (Q77:A).
         const math::Mat4 ortho = orthoVulkan(
             snappedX - radius, snappedX + radius,
             snappedY - radius, snappedY + radius,
-            centerLS.z - zExtent, centerLS.z + zExtent);
+            -centerLS.z - zExtent, -centerLS.z + zExtent);
 
         result.lightViewProj[i] = math::multiply(ortho, baseLightView);
         prevSplit = splitDist;

@@ -72,9 +72,11 @@ struct PostPushGpu {
     float gtaoStrength;
     float reflectionBlend;
     float fogBlend;
-    float scannerParams[4]; // x=pulseIntensity, y=pulseRadiusNorm, zw=targetScreenUv
+    float scannerParams[4];  // x=pulseIntensity, y=pulseRadiusNorm, zw=targetScreenUv
+    float fogRangeParams[4]; // x=cameraNear(0.12), y=fogNear(0.25), z=fogMaxDist(180.0), w=gpuAutoExposureBlend(0..1)
+    float cameraForward[4];  // xyz=worldCameraForward, w=reserved
 };
-static_assert(sizeof(PostPushGpu) == 64U, "PostPushGpu must match post_agx_hdr.frag push_constant layout (<=128B)");
+static_assert(sizeof(PostPushGpu) == 96U, "PostPushGpu must match post_agx_hdr.frag push_constant layout (<=128B)");
 
 struct GpuImageResource {
     VkImage image{VK_NULL_HANDLE};
@@ -145,6 +147,7 @@ public:
 
     [[nodiscard]] bool isInitialized() const noexcept { return initialized_; }
     [[nodiscard]] bool isDeviceLost() const noexcept { return deviceLost_; }
+    [[nodiscard]] bool isSurfaceMinimized() const noexcept { return surfaceMinimized_; }
     [[nodiscard]] float lastMeasuredGpuMs() const noexcept { return lastMeasuredGpuMs_; }
     [[nodiscard]] const VulkanCapabilityDecision& capabilities() const noexcept { return caps_; }
     [[nodiscard]] const CompiledRenderGraph& compiledRenderGraph() const noexcept { return compiledGraph_; }
@@ -153,6 +156,7 @@ public:
     [[nodiscard]] bool isDynamicRenderingLocalReadActive() const noexcept { return dynamicRenderingLocalReadActive_; }
     [[nodiscard]] bool isDrawIndirectCountActive() const noexcept { return drawIndirectCountActive_; }
     [[nodiscard]] bool isQcomTileShadingSupported() const noexcept { return caps_.supportsQcomTileShading; }
+    [[nodiscard]] bool isQcomTileMemoryHeapSupported() const noexcept { return caps_.supportsQcomTileMemoryHeap; }
     [[nodiscard]] uint32_t builtArenaBlasCount() const noexcept { return rayQueryCtx_.builtArenaBlasCount(); }
     [[nodiscard]] uint32_t activeDynamicLightCount() const noexcept { return activeDynamicLightCount_; }
     [[nodiscard]] uint32_t geometryArenaResidentSlots() const noexcept { return geometryArena_.residentSlotCount(); }
@@ -205,7 +209,7 @@ private:
     bool createFramebuffers();
     bool createGraphicsPipelines();
     void updateSubpassInputDescriptors();
-    void updatePostDescriptorSet(bool useSgsr2, bool useHistoryB, bool useRayQueryReflections);
+    void updatePostDescriptorSet(bool useSgsr2, bool useHistoryB);
 
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const;
     bool loadSpirvShaderModule(const char* assetPath, VkShaderModule& outModule) const;
@@ -272,13 +276,14 @@ private:
     GpuImageResource depth_;
     GpuImageResource hdrScene_;
 
-    // Phase 4 Render Graph Compute Targets (transient compute images packed into VulkanAliasedMemoryPool)
+    // Phase 4-7 Render Graph Compute Targets (transient compute images packed into VulkanAliasedMemoryPool)
     GpuImageResource hiZTex_;
     GpuImageResource gtaoTex_;
     GpuImageResource skyLutTex_;
     GpuImageResource froxelFogTex_;
     GpuImageResource ssrOutTex_;
     GpuImageResource rtReflectionTex_;
+    GpuImageResource denoisedReflTex_;
     GpuImageResource sgsrMdaTex_;
     GpuImageResource sgsrYcocgTex_;
     GpuImageResource historyA_;
@@ -325,7 +330,7 @@ private:
     VkPipelineLayout postPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline postPipeline_{VK_NULL_HANDLE};
 
-    // All 12 active non-RT Compute Pipelines (plus live rt_reflections_rq inside rayQueryCtx_)
+    // All 14 active non-RT Compute Pipelines (plus live rt_reflections_rq inside rayQueryCtx_)
     ComputePassPipeline skinningPipe_{};
     ComputePassPipeline gpuCullPipe_{};
     ComputePassPipeline skyLutPipe_{};
@@ -333,12 +338,16 @@ private:
     ComputePassPipeline gtaoPipe_{};
     ComputePassPipeline froxelFogPipe_{};
     ComputePassPipeline ssrPipe_{};
+    ComputePassPipeline reflDenoisePipe_{};
     ComputePassPipeline sgsr2ConvertPipe_{};
     ComputePassPipeline sgsr2UpscalePipe_{};
     ComputePassPipeline taauPipe_{};
     ComputePassPipeline bloomPipe_{};
     ComputePassPipeline autoExposurePipe_{};
+    ComputePassPipeline autoExposureReducePipe_{};
     VkDescriptorSet skinningAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet froxelFogAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet reflDenoiseRtDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomDown1DescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomUpDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet sgsr2UpscaleAltDescSet_{VK_NULL_HANDLE};
@@ -371,6 +380,7 @@ private:
     GpuBufferResource cullIndirectBuffer_{};
     GpuBufferResource cullCountBuffer_{};
     GpuBufferResource histogramBuffer_{};
+    GpuBufferResource exposureStateBuffer_{};
 
     std::array<GpuBufferResource, kFramesInFlight> frameUniformBuffers_{};
     std::array<GpuBufferResource, kFramesInFlight> csmUniformBuffers_{};
@@ -389,9 +399,12 @@ private:
     math::Vec2 prevJitter_{0.0f, 0.0f};
     uint32_t currentFrame_{0U};
     uint32_t totalFrameCounter_{0U};
+    uint32_t consecutiveOutOfDateCount_{0U};
+    float lastRenderElapsedSec_{0.0f};
     float lastMeasuredGpuMs_{0.0f};
     bool initialized_{false};
     bool deviceLost_{false};
+    bool surfaceMinimized_{false};
     bool bundledAssetsVerified_{false};
 };
 

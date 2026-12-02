@@ -46,6 +46,8 @@ target_compile_options(ryokuen_core PRIVATE
 
 if(ANDROID)
     add_library(ryokuen_engine SHARED
+        graphics/vk_device_context.cpp
+        graphics/vk_pipeline_builder.cpp
         graphics/vulkan_renderer.cpp
         graphics/vk_render_graph_passes.cpp
         graphics/vk_raytracing.cpp

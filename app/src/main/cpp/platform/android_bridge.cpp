@@ -73,7 +73,9 @@ struct EngineInstance {
     float lastFrameCpuMs{16.6f};
     float smoothedFogDensity{0.0042f};
     float smoothedRainWetness{0.82f};
+    uint64_t cachedColliderWorldRevision{UINT64_MAX};
     std::vector<ryokuen::world::AabbCollider> activeColliders;
+    std::vector<ryokuen::world::AabbCollider> streamedCollidersScratch;
 
     ~EngineInstance() {
         spatialAudio.stop();
@@ -333,13 +335,31 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
                                           engine->worldStreamer.totalResidentBytes());
     }
 
-    // Merge vertical-slice base colliders with resident streamed cell colliders
-    engine->activeColliders = engine->cityData.colliders;
-    std::vector<ryokuen::world::AabbCollider> streamedCols;
-    engine->worldStreamer.gatherActiveColliders(streamedCols);
-    engine->activeColliders.insert(engine->activeColliders.end(), streamedCols.begin(), streamedCols.end());
+    // Merge vertical-slice base colliders with resident streamed cell colliders ONLY when worldRevision changes (zero per-frame heap churn, Q77:A)
+    const uint64_t currentWorldRev = engine->worldStreamer.worldRevision();
+    if (engine->cachedColliderWorldRevision != currentWorldRev) {
+        engine->activeColliders = engine->cityData.colliders;
+        engine->streamedCollidersScratch.clear();
+        engine->worldStreamer.gatherActiveColliders(engine->streamedCollidersScratch);
+        engine->activeColliders.insert(engine->activeColliders.end(),
+                                       engine->streamedCollidersScratch.begin(),
+                                       engine->streamedCollidersScratch.end());
+        engine->cachedColliderWorldRevision = currentWorldRev;
+    }
 
+    const bool wasInVehicle = engine->player.inVehicle();
     engine->player.update(dt, tickInput, engine->activeColliders);
+    const bool nowInVehicle = engine->player.inVehicle();
+    if (!wasInVehicle && nowInVehicle) {
+        // Seamless entry: if the car was left in another district (>18m away), summon it to the player's current curb
+        if (ryokuen::math::length(engine->vehicle.position() - engine->player.footPosition()) > 18.0f) {
+            engine->vehicle.reset(engine->player.footPosition(), engine->player.yaw());
+        }
+    } else if (wasInVehicle && !nowInVehicle) {
+        // Seamless exit: spawn player safely beside the driver-side door with collision push-out (Q77:A)
+        engine->player.syncFromVehicleExit(engine->vehicle.position(), engine->vehicle.yaw(), engine->activeColliders);
+    }
+
     const auto& w = engine->player.weather();
 
     const float targetFog = std::max(w.fogDensity, tState.atmosphere.fogDensityFloor);
@@ -354,13 +374,14 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     ryokuen::math::Mat4 viewMat = engine->player.viewMatrix();
     ryokuen::math::Vec3 listenerVel{0.0f, 0.0f, 0.0f};
 
-    if (engine->player.inVehicle()) {
+    if (nowInVehicle) {
         ryokuen::world::VehicleInput vIn{};
         vIn.throttle = std::max(tickInput.moveForward, 0.0f);
         vIn.brake = std::max(-tickInput.moveForward, 0.0f);
         vIn.steer = tickInput.moveRight;
         vIn.handbrake = tickInput.crouch;
         engine->vehicle.step(dt, vIn, engine->smoothedRainWetness, engine->activeColliders);
+        engine->player.syncPositionToVehicle(engine->vehicle.position(), engine->vehicle.yaw());
 
         const auto cockpit = engine->vehicle.cockpit();
         if (cockpit.gear != engine->lastVehicleGear) {
@@ -391,7 +412,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     audioParams.listenerForward = camFwd;
     audioParams.listenerVelocity = listenerVel;
     audioParams.rainWetness = engine->smoothedRainWetness;
-    audioParams.inVehicle = engine->player.inVehicle();
+    audioParams.inVehicle = nowInVehicle;
     audioParams.engineRpm = engine->vehicle.cockpit().engineRpm;
     audioParams.zone = classifyAcousticZone(camPos);
     engine->spatialAudio.updateListenerParams(audioParams);
@@ -405,6 +426,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
         true);
     if (rgSchedule.requestMipPurge) {
         engine->worldStreamer.evictAll();
+        engine->cachedColliderWorldRevision = UINT64_MAX;
         engine->memoryBudget->release(
             ryokuen::core::MemoryCategory::StreamingCache,
             engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
@@ -475,6 +497,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeOnMemoryAnomaly(JNIEnv* /*env*/, job
     std::scoped_lock lock(engine->mutex);
     engine->rgGovernor.notifyMemoryAnomaly();
     engine->worldStreamer.evictAll();
+    engine->cachedColliderWorldRevision = UINT64_MAX;
     engine->memoryBudget->release(
         ryokuen::core::MemoryCategory::StreamingCache,
         engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
@@ -495,6 +518,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeOnTrimMemory(JNIEnv* /*env*/, jobjec
     const auto action = engine->memoryBudget->evaluateTrim(level);
     if (action.evictStreamingCache) {
         engine->worldStreamer.evictAll();
+        engine->cachedColliderWorldRevision = UINT64_MAX;
         engine->memoryBudget->release(ryokuen::core::MemoryCategory::StreamingCache,
                                       engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
     }
@@ -511,9 +535,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                          ? engine->vehicle.cockpitEyePosition()
                          : engine->player.eyePosition();
     const std::string objective = engine->missionDirector.objectiveSummary(pos);
-    char buf[896]{};
+    char buf[960]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s | %s %.0fkm/h G%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d RT=%d(B%u) | %s",
+                  "%s | %s | %s %.0fkm/h G%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) | %s",
                   base.c_str(),
                   ryokuen::world::WorldStreamer::districtName(engine->worldStreamer.currentDistrict()),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
@@ -525,6 +549,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                   static_cast<unsigned long long>(engine->renderer.physicalAliasedPoolBytes() / 1024ULL),
                   static_cast<unsigned long long>(engine->renderer.physicalUnaliasedBytes() / 1024ULL),
                   engine->renderer.isDynamicRenderingLocalReadActive() ? 1 : 0,
+                  engine->renderer.isQcomTileMemoryHeapSupported() ? 1 : 0,
                   engine->renderer.isRayQueryLive() ? 1 : 0,
                   engine->renderer.builtArenaBlasCount(),
                   objective.c_str());
@@ -541,9 +566,11 @@ Java_com_ryokuen_horizon_MainActivity_nativeSerializeSave(JNIEnv* env, jobject /
     ryokuen::core::SaveStatePayload payload{};
     payload.schemaVersion = ryokuen::core::SaveSerializer::kCurrentSchemaVersion;
     payload.activeChapter = engine->missionDirector.activeAct();
-    const auto pos = engine->player.footPosition();
+    const auto pos = engine->player.inVehicle()
+                         ? engine->vehicle.position()
+                         : engine->player.footPosition();
     payload.playerX = pos.x; payload.playerY = pos.y; payload.playerZ = pos.z;
-    payload.playerYaw = engine->player.yaw();
+    payload.playerYaw = engine->player.inVehicle() ? engine->vehicle.yaw() : engine->player.yaw();
     payload.playerPitch = engine->player.pitch();
     payload.timeOfDayHours = engine->player.weather().timeOfDayHours;
     payload.rainWetness = engine->player.weather().rainWetness;
@@ -591,6 +618,8 @@ Java_com_ryokuen_horizon_MainActivity_nativeRestoreSave(JNIEnv* env, jobject /*t
     engine->player.restoreState({parsed.playerX, parsed.playerY, parsed.playerZ},
                                 parsed.playerYaw, parsed.playerPitch,
                                 parsed.timeOfDayHours, parsed.rainWetness);
+    engine->vehicle.reset({parsed.playerX + 3.0f, 0.0f, parsed.playerZ}, parsed.playerYaw);
+    engine->cachedColliderWorldRevision = UINT64_MAX;
     return JNI_TRUE;
 }
 

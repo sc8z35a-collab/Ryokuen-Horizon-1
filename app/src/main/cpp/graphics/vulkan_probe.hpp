@@ -15,6 +15,7 @@ struct VulkanProbeInput {
     bool hasDynamicRendering{false};
     bool hasDynamicRenderingLocalRead{false};
     bool hasQcomTileShading{false};
+    bool hasQcomTileMemoryHeap{false};
     bool hasVulkanMemoryModel{false};
     bool hasShaderFloatControls{false};
     bool hasHostQueryReset{false};
@@ -38,6 +39,7 @@ struct VulkanCapabilityDecision {
     DeferredPathMode deferredPath{DeferredPathMode::TileSubpassFallback};
     bool useTransientLazilyAllocatedGBuffer{false};
     bool supportsQcomTileShading{false};
+    bool supportsQcomTileMemoryHeap{false};
     bool supportsAvp2025Core{false};
     bool enableHostQueryReset{false};
     bool enableGpuDrivenIndirectDraw{false};

@@ -338,13 +338,13 @@ void testRenderGraphDagCycleBarriersAndAliasing() {
     using namespace ryokuen::graphics;
     using namespace ryokuen::core;
 
-    // 1. Full Phase 3 14-pass Render Graph (SGSR 2.0 + Selective Ray Query enabled)
+    // 1. Full Phase 7 19-pass Render Graph (SGSR 2.0 + Selective Ray Query + ReflDenoise + AutoExposureReduce)
     RenderGraphSchedule ultra{};
     ultra.enableSelectiveRayQuery = true;
     ultra.useSgsr2Upscaler = true;
     const CompiledRenderGraph g = buildRyokuenPhase3RenderGraph(2772U, 1280U, ultra);
     RYK_CHECK(g.valid);
-    RYK_CHECK(g.executionOrder.size() == 17U);
+    RYK_CHECK(g.executionOrder.size() == 19U);
     RYK_CHECK(g.prePassBarriers.size() == g.executionOrder.size());
     RYK_CHECK(g.unaliasedTransientBytes > 0ULL && g.aliasedTransientBytes > 0ULL);
     // Transient aliasing must strictly reduce peak memory vs unaliased sum
@@ -378,7 +378,7 @@ void testRenderGraphDagCycleBarriersAndAliasing() {
     taauSched.useSgsr2Upscaler = false;
     taauSched.enableSelectiveRayQuery = false;
     const CompiledRenderGraph gTaau = buildRyokuenPhase3RenderGraph(1920U, 1080U, taauSched);
-    RYK_CHECK(gTaau.valid && gTaau.executionOrder.size() == 15U);
+    RYK_CHECK(gTaau.valid && gTaau.executionOrder.size() == 17U);
 
     // 3. Fail-closed cycle detection test (A writes X & reads Y; B writes Y & reads X)
     RenderGraphBuilder cyclic;
@@ -1103,6 +1103,245 @@ void testArenaBlasBudgetPlannerClosestFirstCapAndInvalidation() {
                 static_cast<unsigned long long>(blasPlanner.estimatedResidentBytes() / 1024ULL));
 }
 
+void testGlobalCsmOuterDistrictShadowIntegrityAndFull225Km2Traversal() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::gameplay;
+    using namespace ryokuen::math;
+    using namespace ryokuen::world;
+
+    // 1. Verify fixed CSM orthoVulkan depth range keeps shadow caster centers inside Vulkan [0, 1] NDC across ALL 2.25 km^2 corners (Q77:A)
+    const Vec3 sunDir = sunDirectionFromTime(15.5f);
+    const std::array<Vec3, 7> sampleCameras{{
+        {0.0f, 1.72f, 22.0f},
+        {0.0f, 3.5f, 360.0f},     // Act 2 Shiokaze Skyway
+        {18.0f, 12.0f, -355.0f},  // Act 3 Ryokuen-gaoka
+        {370.0f, 5.5f, -20.0f},   // Act 4 Horizon Core
+        {-350.0f, 3.0f, 15.0f},   // Act 5 Island 4 Seawall
+        {680.0f, 4.0f, 680.0f},   // Far SE cell (+2, +2)
+        {-680.0f, 4.0f, -680.0f}  // Far NW cell (-2, -2)
+    }};
+    for (const Vec3& cam : sampleCameras) {
+        const Vec3 fwd = normalize({0.3f, -0.05f, -0.95f});
+        const CsmCascadeResult csm = computeStabilizedCsmCascades(cam, fwd, sunDir, 0.12f, 165.0f, 1024U);
+        float prevSplit = 0.12f;
+        for (uint32_t c = 0U; c < kCsmCascadeCount; ++c) {
+            const float midDist = 0.5f * (prevSplit + csm.splitDistances[c]);
+            const Vec3 probeWorld = cam + fwd * midDist;
+            const Vec4 clip = multiply(csm.lightViewProj[c], Vec4{probeWorld.x, probeWorld.y, probeWorld.z, 1.0f});
+            const float zNdc = clip.z / clip.w;
+            RYK_CHECK(std::isfinite(zNdc));
+            RYK_CHECK(zNdc > 0.15f && zNdc < 0.85f);
+            prevSplit = csm.splitDistances[c];
+        }
+    }
+
+    // 2. Drive across the unlocked [-735, +735] city to reach outer Act 2..5 relay nodes (previously walled at +/-142m!)
+    VehiclePhysics vehicle;
+    vehicle.reset({0.0f, 0.0f, 0.0f}, kPi); // Facing +Z toward Act 2 Shiokaze Skyway (z=+360m)
+    std::vector<AabbCollider> emptyCols;
+    VehicleInput fullGas{};
+    fullGas.throttle = 1.0f;
+    for (uint32_t s = 0U; s < 550U; ++s) {
+        vehicle.step(0.05f, fullGas, 0.2f, emptyCols);
+    }
+    RYK_CHECK(vehicle.position().z > 300.0f);
+    RYK_CHECK(vehicle.position().z <= WorldStreamer::kPlayableBoundMeters);
+
+    // 3. Seamless vehicle-to-foot handoff & district-following crowd/traffic AI anchor migration
+    FirstPersonController player;
+    player.syncFromVehicleExit(vehicle.position(), vehicle.yaw(), emptyCols);
+    RYK_CHECK(player.footPosition().z > 295.0f);
+    RYK_CHECK(length(player.footPosition() - vehicle.position()) > 1.5f);
+
+    CrowdTrafficSimulation crowd;
+    crowd.initialize(24U, 8U);
+    crowd.step(0.016f, 0U, player.footPosition(), 0.6f);
+    const CellCoord activeCell = WorldStreamer::worldToCell(player.footPosition());
+    RYK_CHECK(activeCell.z >= 1);
+    RYK_CHECK(std::fabs(crowd.activeAnchorCenter().z - static_cast<float>(activeCell.z) * WorldStreamer::kCellSizeMeters) < 1.0f);
+
+    // 4. End-to-end 5-Act campaign traversal across all 6 relay nodes -> Act 5 verdict sealed
+    MissionDirector director;
+    WorldStreamer streamer(20290417U);
+    const std::array<Vec3, 6> nodeCoords{{
+        {0.0f, 3.2f, -48.0f},
+        {24.0f, 4.0f, -12.0f},
+        {0.0f, 3.5f, 360.0f},
+        {18.0f, 12.0f, -355.0f},
+        {370.0f, 5.5f, -20.0f},
+        {-350.0f, 3.0f, 15.0f}
+    }};
+    for (const Vec3& target : nodeCoords) {
+        player.restoreState({target.x, 0.0f, target.z}, 0.0f, 0.0f, 21.0f, 0.7f);
+        RYK_CHECK(std::fabs(player.footPosition().x - target.x) < 1.0f);
+        RYK_CHECK(std::fabs(player.footPosition().z - target.z) < 1.0f);
+        streamer.update(player.footPosition(), 4U);
+        director.triggerScanPulse(player.eyePosition());
+        for (uint32_t t = 0U; t < 25U; ++t) {
+            (void)director.update(0.05f, player.eyePosition());
+        }
+    }
+    RYK_CHECK(director.allNodesDecrypted());
+    RYK_CHECK(director.activeAct() == 5U);
+    RYK_CHECK(director.isVerdictPending());
+    RYK_CHECK(director.selectAct5Verdict(VerdictEnding::PublicBroadcast));
+    RYK_CHECK(!director.isVerdictPending());
+}
+
+void testFroxelInverseExponentialSyncAndClosedLoopGpuAutoExposure() {
+    using namespace ryokuen::graphics;
+
+    // 1. Exact round-trip verification between volumetric_fog.comp exponential slices and post_agx_hdr.frag inverse lookup (Q78:A)
+    constexpr float kCamNear = 0.12f;
+    constexpr float kFogNear = 0.25f;
+    constexpr float kFogMax = 180.0f;
+    constexpr uint32_t kSlices = 32U;
+    for (uint32_t z = 0U; z < kSlices; ++z) {
+        const float tNorm = static_cast<float>(z + 1U) / static_cast<float>(kSlices);
+        const float sliceWorldDist = kFogNear * std::pow(kFogMax / kFogNear, tNorm);
+        const float revZ = kCamNear / sliceWorldDist;
+        const float recoveredT = computeFroxelSliceZHost(revZ, kCamNear, kFogNear, kFogMax);
+        RYK_CHECK(std::fabs(recoveredT - tNorm) < 1e-4f);
+    }
+    // NaN/0 depth safety clamps cleanly to [0, 1]
+    RYK_CHECK(computeFroxelSliceZHost(0.0f, kCamNear, kFogNear, kFogMax) == 1.0f);
+    RYK_CHECK(computeFroxelSliceZHost(std::numeric_limits<float>::quiet_NaN(), kCamNear, kFogNear, kFogMax) == 1.0f);
+
+    // 2. Closed-loop 256-bin GPU auto-exposure reduce mirror (Q79:A)
+    ExposureReducePushGpu params{
+        -8.0f, 14.0f, 0.05f,
+        3.0f, 1.15f,
+        0.05f, 0.95f,
+        0.18f, 0.25f, 4.0f,
+        1.2f, 1U
+    };
+
+    // Bright daylight scene with 3% extreme black/white outlier bins -> trimmed mean rejects outliers
+    std::array<uint32_t, 256> brightHist{};
+    brightHist[1] = 300U;   // <5% dark outlier
+    brightHist[200] = 9400U; // dominant bright daylight bin (~log2 lum = +3.0 -> lum ~ 8.0)
+    brightHist[255] = 300U; // >95% specular spike outlier
+    const ExposureStateGpu brightStep = evaluateAutoExposureReduceHost(brightHist, 2.0f, params);
+    RYK_CHECK(brightStep.targetExposure < 0.5f);
+    RYK_CHECK(brightStep.adaptedExposure < 2.0f);
+    RYK_CHECK(brightStep.adaptedExposure >= 0.25f && brightStep.adaptedExposure <= 4.0f);
+
+    // Asymmetric human-eye adaptation: dark->bright (adaptUpSpeed=3.0) moves faster than bright->dark (adaptDownSpeed=1.15)
+    std::array<uint32_t, 256> darkHist{};
+    darkHist[45] = 10000U; // dark alley bin
+    const ExposureStateGpu toDark = evaluateAutoExposureReduceHost(darkHist, 0.5f, params);
+    const ExposureStateGpu toBright = evaluateAutoExposureReduceHost(brightHist, 2.0f, params);
+    const float fracToBright = std::fabs(toBright.adaptedExposure - 2.0f) / std::max(std::fabs(toBright.targetExposure - 2.0f), 1e-4f);
+    const float fracToDark = std::fabs(toDark.adaptedExposure - 0.5f) / std::max(std::fabs(toDark.targetExposure - 0.5f), 1e-4f);
+    RYK_CHECK(fracToBright > fracToDark * 1.8f);
+
+    // Empty histogram & NaN prev exposure safely recover to cpuFallbackExposure
+    std::array<uint32_t, 256> emptyHist{};
+    const ExposureStateGpu emptyOut = evaluateAutoExposureReduceHost(emptyHist, std::numeric_limits<float>::quiet_NaN(), params);
+    RYK_CHECK(std::fabs(emptyOut.adaptedExposure - params.cpuFallbackExposure) < 1e-4f);
+}
+
+void testEnergyConservingFresnelReflectionsAndQcomTileMemoryHeapProbe() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Energy-conserving Fresnel reflection composite obeys roughness, grazing angle & FP16 ceiling (Q80:A)
+    const Vec3 scene{0.5f, 0.4f, 0.35f};
+    const Vec3 neonRefl{4.0f, 1.5f, 5.0f};
+    const Vec3 smoothGrazing = compositeEnergyConservingReflectionHost(scene, neonRefl, 1.0f, 0.05f, 0.12f, true, 0.8f);
+    const Vec3 smoothHeadOn  = compositeEnergyConservingReflectionHost(scene, neonRefl, 1.0f, 0.05f, 0.95f, true, 0.8f);
+    const Vec3 roughSurface  = compositeEnergyConservingReflectionHost(scene, neonRefl, 1.0f, 0.85f, 0.12f, false, 0.8f);
+    RYK_CHECK(smoothGrazing.z > smoothHeadOn.z);
+    RYK_CHECK(smoothGrazing.z > roughSurface.z);
+    RYK_CHECK(smoothGrazing.x <= 4096.0f && smoothGrazing.y <= 4096.0f && smoothGrazing.z <= 4096.0f);
+
+    // Extreme HDR spike input must never blow up past FP16-safe 4096.0
+    const Vec3 clamped = compositeEnergyConservingReflectionHost({100.0f, 100.0f, 100.0f}, {99999.0f, 99999.0f, 99999.0f},
+                                                                 1.0f, 0.02f, 0.1f, true, 1.0f);
+    RYK_CHECK(clamped.x <= 4096.0f && clamped.y <= 4096.0f && clamped.z <= 4096.0f);
+
+    // 2. VK_QCOM_tile_memory_heap probe evaluation (Q81:A)
+    VulkanProbeInput adreno825{};
+    adreno825.apiVersion = (1U << 22U) | (3U << 12U);
+    adreno825.deviceName = "Adreno (TM) 825";
+    adreno825.hasLazilyAllocatedMemory = true;
+    adreno825.hasDynamicRendering = true;
+    adreno825.hasDynamicRenderingLocalRead = true;
+    adreno825.hasQcomTileShading = true;
+    adreno825.hasQcomTileMemoryHeap = true;
+    adreno825.hasVulkanMemoryModel = true;
+    adreno825.hasShaderFloatControls = true;
+    adreno825.hasHostQueryReset = true;
+    adreno825.hasDrawIndirectCount = true;
+    const VulkanCapabilityDecision dec = evaluateVulkanCapabilities(adreno825);
+    RYK_CHECK(dec.meetsMinimumBaseline);
+    RYK_CHECK(dec.supportsQcomTileShading);
+    RYK_CHECK(dec.supportsQcomTileMemoryHeap);
+    RYK_CHECK(dec.summaryReason.find("QTileMem=1") != std::string::npos);
+
+    // Verify RenderGraph DAG includes Phase 7 ReflectionDenoise & AutoExposureReduce passes
+    ryokuen::core::RenderGraphSchedule sched{};
+    sched.enableSelectiveRayQuery = true;
+    const CompiledRenderGraph rg = buildRyokuenPhase3RenderGraph(2772U, 1280U, sched);
+    RYK_CHECK(rg.valid);
+    bool hasReflDenoise = false;
+    bool hasExpReduce = false;
+    for (const auto& p : rg.passes) {
+        if (p.name == "Compute_ReflectionDenoise") hasReflDenoise = true;
+        if (p.name == "Compute_AutoExposureReduce") hasExpReduce = true;
+    }
+    RYK_CHECK(hasReflDenoise);
+    RYK_CHECK(hasExpReduce);
+}
+
+void testAndroid17SwapchainResizeGuardAndSaveWorldBoundsTamperRejection() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::graphics;
+
+    // 1. Android 17 App Bubbles / PiP minimized surface & OUT_OF_DATE thrash guard (Q82:A)
+    const auto tinyBubble = evaluateSwapchainResizeGuard(32U, 32U, 2772U, 1280U, 0U);
+    RYK_CHECK(tinyBubble.shouldSkipRendering);
+    RYK_CHECK(!tinyBubble.shouldRecreateSwapchain);
+
+    const auto validFoldable = evaluateSwapchainResizeGuard(2208U, 1840U, 2772U, 1280U, 0U);
+    RYK_CHECK(!validFoldable.shouldSkipRendering);
+    RYK_CHECK(validFoldable.shouldRecreateSwapchain);
+    RYK_CHECK(validFoldable.clampedWidth == 2208U && validFoldable.clampedHeight == 1840U);
+
+    const auto sameExtent = evaluateSwapchainResizeGuard(2772U, 1280U, 2772U, 1280U, 0U);
+    RYK_CHECK(!sameExtent.shouldSkipRendering);
+    RYK_CHECK(!sameExtent.shouldRecreateSwapchain);
+
+    const auto thrashCap = evaluateSwapchainResizeGuard(2772U, 1280U, 2772U, 1280U, 4U);
+    RYK_CHECK(thrashCap.shouldSkipRendering);
+    RYK_CHECK(!thrashCap.shouldRecreateSwapchain);
+
+    // 2. SaveSerializer fail-closed validation across full 2.25 km^2 bounds + NaN/Inf rejection (Q82:A)
+    SaveStatePayload validOuter{};
+    validOuter.activeChapter = 4U;
+    validOuter.playerX = 715.0f;
+    validOuter.playerY = 0.0f;
+    validOuter.playerZ = -720.0f;
+    validOuter.saveGeneration = 10ULL;
+    const auto validBytes = SaveSerializer::serialize(validOuter);
+    SaveStatePayload parsed{};
+    RYK_CHECK(SaveSerializer::deserializeWithAntiRollback(validBytes, 10ULL, parsed));
+    RYK_CHECK(std::fabs(parsed.playerX - 715.0f) < 1e-4f);
+    RYK_CHECK(std::fabs(parsed.playerZ + 720.0f) < 1e-4f);
+
+    SaveStatePayload outOfWorld = validOuter;
+    outOfWorld.playerX = 780.0f; // > 735m playable seawall
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(SaveSerializer::serialize(outOfWorld), 1ULL, parsed));
+
+    SaveStatePayload nanSave = validOuter;
+    nanSave.playerZ = std::numeric_limits<float>::quiet_NaN();
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(SaveSerializer::serialize(nanSave), 1ULL, parsed));
+
+    SaveStatePayload infSave = validOuter;
+    infSave.playerYaw = std::numeric_limits<float>::infinity();
+    RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(SaveSerializer::serialize(infSave), 1ULL, parsed));
+}
+
 } // namespace
 
 int main() {
@@ -1132,7 +1371,11 @@ int main() {
     testReverseZFrustumCullingPreRotationAndArenaIndirectClusters();
     testDynamicUrban32LightStreamerPriorityAndClamping();
     testArenaBlasBudgetPlannerClosestFirstCapAndInvalidation();
+    testGlobalCsmOuterDistrictShadowIntegrityAndFull225Km2Traversal();
+    testFroxelInverseExponentialSyncAndClosedLoopGpuAutoExposure();
+    testEnergyConservingFresnelReflectionsAndQcomTileMemoryHeapProbe();
+    testAndroid17SwapchainResizeGuardAndSaveWorldBoundsTamperRejection();
 
-    std::printf("[Ryokuen Phase 6 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 7 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

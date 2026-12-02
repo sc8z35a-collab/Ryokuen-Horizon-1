@@ -1,13 +1,22 @@
 #include "first_person_controller.hpp"
+#include "world_streamer.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 namespace ryokuen::world {
 
+namespace {
+
+float sanitizeFinite(float value, float fallback) noexcept {
+    return std::isfinite(value) ? value : fallback;
+}
+
+} // namespace
+
 void FirstPersonController::update(float dtSeconds, const PlayerInputState& input,
                                    std::span<const AabbCollider> colliders) noexcept {
-    const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
+    const float dt = std::clamp(sanitizeFinite(dtSeconds, 0.016f), 0.0f, 0.1f);
 
     // Edge-triggered weather preset & vehicle mode toggles
     if (input.cycleWeather && !prevCycleWeather_) {
@@ -25,15 +34,15 @@ void FirstPersonController::update(float dtSeconds, const PlayerInputState& inpu
     const float timeRate = input.advanceTimeFast ? 2.5f : 0.015f;
     weather_.timeOfDayHours = std::fmod(weather_.timeOfDayHours + dt * timeRate, 24.0f);
 
-    // Physical EV auto-exposure target aligned to solar elevation
+    // Physical EV auto-exposure target aligned to solar elevation (CPU fallback baseline)
     const math::Vec3 sunDir = math::sunDirectionFromTime(weather_.timeOfDayHours);
     const float dayAmount = std::clamp((sunDir.y + 0.08f) / 0.33f, 0.0f, 1.0f);
     const float targetEv = 1.1f + dayAmount * 1.45f - weather_.rainWetness * 0.25f;
     weather_.exposureEv += (targetEv - weather_.exposureEv) * std::min(dt * 2.5f, 1.0f);
 
     // Camera yaw/pitch integration (touch + gyroscope fine aim)
-    yaw_ += input.lookDeltaYaw + input.gyroYawRate * dt;
-    pitch_ = std::clamp(pitch_ + input.lookDeltaPitch + input.gyroPitchRate * dt,
+    yaw_ += sanitizeFinite(input.lookDeltaYaw, 0.0f) + sanitizeFinite(input.gyroYawRate, 0.0f) * dt;
+    pitch_ = std::clamp(pitch_ + sanitizeFinite(input.lookDeltaPitch, 0.0f) + sanitizeFinite(input.gyroPitchRate, 0.0f) * dt,
                         -1.38f, 1.38f);
 
     const float sinY = std::sin(yaw_);
@@ -41,23 +50,27 @@ void FirstPersonController::update(float dtSeconds, const PlayerInputState& inpu
     const math::Vec3 flatForward{sinY, 0.0f, -cosY};
     const math::Vec3 flatRight{cosY, 0.0f, sinY};
 
-    const float fwd = std::clamp(input.moveForward, -1.0f, 1.0f);
-    const float right = std::clamp(input.moveRight, -1.0f, 1.0f);
+    const float fwd = std::clamp(sanitizeFinite(input.moveForward, 0.0f), -1.0f, 1.0f);
+    const float right = std::clamp(sanitizeFinite(input.moveRight, 0.0f), -1.0f, 1.0f);
     math::Vec3 moveDir = flatForward * fwd + flatRight * right;
     const float moveMag = math::length(moveDir);
     if (moveMag > 1.0f) {
         moveDir = moveDir * (1.0f / moveMag);
     }
 
-    const float baseSpeed = inVehicle_ ? 21.0f : (input.crouch ? 2.3f : (input.sprint ? 7.8f : 4.5f));
-    math::Vec3 candidate = position_ + moveDir * (baseSpeed * dt);
+    // While driving, vehicle physics owns world translation (android_bridge syncs player position to vehicle).
+    if (!inVehicle_) {
+        const float baseSpeed = input.crouch ? 2.3f : (input.sprint ? 7.8f : 4.5f);
+        math::Vec3 candidate = position_ + moveDir * (baseSpeed * dt);
 
-    // Clamp to Phase 1 vertical slice boundary
-    candidate.x = std::clamp(candidate.x, -145.0f, 145.0f);
-    candidate.z = std::clamp(candidate.z, -145.0f, 145.0f);
+        // Full 2.25 km^2 5-district playable boundary synchronized with WorldStreamer (Q77:A)
+        constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
+        candidate.x = std::clamp(candidate.x, -kBound, kBound);
+        candidate.z = std::clamp(candidate.z, -kBound, kBound);
 
-    resolveHorizontalCollisions(candidate, colliders);
-    position_ = candidate;
+        resolveHorizontalCollisions(candidate, colliders);
+        position_ = candidate;
+    }
 
     // Smooth crouch/vehicle eye height & natural head-bob while walking
     const float desiredHeight = inVehicle_ ? 1.24f : (input.crouch ? 1.08f : 1.72f);
@@ -153,15 +166,42 @@ math::Mat4 FirstPersonController::viewMatrix() const noexcept {
 
 void FirstPersonController::restoreState(const math::Vec3& footPos, float yawRad, float pitchRad,
                                          float timeOfDay, float rainWetness) noexcept {
+    constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
     position_ = {
-        std::clamp(footPos.x, -145.0f, 145.0f),
+        std::clamp(sanitizeFinite(footPos.x, 0.0f), -kBound, kBound),
         0.0f,
-        std::clamp(footPos.z, -145.0f, 145.0f)
+        std::clamp(sanitizeFinite(footPos.z, 22.0f), -kBound, kBound)
     };
-    yaw_ = yawRad;
-    pitch_ = std::clamp(pitchRad, -1.38f, 1.38f);
-    weather_.timeOfDayHours = std::fmod(std::fmod(timeOfDay, 24.0f) + 24.0f, 24.0f);
-    weather_.rainWetness = std::clamp(rainWetness, 0.0f, 1.0f);
+    yaw_ = sanitizeFinite(yawRad, 0.0f);
+    pitch_ = std::clamp(sanitizeFinite(pitchRad, -0.04f), -1.38f, 1.38f);
+    const float cleanTime = sanitizeFinite(timeOfDay, 20.5f);
+    weather_.timeOfDayHours = std::fmod(std::fmod(cleanTime, 24.0f) + 24.0f, 24.0f);
+    weather_.rainWetness = std::clamp(sanitizeFinite(rainWetness, 0.82f), 0.0f, 1.0f);
+}
+
+void FirstPersonController::syncPositionToVehicle(const math::Vec3& vehiclePos, float vehicleYawRad) noexcept {
+    constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
+    position_ = {
+        std::clamp(sanitizeFinite(vehiclePos.x, position_.x), -kBound, kBound),
+        0.0f,
+        std::clamp(sanitizeFinite(vehiclePos.z, position_.z), -kBound, kBound)
+    };
+    yaw_ = sanitizeFinite(vehicleYawRad, yaw_);
+}
+
+void FirstPersonController::syncFromVehicleExit(const math::Vec3& vehiclePos, float vehicleYawRad,
+                                                std::span<const AabbCollider> colliders) noexcept {
+    constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
+    const float cleanYaw = sanitizeFinite(vehicleYawRad, yaw_);
+    const math::Vec3 vehicleRight{std::cos(cleanYaw), 0.0f, std::sin(cleanYaw)};
+    // Spawn on driver-side door (left of chassis) and push out of any nearby curb/building collider
+    math::Vec3 candidate = vehiclePos - vehicleRight * 2.15f;
+    candidate.y = 0.0f;
+    candidate.x = std::clamp(sanitizeFinite(candidate.x, vehiclePos.x), -kBound, kBound);
+    candidate.z = std::clamp(sanitizeFinite(candidate.z, vehiclePos.z), -kBound, kBound);
+    resolveHorizontalCollisions(candidate, colliders);
+    position_ = candidate;
+    yaw_ = cleanYaw;
 }
 
 } // namespace ryokuen::world

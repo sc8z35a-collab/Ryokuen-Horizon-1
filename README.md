@@ -1,18 +1,17 @@
-# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 6 Open-World Engine (`0.6.0-phase6`)
+# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 7 Open-World Engine (`0.7.0-phase7`)
 
 Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 モジュラー Render Graph 搭載一人称オープンワールド 3D ゲームエンジン。
 
 ## ドキュメント
 - ストーリー・5 地区都市構成・ルックデブ仕様：[docs/WORLD_AND_STORY_DESIGN.md](docs/WORLD_AND_STORY_DESIGN.md)
 - システムアーキテクチャ・Vulkan 1.3 Render Graph・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
-- サプライチェーン構成（CycloneDX 1.5 SBOM v7）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
+- サプライチェーン構成（CycloneDX 1.5 SBOM v8）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
 
-## Phase 6 実装済みコア機能（`0.6.0-phase6`）
-- **統一物理ライティング＆GTAO ビュー空間法線補正（`Q71:A`）**：`shaders/gtao_halfres.comp` にカメラ `mat4 view` を供給してワールド法線をビュー空間へ厳密変換し、カメラ回転時の遮蔽角歪みを解消。`shaders/deferred_lighting.frag` および `shaders/rt_reflections_rq.comp` の空・IBL・大気フォグ・RT スカイミスを `skyLutTex_`（192×108、`skyLutSampler_` 360°シームレスラップ）参照へ統一。
-- **32 灯ダイナミック都市＆車両ライトストリーミング（`Q72:A`）**：`graphics/scene_lighting_culler.hpp/.cpp` がプレイヤー／NPC 車両のヘッドライト（`-Z`）・テールライト（`+Z`）、アクティブ 3×3 セルの地区別街路灯・ネオン光源、および中央ランドマーク光源を視錐台可視性・距離・プレイヤー優先度で毎フレーム 32 スロットへ動的パックし、`deferred_lighting.frag`・`volumetric_fog.comp`・`rt_reflections_rq.comp` へ同時供給。
-- **エンドツーエンド GPU 駆動カリング＆ライブ 16 ボーン GPU スキニング群衆（`Q73:A`）**：正確な 6 平面 Reverse-Z VP フラスタム（Pre-Rotation 0/90/180/270° 不変）を `shaders/gpu_cull.comp` へ渡し、`vkCmdDrawIndexedIndirectCount`（非対応端末は直接 `vkCmdDrawIndexed` へ自動フォールバック）で 9 スロットアリーナを 1 コール描画。さらに `shaders/skinning.comp`（2D バッチ・ダブルバッファボーン）＋新規 `shaders/pedestrian_skinned.vert` で全歩行者（最大 48 体）を個別のライブ 16 ボーン歩行・雨傘展開アニメーションで 1 ドローコール描画。
-- **9 スロット非同期アリーナ BLAS＋RT ヒット点ワールド放射輝度評価（`Q74:A`）**：`vk_raytracing_plan.hpp`（`ArenaBlasBudgetPlanner`）および `vk_raytracing.cpp` が最寄りアリーナセルをフレーム上限 1 セル・16 MiB ハード上限内で非同期 BLAS 構築して TLAS（最大 34 インスタンス）へ統合。`shaders/rt_reflections_rq.comp` のヒット時は `uSkyViewLut`・太陽光・動的 `uLights`・夜間建築窓発光を評価するワールド空間サーフェル放射輝度へ置換。
-- **Android 17 APK Signature Scheme v3.2 移行準備＆APA Perfetto 計測強化（`Q75:A`, `Q76:A`）**：Build-Tools 37+ 環境で古典＋`ML-DSA-65` 二重署名を行う `scripts/sign_apk_v32_pqc.sh`、APA 向けカスタム Perfetto 設定 `scripts/apa_perfetto_poco_f7.pbtxt`、および `--perfetto` / `--enforce-budget` 合否判定付き `scripts/device_bench_poco_f7.sh` を統合。
+## Phase 7 実装済みコア機能（`0.7.0-phase7`）
+- **2.25 km² 全域走破・外縁地区 4-CSM シャドウ整合・車両乗降同期（`Q77:A`）**：`graphics/csm_calculator.cpp` の深度符号バグを修正して 1500m×1500m 全域の 4-CSM シャドウ投影を維持。`world/world_streamer.hpp` の単一境界定数（`±735m`）を歩行・車両へ統一展開し、`worldRevision()` コライダキャッシュ・車両乗降ハンドオフ・現在セル追従型の群衆／交通 AI 再配置を統合。
+- **4-CSM 有影ボリュメトリック光条＋厳密逆指数 Froxel 深度同期＋完全 GPU 閉ループ自動露出（`Q78:A`, `Q79:A`）**：`shaders/volumetric_fog.comp` にサーマル連動 4-CSM シャドウサンプリングと勾配ディザリングを追加。`shaders/post_agx_hdr.frag` の Froxel 参照を厳密逆指数式へ統一して二重フォグを解消し、新規 `shaders/auto_exposure_reduce.comp` により 256 ビン対数輝度ヒストグラムから CPU リードバックゼロで時間順応露出を直結。
+- **3×3 Joint-Bilateral 反射デノイザ＋エネルギー保存フレネル合成（`Q80:A`）**：新規 `shaders/reflection_denoise.comp` で half-res 1-spp SSR/RT 反射を深度・法線・粗さ保存デノイズ（`PhysicalAliasPool` 再利用）し、`post_agx_hdr.frag` で `uGbuf1` 粗さ・Schlick フレネルに基づくエネルギー保存合成へ刷新。
+- **レンダラ 3 ユニット構造分割＆`VK_QCOM_tile_memory_heap` プローブ＆Android 17 防御（`Q81:A`, `Q82:A`）**：2,021 行の `vulkan_renderer.cpp` を `vk_device_context.cpp`・`vk_pipeline_builder.cpp`・`vulkan_renderer.cpp` へ責務分割。`VK_QCOM_tile_memory_heap` 検出、Android 17 App Bubbles/PiP 極小サーフェス・連続 `OUT_OF_DATE` 抑止ガード、およびセーブデータ NaN/Inf・`±735m` 範囲外拒否を実装。
 
 ## ビルド＆全 5 品質ゲート検証
 ```bash

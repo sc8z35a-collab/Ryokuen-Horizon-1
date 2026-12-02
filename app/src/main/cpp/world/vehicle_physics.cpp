@@ -1,4 +1,5 @@
 #include "vehicle_physics.hpp"
+#include "world_streamer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -6,9 +7,12 @@
 namespace ryokuen::world {
 
 void VehiclePhysics::reset(const math::Vec3& position, float yawRad) noexcept {
-    position_ = position;
+    constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
+    const float px = std::isfinite(position.x) ? std::clamp(position.x, -kBound, kBound) : -19.5f;
+    const float pz = std::isfinite(position.z) ? std::clamp(position.z, -kBound, kBound) : 20.0f;
+    position_ = {px, 0.0f, pz};
     velocity_ = {0.0f, 0.0f, 0.0f};
-    yaw_ = yawRad;
+    yaw_ = std::isfinite(yawRad) ? yawRad : 0.0f;
     yawRate_ = 0.0f;
     pitch_ = 0.0f;
     roll_ = 0.0f;
@@ -115,10 +119,11 @@ void VehiclePhysics::step(float dtSeconds,
     pitch_ += (targetPitch - pitch_) * std::min(dt * 8.0f, 1.0f);
     roll_ += (targetRoll - roll_) * std::min(dt * 8.0f, 1.0f);
 
-    // Integrate & resolve world AABB collisions with impulse damping
+    // Integrate & resolve world AABB collisions with impulse damping across full 2.25 km^2 city (Q77:A)
     math::Vec3 candidate = position_ + velocity_ * dt;
-    candidate.x = std::clamp(candidate.x, -142.0f, 142.0f);
-    candidate.z = std::clamp(candidate.z, -142.0f, 142.0f);
+    constexpr float kBound = WorldStreamer::kPlayableBoundMeters;
+    candidate.x = std::clamp(candidate.x, -kBound, kBound);
+    candidate.z = std::clamp(candidate.z, -kBound, kBound);
     constexpr float kCarRadius = 1.25f;
     for (const auto& box : colliders) {
         if (box.isVehicleTrigger || box.maxBounds.y < 0.25f || box.minBounds.y > 2.2f) continue;

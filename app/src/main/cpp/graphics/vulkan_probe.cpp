@@ -24,6 +24,7 @@ VulkanCapabilityDecision evaluateVulkanCapabilities(const VulkanProbeInput& inpu
     out.meetsMinimumBaseline = true;
     out.useTransientLazilyAllocatedGBuffer = input.hasLazilyAllocatedMemory;
     out.supportsQcomTileShading = (input.apiVersion >= vulkan13) && input.hasQcomTileShading;
+    out.supportsQcomTileMemoryHeap = (input.apiVersion >= vulkan13) && input.hasQcomTileMemoryHeap;
     out.supportsAvp2025Core = (input.apiVersion >= vulkan13) &&
                               input.hasVulkanMemoryModel &&
                               input.hasShaderFloatControls &&
@@ -47,16 +48,17 @@ VulkanCapabilityDecision evaluateVulkanCapabilities(const VulkanProbeInput& inpu
                            ? DeferredPathMode::DynamicRenderingLocalRead
                            : DeferredPathMode::TileSubpassFallback;
 
-    char buf[320]{};
+    char buf[352]{};
     const uint32_t major = (input.apiVersion >> 22U) & 0x7FU;
     const uint32_t minor = (input.apiVersion >> 12U) & 0x3FFU;
     std::snprintf(buf, sizeof(buf),
-                  "Device=%s Vulkan=%u.%u TBDRLazy=%d LocalRead=%d QcomTile=%d AVP25=%d Indirect=%d RayQuery=%d HDR10=%d",
+                  "Device=%s Vulkan=%u.%u TBDRLazy=%d LocalRead=%d QcomTile=%d QTileMem=%d AVP25=%d Indirect=%d RayQuery=%d HDR10=%d",
                   input.deviceName.empty() ? "Unknown" : input.deviceName.c_str(),
                   major, minor,
                   out.useTransientLazilyAllocatedGBuffer ? 1 : 0,
                   (out.deferredPath == DeferredPathMode::DynamicRenderingLocalRead) ? 1 : 0,
                   out.supportsQcomTileShading ? 1 : 0,
+                  out.supportsQcomTileMemoryHeap ? 1 : 0,
                   out.supportsAvp2025Core ? 1 : 0,
                   out.enableGpuDrivenIndirectDraw ? 1 : 0,
                   out.enableOptionalRayQueryReflections ? 1 : 0,

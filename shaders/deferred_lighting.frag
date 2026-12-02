@@ -336,12 +336,19 @@ void main() {
         // 4. HDR Emissive (3D Interior Mapping windows, neon billboards, headlights)
         linearRadiance += g2;
 
-        // 5. Thermal-Adaptive Volumetric Fog & Aerial Perspective (unified Sky LUT)
+        // 5. Aerial Perspective (avoid near/mid-range double-fogging when 3D Froxel Fog RenderGraph is active, Q78:A)
         vec3 fogColor = sampleUnifiedSky(normalize(vec3(rayDir.x, 0.08, rayDir.z)), sunDir, rainWetness, time, false);
         float heightFalloff = exp(-max(worldPos.y, 0.0) * 0.025);
-        float fogAmount = 1.0 - exp(-dist * fogDensity * (0.65 + 0.55 * heightFalloff));
-        fogAmount = clamp(fogAmount, 0.0, 0.95);
-        linearRadiance = mix(linearRadiance, fogColor, fogAmount);
+        if ((uFrame.qualityFlags & 0x100u) != 0u) {
+            // 0..180m is integrated physically by 3D Froxel Fog; only blend distant skyline (>155m) into sky horizon
+            float farDist = max(dist - 155.0, 0.0);
+            float farAerial = clamp(1.0 - exp(-farDist * fogDensity * 0.55 * (0.65 + 0.55 * heightFalloff)), 0.0, 0.88);
+            linearRadiance = mix(linearRadiance, fogColor, farAerial);
+        } else {
+            float fogAmount = 1.0 - exp(-dist * fogDensity * (0.65 + 0.55 * heightFalloff));
+            fogAmount = clamp(fogAmount, 0.0, 0.95);
+            linearRadiance = mix(linearRadiance, fogColor, fogAmount);
+        }
     }
 
     // 6. Screen-space falling rain streaks modulated by lock-free audio rain-impact energy

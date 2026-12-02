@@ -1,21 +1,29 @@
 #include "crowd_traffic_ai.hpp"
+#include "world_streamer.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 namespace ryokuen::world {
 
+void CrowdTrafficSimulation::reanchorToCellCenter(float centerX, float centerZ) noexcept {
+    anchorCenter_ = {centerX, 0.0f, centerZ};
+    sidewalkWaypoints_ = {
+        {centerX - 10.5f, 0.24f, centerZ + 60.0f},
+        {centerX - 10.5f, 0.24f, centerZ - 20.0f},
+        {centerX + 10.5f, 0.24f, centerZ - 20.0f},
+        {centerX + 10.5f, 0.24f, centerZ + 60.0f},
+        {centerX + 10.5f, 0.24f, centerZ - 90.0f},
+        {centerX - 10.5f, 0.24f, centerZ - 90.0f}
+    };
+}
+
 void CrowdTrafficSimulation::initialize(uint32_t pedestrianCount, uint32_t trafficCarCount) {
     pedestrians_.clear();
     traffic_.clear();
-    sidewalkWaypoints_ = {
-        {-10.5f, 0.24f,  60.0f},
-        {-10.5f, 0.24f, -20.0f},
-        { 10.5f, 0.24f, -20.0f},
-        { 10.5f, 0.24f,  60.0f},
-        { 10.5f, 0.24f, -90.0f},
-        {-10.5f, 0.24f, -90.0f}
-    };
+    anchorCellX_ = 0;
+    anchorCellZ_ = 0;
+    reanchorToCellCenter(0.0f, 0.0f);
 
     const uint32_t clampedPeds = std::min(pedestrianCount, 128U);
     pedestrians_.reserve(clampedPeds);
@@ -50,7 +58,35 @@ void CrowdTrafficSimulation::step(float dtSeconds,
     const float dt = std::clamp(dtSeconds, 0.0f, 0.1f);
     lastUpdatedCount_ = 0U;
 
-    // 1. Update intersection traffic signal cycle (at Z = -20 crosswalk)
+    // 0. Dynamically re-anchor pedestrian sidewalks & traffic lanes to the player's current 300m district cell (Q77:A)
+    const CellCoord currentCell = WorldStreamer::worldToCell(playerPos);
+    if (currentCell.x != anchorCellX_ || currentCell.z != anchorCellZ_) {
+        const float oldCx = anchorCenter_.x;
+        const float oldCz = anchorCenter_.z;
+        anchorCellX_ = currentCell.x;
+        anchorCellZ_ = currentCell.z;
+        const float newCx = static_cast<float>(anchorCellX_) * WorldStreamer::kCellSizeMeters;
+        const float newCz = static_cast<float>(anchorCellZ_) * WorldStreamer::kCellSizeMeters;
+        const float shiftX = newCx - oldCx;
+        const float shiftZ = newCz - oldCz;
+        reanchorToCellCenter(newCx, newCz);
+
+        // Migrate distant agents (>155m from player) seamlessly into the newly entered district's avenues
+        for (auto& ped : pedestrians_) {
+            if (math::length(ped.position - playerPos) > 155.0f) {
+                ped.position.x += shiftX;
+                ped.position.z += shiftZ;
+            }
+        }
+        for (auto& car : traffic_) {
+            if (math::length(car.position - playerPos) > 155.0f) {
+                car.position.x = newCx + ((car.laneIndex == 0U) ? -3.6f : 3.6f);
+                car.position.z += shiftZ;
+            }
+        }
+    }
+
+    // 1. Update intersection traffic signal cycle (at cell-local Z = -20 crosswalk)
     signalTimer_ += dt;
     if (signalPhase_ == TrafficSignalPhase::NorthSouthGreen && signalTimer_ >= 18.0f) {
         signalPhase_ = TrafficSignalPhase::NorthSouthYellow;
@@ -154,12 +190,14 @@ void CrowdTrafficSimulation::step(float dtSeconds,
         ped.headingRad = std::atan2(steerDir.x, -steerDir.z);
     }
 
-    // 4. Update lane traffic vehicles obeying signal + headway spacing
+    // 4. Update lane traffic vehicles obeying signal + headway spacing within active district corridor
     const bool nsCanGo = (signalPhase_ == TrafficSignalPhase::NorthSouthGreen);
+    const float laneCenterX = anchorCenter_.x;
+    const float laneCenterZ = anchorCenter_.z;
     for (size_t i = 0; i < traffic_.size(); ++i) {
         auto& car = traffic_[i];
         const float dirZ = (car.laneIndex == 0U) ? -1.0f : 1.0f;
-        const float stopLineZ = (car.laneIndex == 0U) ? -14.0f : -26.0f;
+        const float stopLineZ = laneCenterZ + ((car.laneIndex == 0U) ? -14.0f : -26.0f);
         const float distToStop = (stopLineZ - car.position.z) * dirZ;
         const bool mustStopForLight = (!nsCanGo && distToStop > 0.0f && distToStop < 11.0f);
 
@@ -176,11 +214,12 @@ void CrowdTrafficSimulation::step(float dtSeconds,
         const float targetSpeed = (mustStopForLight || blockedAhead) ? 0.0f : (13.0f - rainWetness * 3.0f);
         car.stoppedAtSignal = mustStopForLight;
         car.speedMs += (targetSpeed - car.speedMs) * std::min(dt * 3.5f, 1.0f);
+        car.position.x = laneCenterX + ((car.laneIndex == 0U) ? -3.6f : 3.6f);
         car.position.z += dirZ * car.speedMs * dt;
 
-        // Loop smoothly around 300m vertical slice corridor
-        if (car.position.z < -145.0f) car.position.z = 145.0f;
-        if (car.position.z > 145.0f) car.position.z = -145.0f;
+        // Loop smoothly around active 300m district avenue corridor
+        if (car.position.z < laneCenterZ - 145.0f) car.position.z = laneCenterZ + 145.0f;
+        if (car.position.z > laneCenterZ + 145.0f) car.position.z = laneCenterZ - 145.0f;
         ++lastUpdatedCount_;
     }
 }

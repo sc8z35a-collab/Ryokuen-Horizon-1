@@ -68,6 +68,8 @@ public:
     static constexpr int32_t kGridMin = -2;
     static constexpr int32_t kGridMax = 2; // 5x5 = 25 cells = 2.25 km^2
     static constexpr float kCellSizeMeters = 300.0f;
+    static constexpr float kWorldHalfExtentMeters = 750.0f; // 2.5 * 300m = 1500m span [-750, +750]
+    static constexpr float kPlayableBoundMeters = 735.0f;   // 15m coastal seawall margin [-735, +735]
     static constexpr uint32_t kMaxVerticesPerCell = 16384U;
     static constexpr uint32_t kMaxIndicesPerCell = 49152U;
     static constexpr uint32_t kMaxCollidersPerCell = 128U;

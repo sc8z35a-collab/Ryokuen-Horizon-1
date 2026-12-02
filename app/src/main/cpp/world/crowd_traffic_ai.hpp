@@ -49,16 +49,22 @@ public:
     [[nodiscard]] const std::vector<PedestrianAgent>& pedestrians() const noexcept { return pedestrians_; }
     [[nodiscard]] const std::vector<TrafficVehicleAgent>& trafficVehicles() const noexcept { return traffic_; }
     [[nodiscard]] uint32_t lastFrameUpdatedAgents() const noexcept { return lastUpdatedCount_; }
+    [[nodiscard]] math::Vec3 activeAnchorCenter() const noexcept { return anchorCenter_; }
 
 private:
     static int64_t hashCell(int32_t cx, int32_t cz) noexcept {
         return (static_cast<int64_t>(cx) << 32) | (static_cast<uint32_t>(cz));
     }
 
+    void reanchorToCellCenter(float centerX, float centerZ) noexcept;
+
     std::vector<math::Vec3> sidewalkWaypoints_;
     std::vector<PedestrianAgent> pedestrians_;
     std::vector<TrafficVehicleAgent> traffic_;
     std::unordered_map<int64_t, std::vector<uint32_t>> spatialHash_;
+    math::Vec3 anchorCenter_{0.0f, 0.0f, 0.0f};
+    int32_t anchorCellX_{0};
+    int32_t anchorCellZ_{0};
     TrafficSignalPhase signalPhase_{TrafficSignalPhase::NorthSouthGreen};
     float signalTimer_{0.0f};
     uint32_t lastUpdatedCount_{0U};

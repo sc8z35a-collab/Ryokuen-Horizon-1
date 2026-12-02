@@ -50,6 +50,11 @@ public:
     void restoreState(const math::Vec3& footPos, float yawRad, float pitchRad,
                       float timeOfDay, float rainWetness) noexcept;
 
+    // Seamless player <-> vehicle coordinate handoff across the 2.25 km^2 world (Q77:A)
+    void syncPositionToVehicle(const math::Vec3& vehiclePos, float vehicleYawRad) noexcept;
+    void syncFromVehicleExit(const math::Vec3& vehiclePos, float vehicleYawRad,
+                             std::span<const AabbCollider> colliders) noexcept;
+
 private:
     void applyWeatherPreset(uint32_t preset) noexcept;
     void resolveHorizontalCollisions(math::Vec3& candidate, std::span<const AabbCollider> colliders) const noexcept;
