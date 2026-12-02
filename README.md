@@ -1,17 +1,18 @@
-# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 9 Open-World Engine (`0.9.0-phase9`)
+# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 10 Open-World Engine (`0.10.0-phase10`)
 
 Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 モジュラー Render Graph 搭載一人称オープンワールド 3D ゲームエンジン。
 
 ## ドキュメント
 - ストーリー・5 地区都市構成・ルックデブ仕様：[docs/WORLD_AND_STORY_DESIGN.md](docs/WORLD_AND_STORY_DESIGN.md)
 - システムアーキテクチャ・Vulkan 1.3 Render Graph・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
-- サプライチェーン構成（CycloneDX 1.5 SBOM v10）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
+- サプライチェーン構成（CycloneDX 1.5 SBOM v11）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
 
-## Phase 9 実装済みコア機能（`0.9.0-phase9`）
-- **Zero-Sync-Hazard Vulkan 1.3 完全ダブルバッファリング＆TAAU/SGSR 2.0 出力パリティ（`Q90:A`）**：全 CPU 更新 UBO/SSBO（`lightBuffers_`・`computeParamsUbos_`・`cullClusterBuffers_`）・全コンピュートディスクリプタセット（`frameSlot × pingPongB` 4 セット分離）・RT TLAS/UBO を `kFramesInFlight = 2` へ二重化し、`taau_fallback.comp` のデュアル出力化により `postDescSet_` 毎フレーム更新（`VUID-vkUpdateDescriptorSets-None-03047`）を撤廃・非 Adreno 機の Bloom/Auto-Exposure を完全統合。
-- **永続 5-Mip RG32F Min/Max Hi-Z ピラミッド＆コンサバティブ GPU オクルージョンカリング（`Q91:A`）**：`hiZTex_` を非エイリアシング永続 5-Mip RG32F（`.r`=最近距離 max / `.g`=最遠遮蔽 min）へ移行し、`gpu_cull.comp` に前フレーム DRS サブレクト対応 8 頂点 AABB 遮蔽判定（初回／DRS 変化／`>6m` 移動／`>8.1°` 急旋回時は自動フェイルオープン）を統合。
-- **シームレス 15% CSM 境界遷移・Reverse-Z コンタクトシャドウ・コンテキスト光学（`Q92:A`, `Q93:A`）**：`deferred_lighting.frag` のカスケード末尾 15% エルミート遷移ブレンド、`gtao_halfres.comp`（RG8 出力）への近距離 6-tap Reverse-Z スクリーン空間コンタクトシャドウ統合（`Nominal`/`Light` 熱ティア限定）、および 128B `PostPushGpu` 枠内でのスキャナー／高速運転 DoF・降雨時画面周縁レンズ水滴屈折（`Nominal` 限定）を実装。
-- **Phase 1〜8 基盤継承**：Zero-Reallocation DRS (`1.0→0.65`)、Cascade 0–1 動的車両＆16 ボーン歩行者 CSM シャドウ、48B 指向性ヘッドライト／テールライト、NDK デッドロック回避 AAudio 自動復旧、Android 17 動的 `WindowInsets`・`density|fontScale` 継続性、Save Vault v3（`ML-DSA-65`）、16KB ELF/`GNU_RELRO`、および 5 段階自動品質ゲート。
+## Phase 10 実装済みコア機能（`0.10.0-phase10`）
+- **Temporal Reflection Accumulation ＋ 3×3 分散クリップ（`Q96:A`, `Q100:A`）**：半解像度 `RGBA16F` 永続履歴 `reflHistoryA_/B_` と 4 静的計算ディスクリプタセットにより、1-spp SSR/RT 濡れ路面反射のチラつきをレイ数増加なしで抑制（速度応答 EMA・3×3 重み付き標準偏差クランプ・DRS 変化／テレポート時フェイルオープンリセット）。
+- **Temporal 3D Froxel Volumetric Fog 再投影（`Q97:A`, `Q100:A`）**：`160×90×32` 永続 3D 二重化 `froxelFogA_/B_` と静的 `postDescSets_[2]` を導入し、`prevFroxelViewProj` による逆指数 Z 変換再投影（Vulkan Pre-Rotation 0/90/180/270° 不変）で CSM ゴッドレイと移動車両ヘッドライト光束のスライス点滅を抑制。
+- **3D 深度／高架下遮蔽視差降雨・車両タイヤ水しぶき・HLOD 地平線大気整合（`Q98:A`）**：`deferred_lighting.frag` の 2D 雨線を 3 層物理深度＋高架下シェルター遮蔽へ刷新し、濡れ路面走行車両テールライト後方へタイヤ水しぶきミストを重畳、`hlod_impostor.frag` の遠景を `sky_lut.comp` 地平線へ整合。
+- **検証済み 3-Mip KTX2/ASTC 4×4 ＆ GLB 実 GPU アップロード結合（`Q99:A`, `Q100:A`）**：SHA-256＋`parseKtx2ImageStrict` 境界検証済み 3-mip `asphalt_wet_astc4x4.ktx2`（`textureCompressionASTC_LDR` 照合＋非対応 GPU 用 RGBA8 安全フォールバック）を `gbuffer_city.frag` (`binding=7`) で路面サンプリングし、`tinygltf v3 (TG3_STRICT)` 検証済み `ryokuen_beacon.glb` を CSM／G-Buffer で実描画。
+- **Phase 1〜9 基盤継承**：Zero-Sync-Hazard `kFramesInFlight = 2` 完全二重化、永続 5-Mip RG32F Hi-Z 遮蔽カリング、15% CSM 境界ブレンド＋RG8 コンタクトシャドウ、Zero-Reallocation DRS (`1.0→0.65`)、NDK デッドロック回避 AAudio 復旧、Android 17 動的 `WindowInsets`・Save Vault v3（`ML-DSA-65`）、16KB ELF/`GNU_RELRO`、および 5 段階自動品質ゲート。
 
 ## ビルド＆全 5 品質ゲート検証
 ```bash

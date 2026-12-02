@@ -29,7 +29,14 @@ bool VulkanTbdrRenderer::createSamplers() {
     nearSci.minFilter = VK_FILTER_NEAREST;
     nearSci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     nearSci.maxLod = VK_LOD_CLAMP_NONE; // Required for multi-mip Reverse-Z Hi-Z pyramid sampling (Q91:A)
-    return vkCreateSampler(device_, &nearSci, nullptr, &nearestClampSampler_) == VK_SUCCESS;
+    if (vkCreateSampler(device_, &nearSci, nullptr, &nearestClampSampler_) != VK_SUCCESS) return false;
+
+    VkSamplerCreateInfo repSci = lin;
+    repSci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    repSci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    repSci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    repSci.maxLod = VK_LOD_CLAMP_NONE; // Multi-mip ASTC 4x4 / RGBA8 asphalt detail tiling (Q99:A)
+    return vkCreateSampler(device_, &repSci, nullptr, &repeatLinearSampler_) == VK_SUCCESS;
 }
 
 bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& cityData,
@@ -136,6 +143,183 @@ bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& city
         if (!createBufferResource(kComputeSlotStride * 8U, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, computeParamsUbos_[i])) return false;
     }
     return true;
+}
+
+bool VulkanTbdrRenderer::createBundledAssetGpuResources(core::MemoryBudgetManager& budget) {
+    // 1. Upload verified GLB landmark beacon mesh (models/ryokuen_beacon.glb, Q99:A, Q100:A)
+    if (bundledBeaconMesh_.vertices.empty() || bundledBeaconMesh_.indices.empty()) {
+        return false;
+    }
+    std::vector<world::CityVertex> placedBeacon = bundledBeaconMesh_.vertices;
+    for (auto& v : placedBeacon) {
+        // Place scaled landmark beacon at the central harbor plaza (-26m along boulevard)
+        v.pos[0] = v.pos[0] * 2.2f;
+        v.pos[1] = v.pos[1] * 2.2f;
+        v.pos[2] = v.pos[2] * 2.2f - 26.0f;
+        v.baseColor[0] = 0.14f;
+        v.baseColor[1] = 0.72f;
+        v.baseColor[2] = 0.85f;
+        v.baseColor[3] = 1.0f;
+        v.materialParams[0] = 0.78f; // metallic
+        v.materialParams[1] = 0.18f; // roughness
+        v.materialParams[2] = 1.0f;  // ClearCoat metallic sheen
+        v.materialParams[3] = (v.pos[1] > 2.0f) ? 2.4f : 0.65f; // glowing crown tip
+    }
+
+    const VkDeviceSize bVbSize = static_cast<VkDeviceSize>(placedBeacon.size()) * sizeof(world::CityVertex);
+    const VkDeviceSize bIbSize = static_cast<VkDeviceSize>(bundledBeaconMesh_.indices.size()) * sizeof(uint32_t);
+    if (!budget.tryAllocate(core::MemoryCategory::Geometry, bVbSize + bIbSize)) {
+        return false;
+    }
+    const VkMemoryPropertyFlags hostFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!createBufferResource(bVbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostFlags, true, beaconVertexBuffer_)) return false;
+    std::memcpy(beaconVertexBuffer_.mapped, placedBeacon.data(), static_cast<size_t>(bVbSize));
+    beaconVertexCount_ = static_cast<uint32_t>(placedBeacon.size());
+
+    if (!createBufferResource(bIbSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, hostFlags, true, beaconIndexBuffer_)) return false;
+    std::memcpy(beaconIndexBuffer_.mapped, bundledBeaconMesh_.indices.data(), static_cast<size_t>(bIbSize));
+    beaconIndexCount_ = static_cast<uint32_t>(bundledBeaconMesh_.indices.size());
+
+    // 2. Upload verified multi-mip KTX2 ASTC 4x4 UNORM (textures/asphalt_wet_astc4x4.ktx2) or RGBA8 fallback (Q99:A, Q100:A)
+    if (bundledAsphaltKtx2_.mips.empty() || bundledAsphaltKtx2Bytes_.empty()) {
+        return false;
+    }
+    VkFormatProperties fmtProps{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice_, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &fmtProps);
+    const bool useAstc = caps_.enableAstcTextures &&
+                         (bundledAsphaltKtx2_.header.vkFormat == static_cast<uint32_t>(VK_FORMAT_ASTC_4x4_UNORM_BLOCK)) &&
+                         ((fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0U);
+
+    VkFormat texFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    uint32_t texW = 16U;
+    uint32_t texH = 16U;
+    uint32_t texMips = 3U;
+    std::vector<uint8_t> stagingBytes;
+    std::vector<VkBufferImageCopy> copyRegions;
+
+    if (useAstc) {
+        texFormat = VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        texW = bundledAsphaltKtx2_.header.pixelWidth;
+        texH = bundledAsphaltKtx2_.header.pixelHeight;
+        texMips = static_cast<uint32_t>(bundledAsphaltKtx2_.mips.size());
+        for (const auto& mip : bundledAsphaltKtx2_.mips) {
+            // Strict re-check against CPU buffer bounds before copy
+            if (mip.byteOffset > bundledAsphaltKtx2Bytes_.size() ||
+                mip.byteLength > (bundledAsphaltKtx2Bytes_.size() - mip.byteOffset)) {
+                return false;
+            }
+            while ((stagingBytes.size() % 16U) != 0U) {
+                stagingBytes.push_back(0U);
+            }
+            const VkDeviceSize off = static_cast<VkDeviceSize>(stagingBytes.size());
+            const auto* src = reinterpret_cast<const uint8_t*>(bundledAsphaltKtx2Bytes_.data() + mip.byteOffset);
+            stagingBytes.insert(stagingBytes.end(), src, src + mip.byteLength);
+
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = off;
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip.mipLevel, 0U, 1U};
+            reg.imageExtent = {mip.width, mip.height, 1U};
+            copyRegions.push_back(reg);
+        }
+    } else {
+        // Safe non-ASTC GPU fallback: deterministic 3-mip 16x16 -> 8x8 -> 4x4 RGBA8 wet-asphalt detail pyramid
+        for (uint32_t m = 0U; m < texMips; ++m) {
+            const uint32_t mw = std::max(texW >> m, 1U);
+            const uint32_t mh = std::max(texH >> m, 1U);
+            while ((stagingBytes.size() % 16U) != 0U) {
+                stagingBytes.push_back(0U);
+            }
+            const VkDeviceSize off = static_cast<VkDeviceSize>(stagingBytes.size());
+            for (uint32_t y = 0U; y < mh; ++y) {
+                for (uint32_t x = 0U; x < mw; ++x) {
+                    const auto shade = static_cast<uint8_t>(0x24U + (((x * 5U + y * 7U + m * 3U) % 11U) * 2U));
+                    stagingBytes.push_back(shade);
+                    stagingBytes.push_back(static_cast<uint8_t>(shade + 2U));
+                    stagingBytes.push_back(static_cast<uint8_t>(shade + 6U));
+                    stagingBytes.push_back(0xFFU);
+                }
+            }
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = off;
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0U, 1U};
+            reg.imageExtent = {mw, mh, 1U};
+            copyRegions.push_back(reg);
+        }
+    }
+
+    if (stagingBytes.empty() || copyRegions.empty() ||
+        !budget.tryAllocate(core::MemoryCategory::Textures, static_cast<uint64_t>(stagingBytes.size()))) {
+        return false;
+    }
+
+    if (!createImageResource({texW, texH, 1U}, texFormat,
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT, false, false, asphaltDetailTex_, texMips)) {
+        return false;
+    }
+
+    GpuBufferResource stagingBuf{};
+    if (!createBufferResource(static_cast<VkDeviceSize>(stagingBytes.size()),
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostFlags, true, stagingBuf)) {
+        destroyImageResource(asphaltDetailTex_);
+        return false;
+    }
+    std::memcpy(stagingBuf.mapped, stagingBytes.data(), stagingBytes.size());
+
+    VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cbAi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, commandPool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1U
+    };
+    if (vkAllocateCommandBuffers(device_, &cbAi, &uploadCmd) != VK_SUCCESS) {
+        destroyBufferResource(stagingBuf);
+        destroyImageResource(asphaltDetailTex_);
+        return false;
+    }
+
+    VkCommandBufferBeginInfo bi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+    };
+    vkBeginCommandBuffer(uploadCmd, &bi);
+    transitionImage(uploadCmd, asphaltDetailTex_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0U, VK_ACCESS_TRANSFER_WRITE_BIT, true);
+    vkCmdCopyBufferToImage(uploadCmd, stagingBuf.buffer, asphaltDetailTex_.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(copyRegions.size()), copyRegions.data());
+    transitionImage(uploadCmd, asphaltDetailTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    vkEndCommandBuffer(uploadCmd);
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0U, nullptr, nullptr, 1U, &uploadCmd, 0U, nullptr};
+    const VkResult subRes = vkQueueSubmit(graphicsQueue_, 1U, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(graphicsQueue_);
+    vkFreeCommandBuffers(device_, commandPool_, 1U, &uploadCmd);
+    destroyBufferResource(stagingBuf);
+    if (subRes != VK_SUCCESS) {
+        destroyImageResource(asphaltDetailTex_);
+        return false;
+    }
+
+    asphaltDetailIsAstc_ = useAstc;
+    // Release transient startup CPU staging memory now that GPU copies are resident
+    bundledAsphaltKtx2Bytes_.clear();
+    bundledAsphaltKtx2Bytes_.shrink_to_fit();
+    bundledBeaconMesh_.vertices.clear();
+    bundledBeaconMesh_.indices.clear();
+    return true;
+}
+
+void VulkanTbdrRenderer::destroyBundledAssetGpuResources() {
+    destroyImageResource(asphaltDetailTex_);
+    destroyBufferResource(beaconIndexBuffer_);
+    destroyBufferResource(beaconVertexBuffer_);
+    beaconVertexCount_ = 0U;
+    beaconIndexCount_ = 0U;
+    asphaltDetailIsAstc_ = false;
+    bundledAsphaltKtx2Bytes_.clear();
+    bundledAsphaltKtx2_ = {};
+    bundledBeaconMesh_ = {};
 }
 
 bool VulkanTbdrRenderer::createCsmResources(core::MemoryBudgetManager& budget) {
@@ -365,7 +549,7 @@ void VulkanTbdrRenderer::destroyCsmResources() {
 }
 
 bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
-    std::array<VkDescriptorSetLayoutBinding, 7> frameBindings{};
+    std::array<VkDescriptorSetLayoutBinding, 8> frameBindings{};
     frameBindings[0] = {0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     frameBindings[1] = {1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     frameBindings[2] = {2U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -373,6 +557,7 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
     frameBindings[4] = {4U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     frameBindings[5] = {5U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     frameBindings[6] = {6U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    frameBindings[7] = {7U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
 
     VkDescriptorSetLayoutCreateInfo frameLci{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0U,
@@ -385,7 +570,7 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
     VkDescriptorSetLayoutCreateInfo inputLci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0U, 4U, inputBindings.data()};
     if (vkCreateDescriptorSetLayout(device_, &inputLci, nullptr, &inputDescSetLayout_) != VK_SUCCESS) return false;
 
-    // 7 samplers (Scene, Bloom, Depth, GTAO, DenoisedRefl, FroxelFog, Gbuf1) + 1 readonly ExposureState SSBO (Q79:A, Q80:A)
+    // 7 samplers (Scene, Bloom, Depth, GTAO, DenoisedRefl, FroxelFog, Gbuf1) + 1 readonly ExposureState SSBO (Q79:A, Q80:A, Q97:A)
     std::array<VkDescriptorSetLayoutBinding, 8> postBindings{};
     for (uint32_t i = 0; i < 7U; ++i) postBindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     postBindings[7] = {7U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -397,20 +582,20 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
 
     std::array<VkDescriptorPoolSize, 4> poolSizes{{
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFramesInFlight * 4U},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight * 2U + 12U},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramesInFlight * 3U + 16U},
         {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 4U},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight * 3U + 4U}
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight * 3U + 6U}
     }};
-    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0U, kFramesInFlight + 4U, 4U, poolSizes.data()};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0U, kFramesInFlight + 6U, 4U, poolSizes.data()};
     if (vkCreateDescriptorPool(device_, &dpci, nullptr, &descriptorPool_) != VK_SUCCESS) return false;
 
     std::array<VkDescriptorPoolSize, 4> compPoolSizes{{
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48U},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96U},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64U},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40U}
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64U},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128U},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 80U},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48U}
     }};
-    VkDescriptorPoolCreateInfo cdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 64U, 4U, compPoolSizes.data()};
+    VkDescriptorPoolCreateInfo cdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 80U, 4U, compPoolSizes.data()};
     if (vkCreateDescriptorPool(device_, &cdpci, nullptr, &computeDescPool_) != VK_SUCCESS) return false;
 
     std::array<VkDescriptorSetLayout, kFramesInFlight> frameLayouts{frameDescSetLayout_, frameDescSetLayout_};
@@ -420,8 +605,10 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
     VkDescriptorSetAllocateInfo inputAi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool_, 1U, &inputDescSetLayout_};
     if (vkAllocateDescriptorSets(device_, &inputAi, &inputDescSet_) != VK_SUCCESS) return false;
 
-    VkDescriptorSetAllocateInfo postAi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool_, 1U, &postDescSetLayout_};
-    if (vkAllocateDescriptorSets(device_, &postAi, &postDescSet_) != VK_SUCCESS) return false;
+    // 2 static post descriptor sets (postDescSets_[0]=froxelFogA_, postDescSets_[1]=froxelFogB_, zero per-frame vkUpdateDescriptorSets, Q97:A, Q100:A)
+    std::array<VkDescriptorSetLayout, 2> postLayouts{postDescSetLayout_, postDescSetLayout_};
+    VkDescriptorSetAllocateInfo postAi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool_, 2U, postLayouts.data()};
+    if (vkAllocateDescriptorSets(device_, &postAi, postDescSets_.data()) != VK_SUCCESS) return false;
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         VkDescriptorBufferInfo frameBi{frameUniformBuffers_[i].buffer, 0U, sizeof(FrameUniformBufferGpu)};
@@ -430,14 +617,16 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
         VkDescriptorImageInfo csmImg{csmSampler_, csmArrayView_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo dynBi{dynamicInstanceBuffers_[i].buffer, 0U, dynamicInstanceBuffers_[i].size};
         VkDescriptorBufferInfo skinOutBi{pedSkinnedOutBuffer_.buffer, 0U, pedSkinnedOutBuffer_.size};
+        VkDescriptorImageInfo asphaltImg{repeatLinearSampler_, asphaltDetailTex_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
-        std::array<VkWriteDescriptorSet, 6> writes{{
+        std::array<VkWriteDescriptorSet, 7> writes{{
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 0U, 0U, 1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &frameBi, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 1U, 0U, 1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &lightBi, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 2U, 0U, 1U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &csmBi, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 3U, 0U, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &csmImg, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 4U, 0U, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dynBi, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 6U, 0U, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &skinOutBi, nullptr}
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 6U, 0U, 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &skinOutBi, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, frameDescSets_[i], 7U, 0U, 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &asphaltImg, nullptr, nullptr}
         }};
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0U, nullptr);
     }

@@ -90,28 +90,48 @@ glb = (
 with open(glb_path, "wb") as f:
     f.write(glb)
 
-# 2. Valid KTX2 ASTC 4x4 UNORM (vkFormat=157) 16x16 mip0 texture container
+# 2. Valid 3-mip KTX2 ASTC 4x4 UNORM (vkFormat=157) 16x16 -> 8x8 -> 4x4 wet-asphalt detail texture (Q99:A, Q100:A)
+def make_astc_void_block(r8, g8, b8, a8=255):
+    r16 = (r8 << 8) | r8
+    g16 = (g8 << 8) | g8
+    b16 = (b8 << 8) | b8
+    a16 = (a8 << 8) | a8
+    return bytes([0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) + struct.pack("<HHHH", r16, g16, b16, a16)
+
+# Deterministic aggregate micro-variation across 4x4, 2x2, and 1x1 ASTC 4x4 blocks
+mip0_blocks = []
+for by in range(4):
+    for bx in range(4):
+        shade = 0x24 + ((bx * 5 + by * 7) % 11) * 2
+        mip0_blocks.append(make_astc_void_block(shade, shade + 2, shade + 6, 0xFF))
+mip0_payload = b"".join(mip0_blocks)  # 16 blocks = 256 bytes
+
+mip1_blocks = []
+for by in range(2):
+    for bx in range(2):
+        shade = 0x28 + ((bx * 3 + by * 5) % 5) * 2
+        mip1_blocks.append(make_astc_void_block(shade, shade + 2, shade + 6, 0xFF))
+mip1_payload = b"".join(mip1_blocks)  # 4 blocks = 64 bytes
+
+mip2_payload = make_astc_void_block(0x2C, 0x2E, 0x34, 0xFF)  # 1 block = 16 bytes
+
 ktx2_id = bytes([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A])
-mip0_payload = bytes([0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-                      0x28, 0x28, 0x2C, 0x2C, 0x32, 0x32, 0xFF, 0xFF]) * 16  # 4x4 blocks = 16x16 px
-header = (
-    ktx2_id +
-    struct.pack("<IIIIIIIIIIIIIQQQQ",
-                157, 1, 16, 16, 0, 0, 1, 1, 0,  # vkFormat..supercompressionScheme
-                0, 0, 0, 0,                     # dfdOffset, dfdLength, kvdOffset, kvdLength
-                0, 0,                           # sgdOffset, sgdLength (2x uint64 = 16B -> total 80B)
-                104, len(mip0_payload))         # level0 byteOffset, byteLength (starts at offset 80)
-)
-# Exact 80-byte header + 24-byte level0 index (byteOffset, byteLength, uncompressedByteLength)
+# 80B header + 3 * 24B level index = 152B; pad 8B to 160B (16B ASTC block alignment)
+mip0_off = 160
+mip1_off = mip0_off + len(mip0_payload)  # 416
+mip2_off = mip1_off + len(mip1_payload)  # 480
 header_exact = (
     ktx2_id +
-    struct.pack("<9I", 157, 1, 16, 16, 0, 0, 1, 1, 0) +
+    struct.pack("<9I", 157, 1, 16, 16, 0, 0, 1, 3, 0) +
     struct.pack("<4I2Q", 0, 0, 0, 0, 0, 0) +
-    struct.pack("<3Q", 104, len(mip0_payload), len(mip0_payload))
+    struct.pack("<3Q", mip0_off, len(mip0_payload), len(mip0_payload)) +
+    struct.pack("<3Q", mip1_off, len(mip1_payload), len(mip1_payload)) +
+    struct.pack("<3Q", mip2_off, len(mip2_payload), len(mip2_payload)) +
+    b"\x00" * 8
 )
-assert len(header_exact) == 104
+assert len(header_exact) == 160
 with open(ktx2_path, "wb") as f:
-    f.write(header_exact + mip0_payload)
+    f.write(header_exact + mip0_payload + mip1_payload + mip2_payload)
 PY
 
 for rel in "models/ryokuen_beacon.glb" "textures/asphalt_wet_astc4x4.ktx2"; do

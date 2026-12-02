@@ -698,4 +698,151 @@ PostOpticsDecision computePostOpticsPolicyHost(core::ThermalTier tier,
     return out;
 }
 
+TemporalReflectionResult evaluateTemporalReflectionHost(
+    const TemporalReflectionInput& input) noexcept {
+    auto clampHdr = [](float v) noexcept -> float {
+        return std::isfinite(v) ? std::clamp(v, 0.0f, 4096.0f) : 0.0f;
+    };
+    TemporalReflectionResult out{};
+    out.rgb = {
+        clampHdr(input.spatialRgb.x),
+        clampHdr(input.spatialRgb.y),
+        clampHdr(input.spatialRgb.z)
+    };
+    out.confidence = std::isfinite(input.spatialConf) ? std::clamp(input.spatialConf, 0.0f, 1.0f) : 0.0f;
+    out.usedHistory = false;
+    out.effectiveAlpha = 1.0f;
+
+    if (input.resetHistory || input.spatialWeightSum <= 0.15f) {
+        return out;
+    }
+
+    const float prevU = input.currUv.x - input.velocityUv.x;
+    const float prevV = input.currUv.y - input.velocityUv.y;
+    if (!std::isfinite(prevU) || !std::isfinite(prevV) ||
+        prevU < 0.002f || prevU > 0.998f || prevV < 0.002f || prevV > 0.998f) {
+        return out;
+    }
+
+    const float gamma = std::clamp(input.varianceGamma, 0.5f, 3.0f);
+    const float minR = std::clamp(input.neighborhoodMean.x - gamma * std::max(input.neighborhoodStdDev.x, 0.0f), 0.0f, 4096.0f);
+    const float minG = std::clamp(input.neighborhoodMean.y - gamma * std::max(input.neighborhoodStdDev.y, 0.0f), 0.0f, 4096.0f);
+    const float minB = std::clamp(input.neighborhoodMean.z - gamma * std::max(input.neighborhoodStdDev.z, 0.0f), 0.0f, 4096.0f);
+    const float maxR = std::clamp(input.neighborhoodMean.x + gamma * std::max(input.neighborhoodStdDev.x, 0.0f), minR, 4096.0f);
+    const float maxG = std::clamp(input.neighborhoodMean.y + gamma * std::max(input.neighborhoodStdDev.y, 0.0f), minG, 4096.0f);
+    const float maxB = std::clamp(input.neighborhoodMean.z + gamma * std::max(input.neighborhoodStdDev.z, 0.0f), minB, 4096.0f);
+
+    const float histR = std::clamp(clampHdr(input.prevHistoryRgb.x), minR, maxR);
+    const float histG = std::clamp(clampHdr(input.prevHistoryRgb.y), minG, maxG);
+    const float histB = std::clamp(clampHdr(input.prevHistoryRgb.z), minB, maxB);
+    const float histConf = std::isfinite(input.prevHistoryConf) ? std::clamp(input.prevHistoryConf, 0.0f, 1.0f) : 0.0f;
+
+    const float velMag = std::sqrt(input.velocityUv.x * input.velocityUv.x +
+                                   input.velocityUv.y * input.velocityUv.y);
+    const float smoothMirrorBoost = (1.0f - std::clamp(input.centerRoughness / 0.35f, 0.0f, 1.0f)) * 0.06f;
+    const float alpha = std::clamp(input.temporalAlpha + velMag * 5.0f + smoothMirrorBoost, 0.08f, 0.92f);
+    const float confAlpha = std::max(alpha, 0.25f);
+
+    out.rgb = {
+        clampHdr(histR + (out.rgb.x - histR) * alpha),
+        clampHdr(histG + (out.rgb.y - histG) * alpha),
+        clampHdr(histB + (out.rgb.z - histB) * alpha)
+    };
+    out.confidence = std::clamp(histConf + (out.confidence - histConf) * confAlpha, 0.0f, 1.0f);
+    out.usedHistory = true;
+    out.effectiveAlpha = alpha;
+    return out;
+}
+
+bool shouldEnableTemporalFroxelHistory(const FroxelTemporalGuardInput& input) noexcept {
+    if (!input.prevFroxelValid) {
+        return false;
+    }
+    if (std::fabs(input.currFogMaxDist - input.prevFogMaxDist) > 1.0f) {
+        return false;
+    }
+    // Fail-open on camera teleport (> 8 m between froxel updates)
+    const math::Vec3 delta = input.currCameraPos - input.prevCameraPos;
+    if (math::dot(delta, delta) > 64.0f) {
+        return false;
+    }
+    // Fail-open on sharp camera snap turn (> ~18 deg between froxel updates, cos(18 deg) ~= 0.951)
+    const math::Vec3 prevF = math::normalize(input.prevCameraForward);
+    const math::Vec3 currF = math::normalize(input.currCameraForward);
+    if (math::dot(prevF, currF) < 0.951f) {
+        return false;
+    }
+    return true;
+}
+
+FroxelReprojectionResult evaluateTemporalFroxelReprojectionHost(
+    const math::Mat4& prevViewProj,
+    const math::Vec3& worldSamplePos,
+    float prevFogNear,
+    float prevFogMaxDist) noexcept {
+    FroxelReprojectionResult res{};
+    const float fNear = std::max(prevFogNear, 0.05f);
+    const float fMax = std::max(prevFogMaxDist, fNear + 1.0f);
+
+    const math::Vec4 clip = math::multiply(
+        prevViewProj, math::Vec4{worldSamplePos.x, worldSamplePos.y, worldSamplePos.z, 1.0f});
+    if (!std::isfinite(clip.w) || clip.w <= fNear || clip.w > fMax) {
+        return res;
+    }
+    const float invW = 1.0f / clip.w;
+    const float u = (clip.x * invW) * 0.5f + 0.5f;
+    const float v = (clip.y * invW) * 0.5f + 0.5f;
+    if (!std::isfinite(u) || !std::isfinite(v) ||
+        u < 0.005f || u > 0.995f || v < 0.005f || v > 0.995f) {
+        return res;
+    }
+
+    const float sliceZ = std::clamp(std::log(clip.w / fNear) / std::log(fMax / fNear), 0.0f, 1.0f);
+    res.valid = true;
+    res.prevUvw = {u, v, sliceZ};
+    res.prevLinearDist = clip.w;
+    return res;
+}
+
+bool isPointInsideUnderpassShelter(const math::Vec3& worldPos) noexcept {
+    return (std::fabs(worldPos.z + 55.0f) < 9.5f) && (worldPos.y < 10.5f);
+}
+
+uint32_t evaluateParallaxRainLayerMaskHost(const math::Vec3& camPos,
+                                           const math::Vec3& rayDir,
+                                           float sceneDist,
+                                           float rainWetness) noexcept {
+    if (!std::isfinite(rainWetness) || rainWetness < 0.20f) {
+        return 0U;
+    }
+    const math::Vec3 dir = math::normalize(rayDir);
+    // Suppress upward rain lookup while player stands directly under the concrete highway overpass
+    if (isPointInsideUnderpassShelter(camPos) && dir.y > 0.15f) {
+        return 0U;
+    }
+    static constexpr std::array<float, 3> kLayerDists{3.8f, 9.5f, 17.5f};
+    uint32_t mask = 0U;
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        if (sceneDist < kLayerDists[i]) {
+            continue;
+        }
+        const math::Vec3 samplePos = camPos + dir * kLayerDists[i];
+        if (isPointInsideUnderpassShelter(samplePos)) {
+            continue;
+        }
+        mask |= (1U << i);
+    }
+    return mask;
+}
+
+float computeHlodHorizonFadeHost(float cameraDistanceMeters,
+                                 float worldHeightY,
+                                 float rainWetness) noexcept {
+    const float d = std::max(cameraDistanceMeters, 0.0f);
+    const float rain = std::clamp(rainWetness, 0.0f, 1.0f);
+    const float distT = std::clamp((d - 140.0f) / 420.0f, 0.0f, 1.0f);
+    const float baseMist = 1.0f - std::clamp(worldHeightY / 32.0f, 0.0f, 1.0f);
+    return std::clamp(distT * (0.45f + 0.35f * baseMist + 0.20f * rain), 0.0f, 0.85f);
+}
+
 } // namespace ryokuen::graphics

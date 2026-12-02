@@ -16,6 +16,9 @@ layout(set = 0, binding = 0) uniform FrameUniforms {
     uint pad0;
 } uFrame;
 
+// Live GPU-uploaded 3-mip KTX2 ASTC 4x4 UNORM (or RGBA8 fallback) wet-asphalt detail texture (Phase 10 / Q99:A)
+layout(set = 0, binding = 7) uniform sampler2D uAsphaltDetailTex;
+
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inWorldNormal;
 layout(location = 2) in vec2 inUv;
@@ -247,9 +250,12 @@ void main() {
     // -----------------------------------------------------------------
     else if (shadingModel == 3) {
         vec2 p = inWorldPos.xz;
+        vec3 astcSample = texture(uAsphaltDetailTex, p * 0.22).rgb;
+        float astcLuma = clamp(dot(astcSample, vec3(0.299, 0.587, 0.114)) * 5.2, 0.72, 1.24);
         float aggregate = valueNoise(p * 18.0);
         float wear = fbm(p * 0.14);
-        albedo *= mix(0.86, 1.12, aggregate) * mix(0.82, 1.06, wear);
+        albedo *= mix(0.86, 1.12, aggregate) * mix(0.82, 1.06, wear) * mix(1.0, astcLuma, 0.55);
+        albedo = mix(albedo, astcSample * 1.15, 0.18);
 
         float nx = valueNoise(p * 16.0 + vec2(0.15, 0.0)) - valueNoise(p * 16.0 - vec2(0.15, 0.0));
         float nz = valueNoise(p * 16.0 + vec2(0.0, 0.15)) - valueNoise(p * 16.0 - vec2(0.0, 0.15));

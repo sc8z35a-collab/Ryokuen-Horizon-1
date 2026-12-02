@@ -114,6 +114,125 @@ bool parseKtx2Header(std::span<const std::byte> data, Ktx2HeaderInfo& out) noexc
     return true;
 }
 
+bool parseKtx2ImageStrict(std::span<const std::byte> data,
+                          ParsedKtx2Image& out,
+                          size_t maxTotalPayloadBytes) {
+    out = ParsedKtx2Image{};
+    if (!parseKtx2Header(data, out.header)) {
+        return false;
+    }
+    // Fail-closed: only uncompressed 2D single-layer, single-face images are accepted for direct GPU staging
+    if (out.header.supercompressionScheme != 0U || out.header.faceCount != 1U || out.header.layerCount != 1U) {
+        return false;
+    }
+
+    uint32_t blockW = 0U;
+    uint32_t blockH = 0U;
+    size_t blockBytes = 0U;
+    constexpr uint32_t kVkFormatR8G8B8A8Unorm = 37U;
+    constexpr uint32_t kVkFormatEtc2R8G8B8Unorm = 147U;
+    switch (out.header.vkFormat) {
+        case kVkFormatAstc4x4Unorm:
+        case kVkFormatAstc4x4Srgb:
+            blockW = 4U; blockH = 4U; blockBytes = 16U;
+            break;
+        case kVkFormatAstc6x6Unorm:
+        case kVkFormatAstc6x6Srgb:
+            blockW = 6U; blockH = 6U; blockBytes = 16U;
+            break;
+        case kVkFormatAstc8x8Unorm:
+        case kVkFormatAstc8x8Srgb:
+            blockW = 8U; blockH = 8U; blockBytes = 16U;
+            break;
+        case kVkFormatEtc2R8G8B8Unorm:
+            blockW = 4U; blockH = 4U; blockBytes = 8U;
+            break;
+        case kVkFormatR8G8B8A8Unorm:
+            blockW = 1U; blockH = 1U; blockBytes = 4U;
+            break;
+        default:
+            return false;
+    }
+
+    // Reject impossible mip counts exceeding full pyramid depth
+    const uint32_t maxDim = std::max(out.header.pixelWidth, out.header.pixelHeight);
+    uint32_t maxAllowedMips = 1U;
+    for (uint32_t d = maxDim; d > 1U; d >>= 1U) {
+        ++maxAllowedMips;
+    }
+    if (out.header.levelCount == 0U || out.header.levelCount > maxAllowedMips) {
+        return false;
+    }
+
+    const size_t levelTableEnd = 80U + static_cast<size_t>(out.header.levelCount) * 24U;
+    if (levelTableEnd > data.size()) {
+        return false;
+    }
+
+    security::CheckedBufferReader reader(data);
+    if (!reader.skip(80U)) {
+        return false;
+    }
+
+    out.mips.reserve(out.header.levelCount);
+    size_t totalBytes = 0U;
+    for (uint32_t m = 0U; m < out.header.levelCount; ++m) {
+        uint64_t byteOffset = 0ULL;
+        uint64_t byteLength = 0ULL;
+        uint64_t uncompressedLength = 0ULL;
+        if (!reader.readPod(byteOffset) || !reader.readPod(byteLength) || !reader.readPod(uncompressedLength)) {
+            out = ParsedKtx2Image{};
+            return false;
+        }
+
+        const uint32_t mipW = std::max(out.header.pixelWidth >> m, 1U);
+        const uint32_t mipH = std::max(out.header.pixelHeight >> m, 1U);
+        const uint64_t blocksX = (static_cast<uint64_t>(mipW) + blockW - 1ULL) / blockW;
+        const uint64_t blocksY = (static_cast<uint64_t>(mipH) + blockH - 1ULL) / blockH;
+        const uint64_t blockCount = blocksX * blocksY;
+        size_t expectedBytes = 0U;
+        if (blockCount == 0ULL || blockCount > maxTotalPayloadBytes ||
+            !security::CheckedBufferReader::checkedArrayBytes(
+                static_cast<size_t>(blockCount), blockBytes, maxTotalPayloadBytes, expectedBytes)) {
+            out = ParsedKtx2Image{};
+            return false;
+        }
+
+        if (byteLength != static_cast<uint64_t>(expectedBytes) ||
+            uncompressedLength != static_cast<uint64_t>(expectedBytes)) {
+            out = ParsedKtx2Image{};
+            return false;
+        }
+        if (byteOffset < static_cast<uint64_t>(levelTableEnd) ||
+            byteOffset > static_cast<uint64_t>(data.size()) ||
+            byteLength > (static_cast<uint64_t>(data.size()) - byteOffset)) {
+            out = ParsedKtx2Image{};
+            return false;
+        }
+
+        const size_t offSz = static_cast<size_t>(byteOffset);
+        const size_t lenSz = static_cast<size_t>(byteLength);
+        // Reject overlapping mip slices inside payload buffer
+        for (const auto& prev : out.mips) {
+            const size_t prevEnd = prev.byteOffset + prev.byteLength;
+            const size_t currEnd = offSz + lenSz;
+            if (!(currEnd <= prev.byteOffset || offSz >= prevEnd)) {
+                out = ParsedKtx2Image{};
+                return false;
+            }
+        }
+        if (lenSz > (maxTotalPayloadBytes - totalBytes)) {
+            out = ParsedKtx2Image{};
+            return false;
+        }
+        totalBytes += lenSz;
+        out.mips.push_back({m, mipW, mipH, offSz, lenSz});
+    }
+
+    out.totalPayloadBytes = totalBytes;
+    return !out.mips.empty();
+}
+
 bool loadGltfFromMemoryStrict(std::span<const std::byte> glbOrGltfBytes,
                               LoadedGltfMesh& out,
                               size_t maxVertices) {

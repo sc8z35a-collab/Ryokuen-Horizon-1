@@ -194,4 +194,69 @@ struct PostOpticsDecision {
                                                              bool hdr10Enabled,
                                                              float elapsedSeconds) noexcept;
 
+// Phase 10 (Q96:A): Temporal Reflection Accumulation + 3x3 Variance Clipping host mirror
+struct TemporalReflectionInput {
+    math::Vec3 spatialRgb{0.0f, 0.0f, 0.0f};
+    float spatialConf{0.0f};
+    math::Vec3 neighborhoodMean{0.0f, 0.0f, 0.0f};
+    math::Vec3 neighborhoodStdDev{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevHistoryRgb{0.0f, 0.0f, 0.0f};
+    float prevHistoryConf{0.0f};
+    math::Vec2 currUv{0.5f, 0.5f};
+    math::Vec2 velocityUv{0.0f, 0.0f};
+    float centerRoughness{0.15f};
+    float spatialWeightSum{1.0f};
+    float temporalAlpha{0.14f};
+    float varianceGamma{1.35f};
+    bool resetHistory{false};
+};
+
+struct TemporalReflectionResult {
+    math::Vec3 rgb{0.0f, 0.0f, 0.0f};
+    float confidence{0.0f};
+    bool usedHistory{false};
+    float effectiveAlpha{1.0f};
+};
+
+[[nodiscard]] TemporalReflectionResult evaluateTemporalReflectionHost(
+    const TemporalReflectionInput& input) noexcept;
+
+// Phase 10 (Q97:A): Temporal 3D Froxel Volumetric Fog reprojection guard & host mirror
+struct FroxelTemporalGuardInput {
+    bool prevFroxelValid{false};
+    math::Vec3 prevCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 currCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevCameraForward{0.0f, 0.0f, -1.0f};
+    math::Vec3 currCameraForward{0.0f, 0.0f, -1.0f};
+    float prevFogMaxDist{180.0f};
+    float currFogMaxDist{180.0f};
+};
+
+[[nodiscard]] bool shouldEnableTemporalFroxelHistory(
+    const FroxelTemporalGuardInput& input) noexcept;
+
+struct FroxelReprojectionResult {
+    bool valid{false};
+    math::Vec3 prevUvw{0.0f, 0.0f, 0.0f};
+    float prevLinearDist{0.0f};
+};
+
+[[nodiscard]] FroxelReprojectionResult evaluateTemporalFroxelReprojectionHost(
+    const math::Mat4& prevViewProj,
+    const math::Vec3& worldSamplePos,
+    float prevFogNear,
+    float prevFogMaxDist) noexcept;
+
+// Phase 10 (Q98:A): Underpass shelter masking, depth-occluded parallax rain & HLOD horizon aerial fade mirrors
+[[nodiscard]] bool isPointInsideUnderpassShelter(const math::Vec3& worldPos) noexcept;
+
+[[nodiscard]] uint32_t evaluateParallaxRainLayerMaskHost(const math::Vec3& camPos,
+                                                         const math::Vec3& rayDir,
+                                                         float sceneDist,
+                                                         float rainWetness) noexcept;
+
+[[nodiscard]] float computeHlodHorizonFadeHost(float cameraDistanceMeters,
+                                               float worldHeightY,
+                                               float rainWetness) noexcept;
+
 } // namespace ryokuen::graphics

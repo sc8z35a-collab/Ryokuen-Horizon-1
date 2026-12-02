@@ -1696,6 +1696,227 @@ void testContextOpticsDofRainLensClampingAndPhasePacking() {
     RYK_CHECK(((longSession.packedHdrModeAndRainPhase >> 8U) & 0xFFFFU) < 65536U);
 }
 
+void testPhase10TemporalReflectionAccumulationAndVarianceClip() {
+    using namespace ryokuen::graphics;
+
+    static_assert(sizeof(ReflDenoisePushGpu) == 96U);
+    static_assert(sizeof(FroxelUniformsGpu) == 224U);
+
+    // 1. Steady pixel with extreme outlier previous history -> clamped strictly inside 3x3 variance box (ghost suppression, Q96:A)
+    TemporalReflectionInput in{};
+    in.spatialRgb = {1.0f, 1.2f, 1.4f};
+    in.spatialConf = 0.85f;
+    in.neighborhoodMean = {1.0f, 1.2f, 1.4f};
+    in.neighborhoodStdDev = {0.2f, 0.2f, 0.2f};
+    in.prevHistoryRgb = {80.0f, 90.0f, 100.0f}; // Ghost highlight from fast-passing vehicle
+    in.prevHistoryConf = 0.90f;
+    in.currUv = {0.5f, 0.5f};
+    in.velocityUv = {0.0f, 0.0f};
+    in.centerRoughness = 0.10f;
+    in.spatialWeightSum = 0.85f;
+    in.temporalAlpha = 0.14f;
+    in.varianceGamma = 1.35f;
+    in.resetHistory = false;
+
+    const TemporalReflectionResult clamped = evaluateTemporalReflectionHost(in);
+    RYK_CHECK(clamped.usedHistory);
+    RYK_CHECK(clamped.rgb.x <= 1.0f + 1.35f * 0.2f + 1e-3f);
+    RYK_CHECK(clamped.rgb.y <= 1.2f + 1.35f * 0.2f + 1e-3f);
+    RYK_CHECK(clamped.rgb.z <= 1.4f + 1.35f * 0.2f + 1e-3f);
+    RYK_CHECK(clamped.effectiveAlpha >= 0.08f && clamped.effectiveAlpha <= 0.92f);
+
+    // 2. Rapid motion increases effective alpha (faster adaptation, reduced smearing)
+    TemporalReflectionInput fastMove = in;
+    fastMove.velocityUv = {0.06f, 0.04f};
+    const TemporalReflectionResult moved = evaluateTemporalReflectionHost(fastMove);
+    RYK_CHECK(moved.usedHistory);
+    RYK_CHECK(moved.effectiveAlpha > clamped.effectiveAlpha + 0.15f);
+
+    // 3. Out-of-bounds reprojected UV -> rejects history cleanly
+    TemporalReflectionInput oob = in;
+    oob.currUv = {0.01f, 0.5f};
+    oob.velocityUv = {0.05f, 0.0f}; // prevU = -0.04 < 0.002
+    const TemporalReflectionResult oobRes = evaluateTemporalReflectionHost(oob);
+    RYK_CHECK(!oobRes.usedHistory && oobRes.effectiveAlpha == 1.0f);
+    RYK_CHECK(std::fabs(oobRes.rgb.x - in.spatialRgb.x) < 1e-4f);
+
+    // 4. Fail-open resetHistory OR low spatial weightSum (silhouette disocclusion) -> bypasses history
+    TemporalReflectionInput resetIn = in;
+    resetIn.resetHistory = true;
+    const TemporalReflectionResult resetRes = evaluateTemporalReflectionHost(resetIn);
+    RYK_CHECK(!resetRes.usedHistory && resetRes.effectiveAlpha == 1.0f);
+
+    TemporalReflectionInput disocc = in;
+    disocc.spatialWeightSum = 0.05f;
+    const TemporalReflectionResult disoccRes = evaluateTemporalReflectionHost(disocc);
+    RYK_CHECK(!disoccRes.usedHistory && disoccRes.effectiveAlpha == 1.0f);
+
+    // 5. Non-finite / overflow radiance values clamped cleanly to FP16-safe <= 4096.0
+    TemporalReflectionInput badIn = in;
+    badIn.prevHistoryRgb = {std::numeric_limits<float>::infinity(), 99999.0f, -10.0f};
+    const TemporalReflectionResult safeRes = evaluateTemporalReflectionHost(badIn);
+    RYK_CHECK(std::isfinite(safeRes.rgb.x) && safeRes.rgb.x >= 0.0f && safeRes.rgb.x <= 4096.0f);
+    RYK_CHECK(std::isfinite(safeRes.rgb.y) && safeRes.rgb.y >= 0.0f && safeRes.rgb.y <= 4096.0f);
+    RYK_CHECK(std::isfinite(safeRes.rgb.z) && safeRes.rgb.z >= 0.0f && safeRes.rgb.z <= 4096.0f);
+}
+
+void testPhase10TemporalFroxelReprojectionAndPreRotation() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Temporal Froxel fail-open guard: valid small step vs invalid/teleport/snap-turn/range-change (Q97:A)
+    FroxelTemporalGuardInput ok{};
+    ok.prevFroxelValid = true;
+    ok.prevCameraPos = {0.0f, 2.0f, 0.0f};
+    ok.currCameraPos = {0.4f, 2.0f, -0.8f};
+    ok.prevCameraForward = {0.0f, 0.0f, -1.0f};
+    ok.currCameraForward = normalize({0.05f, 0.0f, -1.0f});
+    ok.prevFogMaxDist = 180.0f;
+    ok.currFogMaxDist = 180.0f;
+    RYK_CHECK(shouldEnableTemporalFroxelHistory(ok));
+
+    FroxelTemporalGuardInput firstFrame = ok;
+    firstFrame.prevFroxelValid = false;
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(firstFrame));
+
+    FroxelTemporalGuardInput teleport = ok;
+    teleport.currCameraPos = {0.0f, 2.0f, -25.0f}; // > 8m jump
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(teleport));
+
+    FroxelTemporalGuardInput snapTurn = ok;
+    snapTurn.currCameraForward = normalize({0.65f, 0.0f, -1.0f}); // > 18 deg turn
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(snapTurn));
+
+    FroxelTemporalGuardInput rangeShift = ok;
+    rangeShift.currFogMaxDist = 140.0f;
+    RYK_CHECK(!shouldEnableTemporalFroxelHistory(rangeShift));
+
+    // 2. Exact 3D Froxel world-to-UVW reprojection across all 4 Vulkan Pre-Rotation transforms (0/90/180/270 deg)
+    const Vec3 camPos{0.0f, 2.0f, 0.0f};
+    const Mat4 view = lookAt(camPos, {0.0f, 2.0f, -10.0f}, {0.0f, 1.0f, 0.0f});
+    const float fogNear = 0.25f;
+    const float fogMax = 180.0f;
+    for (uint32_t preRot : {0x01U, 0x02U, 0x04U, 0x08U}) {
+        const Mat4 rawProj = perspectiveReverseZ(70.0f * kDegToRad, 16.0f / 9.0f, 0.12f, 600.0f);
+        const Mat4 proj = multiply(preRotationClipMatrix(preRot), rawProj);
+        const Mat4 prevVp = multiply(proj, view);
+
+        // World point straight ahead at distance = 25.0m -> clip.w == 25.0 regardless of pre-rotation
+        const Vec3 samplePt{0.0f, 2.0f, -25.0f};
+        const FroxelReprojectionResult r = evaluateTemporalFroxelReprojectionHost(prevVp, samplePt, fogNear, fogMax);
+        RYK_CHECK(r.valid);
+        RYK_CHECK(std::fabs(r.prevUvw.x - 0.5f) < 1e-3f);
+        RYK_CHECK(std::fabs(r.prevUvw.y - 0.5f) < 1e-3f);
+        RYK_CHECK(std::fabs(r.prevLinearDist - 25.0f) < 1e-2f);
+
+        const float expectedZ = std::log(25.0f / fogNear) / std::log(fogMax / fogNear);
+        RYK_CHECK(std::fabs(r.prevUvw.z - expectedZ) < 1e-4f);
+
+        // Behind camera or beyond fogMax -> rejected cleanly
+        const FroxelReprojectionResult behind = evaluateTemporalFroxelReprojectionHost(prevVp, {0.0f, 2.0f, 5.0f}, fogNear, fogMax);
+        RYK_CHECK(!behind.valid);
+        const FroxelReprojectionResult tooFar = evaluateTemporalFroxelReprojectionHost(prevVp, {0.0f, 2.0f, -240.0f}, fogNear, fogMax);
+        RYK_CHECK(!tooFar.valid);
+    }
+}
+
+void testPhase10StrictKtx2MultiMipAndBoundsSecurity() {
+    using namespace ryokuen::assets;
+
+    auto readBinFile = [](const char* path, std::vector<std::byte>& out) -> bool {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) return false;
+        const auto sz = ifs.tellg();
+        if (sz <= 0) return false;
+        out.resize(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(out.data()), sz);
+        return static_cast<bool>(ifs);
+    };
+
+    // 1. Live on-disk 3-mip ASTC 4x4 KTX2 passes strict multi-mip extraction (Q99:A, Q100:A)
+    std::vector<std::byte> ktxBytes;
+    RYK_CHECK(readBinFile("app/src/main/assets/textures/asphalt_wet_astc4x4.ktx2", ktxBytes));
+    ParsedKtx2Image parsed{};
+    RYK_CHECK(parseKtx2ImageStrict(ktxBytes, parsed));
+    RYK_CHECK(parsed.header.isAstcLdr && parsed.header.vkFormat == 157U);
+    RYK_CHECK(parsed.header.pixelWidth == 16U && parsed.header.pixelHeight == 16U);
+    RYK_CHECK(parsed.mips.size() == 3U);
+    RYK_CHECK(parsed.mips[0].width == 16U && parsed.mips[0].byteLength == 256U);
+    RYK_CHECK(parsed.mips[1].width == 8U && parsed.mips[1].byteLength == 64U);
+    RYK_CHECK(parsed.mips[2].width == 4U && parsed.mips[2].byteLength == 16U);
+    RYK_CHECK(parsed.totalPayloadBytes == 336U);
+
+    // 2. Truncated payload -> fail-closed rejection
+    std::vector<std::byte> truncated(ktxBytes.begin(), ktxBytes.end() - 4);
+    ParsedKtx2Image bad{};
+    RYK_CHECK(!parseKtx2ImageStrict(truncated, bad));
+
+    // 3. Tampered mip0 byteOffset pointing inside header/level table (< 152) -> fail-closed rejection
+    std::vector<std::byte> badOffset = ktxBytes;
+    const uint64_t illegalOff = 40ULL;
+    std::memcpy(badOffset.data() + 80U, &illegalOff, sizeof(illegalOff));
+    RYK_CHECK(!parseKtx2ImageStrict(badOffset, bad));
+
+    // 4. Tampered mip1 overlapping mip0 payload -> fail-closed rejection
+    std::vector<std::byte> overlap = ktxBytes;
+    const uint64_t mip0Start = 160ULL;
+    std::memcpy(overlap.data() + 80U + 24U, &mip0Start, sizeof(mip0Start));
+    RYK_CHECK(!parseKtx2ImageStrict(overlap, bad));
+
+    // 5. Tampered uncompressedByteLength mismatch -> fail-closed rejection
+    std::vector<std::byte> badUncomp = ktxBytes;
+    const uint64_t wrongLen = 512ULL;
+    std::memcpy(badUncomp.data() + 80U + 16U, &wrongLen, sizeof(wrongLen));
+    RYK_CHECK(!parseKtx2ImageStrict(badUncomp, bad));
+
+    // 6. Unsupported supercompressionScheme (e.g. BasisLZ=1) -> fail-closed rejection
+    std::vector<std::byte> badSuper = ktxBytes;
+    const uint32_t superComp = 1U;
+    std::memcpy(badSuper.data() + 44U, &superComp, sizeof(superComp));
+    RYK_CHECK(!parseKtx2ImageStrict(badSuper, bad));
+
+    // 7. Strict payload budget cap rejection (maxTotalPayloadBytes = 200 < 336)
+    RYK_CHECK(!parseKtx2ImageStrict(ktxBytes, bad, 200U));
+}
+
+void testPhase10DepthOccludedParallaxRainAndHlodAerial() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Open sky in rain passes all 3 parallax depth layers (mask == 0b111, Q98:A)
+    const Vec3 openStreet{0.0f, 1.7f, 0.0f};
+    const Vec3 fwd{0.0f, 0.0f, -1.0f};
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 500.0f, 0.85f) == 0b111U);
+
+    // 2. Close foreground wall at 2.0m occludes ALL 3 rain layers (mask == 0)
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 2.0f, 0.85f) == 0U);
+
+    // 3. Mid-distance building at 7.0m passes only near layer 0 (3.8m), occludes layers 1 & 2 (9.5m, 17.5m)
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 7.0f, 0.85f) == 0b001U);
+
+    // 4. Dry weather disables all rain layers
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(openStreet, fwd, 500.0f, 0.05f) == 0U);
+
+    // 5. Underpass shelter at z=-55m, y<10.5m masks out rain layers inside the covered concrete overpass
+    const Vec3 underpassCenter{0.0f, 2.0f, -55.0f};
+    RYK_CHECK(isPointInsideUnderpassShelter(underpassCenter));
+    RYK_CHECK(!isPointInsideUnderpassShelter({0.0f, 15.0f, -55.0f})); // Above overpass deck is open sky
+    // Looking up inside overpass -> completely masked (0)
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(underpassCenter, normalize({0.0f, 0.45f, -0.89f}), 500.0f, 0.9f) == 0U);
+    // Looking horizontally out of overpass -> near 3.8m layer inside overpass (-58.8m) is masked, outer 9.5m/17.5m visible
+    RYK_CHECK(evaluateParallaxRainLayerMaskHost(underpassCenter, fwd, 500.0f, 0.9f) == 0b110U);
+
+    // 6. HLOD horizon aerial fade increases monotonically with distance and is stronger near street base & in rain
+    const float nearFade = computeHlodHorizonFadeHost(140.0f, 10.0f, 0.0f);
+    const float midFade = computeHlodHorizonFadeHost(320.0f, 10.0f, 0.0f);
+    const float farBaseFade = computeHlodHorizonFadeHost(560.0f, 4.0f, 0.8f);
+    const float farCrownFade = computeHlodHorizonFadeHost(560.0f, 60.0f, 0.8f);
+    RYK_CHECK(nearFade == 0.0f);
+    RYK_CHECK(midFade > nearFade && farBaseFade > midFade);
+    RYK_CHECK(farBaseFade > farCrownFade && farBaseFade <= 0.85f);
+}
+
 } // namespace
 
 int main() {
@@ -1737,7 +1958,11 @@ int main() {
     testConservativeHiZOcclusionCullingAndFailOpenGuard();
     testCsmCascadeBorderBlendAndContactShadowThermalGate();
     testContextOpticsDofRainLensClampingAndPhasePacking();
+    testPhase10TemporalReflectionAccumulationAndVarianceClip();
+    testPhase10TemporalFroxelReprojectionAndPreRotation();
+    testPhase10StrictKtx2MultiMipAndBoundsSecurity();
+    testPhase10DepthOccludedParallaxRainAndHlodAerial();
 
-    std::printf("[Ryokuen Phase 9 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 10 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
