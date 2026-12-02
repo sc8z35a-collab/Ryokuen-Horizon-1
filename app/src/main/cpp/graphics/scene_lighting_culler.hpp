@@ -130,4 +130,68 @@ struct SwapchainResizeDecision {
     uint32_t currentHeight,
     uint32_t consecutiveOutOfDateCount) noexcept;
 
+// Phase 9 (Q90:A): Frame-slot & temporal ping-pong descriptor isolation helpers
+[[nodiscard]] uint32_t computeDescriptorPingPongIndex(uint32_t frameSlot,
+                                                      bool pingPongB,
+                                                      uint32_t framesInFlight = 2U) noexcept;
+
+// Phase 9 (Q91:A): Conservative Previous-Frame Hi-Z Occlusion Culling fail-open guard & host projection mirror
+struct HiZOcclusionGuardInput {
+    bool prevHiZValid{false};
+    uint32_t currRenderWidth{0U};
+    uint32_t currRenderHeight{0U};
+    uint32_t prevRenderWidth{0U};
+    uint32_t prevRenderHeight{0U};
+    math::Vec3 prevCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 currCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevCameraForward{0.0f, 0.0f, -1.0f};
+    math::Vec3 currCameraForward{0.0f, 0.0f, -1.0f};
+};
+
+[[nodiscard]] bool shouldEnableHiZOcclusionCulling(const HiZOcclusionGuardInput& input) noexcept;
+
+struct HiZOcclusionProbeResult {
+    bool testable{false};
+    bool occluded{false};
+    float clusterMaxReverseZ{0.0f};
+    float selectedMip{0.0f};
+    math::Vec2 uvMin{0.0f, 0.0f};
+    math::Vec2 uvMax{0.0f, 0.0f};
+};
+
+[[nodiscard]] HiZOcclusionProbeResult evaluateConservativeHiZOcclusionHost(
+    const math::Mat4& prevViewProj,
+    const math::Vec3& cameraPos,
+    const math::Vec3& sphereCenter,
+    float sphereRadius,
+    uint32_t prevHalfRenderWidth,
+    uint32_t prevHalfRenderHeight,
+    uint32_t maxHiZMip,
+    float sampledMinOccluderReverseZ) noexcept;
+
+// Phase 9 (Q92:A): Seamless CSM 15% border cascade blend mirror + thermal-gated Reverse-Z contact shadows
+[[nodiscard]] float computeCsmCascadeBlendWeightHost(float viewDist,
+                                                     const std::array<float, 4>& splits,
+                                                     uint32_t& outPrimaryCascade,
+                                                     uint32_t& outNextCascade) noexcept;
+
+[[nodiscard]] float computeContactShadowStrengthHost(core::ThermalTier tier,
+                                                     bool csmEnabled,
+                                                     float sunElevationY) noexcept;
+
+// Phase 9 (Q93:A): Context-driven DoF & perimeter rain lens droplet policy (packs cleanly in 128B PostPushGpu)
+struct PostOpticsDecision {
+    float dofFocusDepth{0.0f};
+    float dofAperture{0.0f};
+    float rainLensStrength{0.0f};
+    uint32_t packedHdrModeAndRainPhase{0U}; // bit0=HDR10 PQ, bits 8..23=16-bit rain animation phase
+};
+
+[[nodiscard]] PostOpticsDecision computePostOpticsPolicyHost(core::ThermalTier tier,
+                                                             float rainWetness,
+                                                             float cameraSpeedMps,
+                                                             bool scannerActive,
+                                                             bool hdr10Enabled,
+                                                             float elapsedSeconds) noexcept;
+
 } // namespace ryokuen::graphics

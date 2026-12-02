@@ -28,6 +28,7 @@ bool VulkanTbdrRenderer::createSamplers() {
     nearSci.magFilter = VK_FILTER_NEAREST;
     nearSci.minFilter = VK_FILTER_NEAREST;
     nearSci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    nearSci.maxLod = VK_LOD_CLAMP_NONE; // Required for multi-mip Reverse-Z Hi-Z pyramid sampling (Q91:A)
     return vkCreateSampler(device_, &nearSci, nullptr, &nearestClampSampler_) == VK_SUCCESS;
 }
 
@@ -44,7 +45,7 @@ bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& city
     const VkDeviceSize pedOutSize = static_cast<VkDeviceSize>(std::max<size_t>(dynamicRigs.pedestrianSkinnedVertices.size(), 1U)) *
                                     static_cast<VkDeviceSize>(world::kMaxDynamicPedestrians) * 32U;
     const VkDeviceSize pedIbSize = static_cast<VkDeviceSize>(std::max<size_t>(dynamicRigs.pedestrianIndices.size(), 1U)) * sizeof(uint32_t);
-    const VkDeviceSize lbSize = sizeof(LightUniformBufferGpu);
+    const VkDeviceSize lbSize = sizeof(LightUniformBufferGpu) * kFramesInFlight;
 
     if (!budget.tryAllocate(core::MemoryCategory::Geometry,
                             vbSize + ibSize + vehVbSize + vehIbSize + pedSrcSize + pedOutSize + pedIbSize + lbSize)) {
@@ -94,7 +95,6 @@ bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& city
     pedVertexCount_ = static_cast<uint32_t>(dynamicRigs.pedestrianSkinnedVertices.size());
     pedIndexCount_ = static_cast<uint32_t>(dynamicRigs.pedestrianIndices.size());
 
-    if (!createBufferResource(lbSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, lightBuffer_)) return false;
     heroCityLights_ = cityData.lights;
     LightUniformBufferGpu lightBlock{};
     cityLightCount_ = static_cast<uint32_t>(std::min<size_t>(cityData.lights.size(), 32U));
@@ -102,10 +102,6 @@ bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& city
     for (uint32_t i = 0; i < cityLightCount_; ++i) {
         lightBlock.lights[i] = cityData.lights[i];
     }
-    std::memcpy(lightBuffer_.mapped, &lightBlock, sizeof(lightBlock));
-
-    if (!createBufferResource(sizeof(ClusterBoundsGpu) * 64U, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostFlags, true, cullClusterBuffer_)) return false;
-    std::memset(cullClusterBuffer_.mapped, 0, sizeof(ClusterBoundsGpu) * 64U);
 
     if (!createBufferResource(sizeof(VkDrawIndexedIndirectCommand) * 64U,
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
@@ -122,18 +118,22 @@ bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& city
     std::memset(exposureStateBuffer_.mapped, 0, 64U);
     std::memcpy(exposureStateBuffer_.mapped, &initExp, sizeof(initExp));
 
-    if (!createBufferResource(kComputeSlotStride * 8U, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, computeParamsUbo_)) return false;
-
     const VkDeviceSize maxInstBytes = static_cast<VkDeviceSize>(world::kMaxDynamicVehicles + world::kMaxDynamicPedestrians) *
                                       sizeof(world::DynamicInstanceGpu);
     const VkDeviceSize maxBoneBytes = static_cast<VkDeviceSize>(world::kMaxDynamicPedestrians) *
                                       world::kBonesPerPedestrian * 64U;
 
+    // Phase 9 (Q90:A): Full kFramesInFlight double-buffering of ALL CPU-updated UBOs & cull SSBOs
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         if (!createBufferResource(sizeof(FrameUniformBufferGpu), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, frameUniformBuffers_[i])) return false;
+        if (!createBufferResource(sizeof(LightUniformBufferGpu), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, lightBuffers_[i])) return false;
+        std::memcpy(lightBuffers_[i].mapped, &lightBlock, sizeof(lightBlock));
         if (!createBufferResource(sizeof(CsmUniformBufferGpu), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, csmUniformBuffers_[i])) return false;
         if (!createBufferResource(maxInstBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostFlags, true, dynamicInstanceBuffers_[i])) return false;
         if (!createBufferResource(maxBoneBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostFlags, true, pedBoneBuffers_[i])) return false;
+        if (!createBufferResource(sizeof(ClusterBoundsGpu) * 64U, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostFlags, true, cullClusterBuffers_[i])) return false;
+        std::memset(cullClusterBuffers_[i].mapped, 0, sizeof(ClusterBoundsGpu) * 64U);
+        if (!createBufferResource(kComputeSlotStride * 8U, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, hostFlags, true, computeParamsUbos_[i])) return false;
     }
     return true;
 }
@@ -405,12 +405,12 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
     if (vkCreateDescriptorPool(device_, &dpci, nullptr, &descriptorPool_) != VK_SUCCESS) return false;
 
     std::array<VkDescriptorPoolSize, 4> compPoolSizes{{
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 36U},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64U},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 40U},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 48U},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 96U},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64U},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 40U}
     }};
-    VkDescriptorPoolCreateInfo cdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 48U, 4U, compPoolSizes.data()};
+    VkDescriptorPoolCreateInfo cdpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 64U, 4U, compPoolSizes.data()};
     if (vkCreateDescriptorPool(device_, &cdpci, nullptr, &computeDescPool_) != VK_SUCCESS) return false;
 
     std::array<VkDescriptorSetLayout, kFramesInFlight> frameLayouts{frameDescSetLayout_, frameDescSetLayout_};
@@ -425,7 +425,7 @@ bool VulkanTbdrRenderer::createDescriptorSetLayoutsAndPool() {
 
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         VkDescriptorBufferInfo frameBi{frameUniformBuffers_[i].buffer, 0U, sizeof(FrameUniformBufferGpu)};
-        VkDescriptorBufferInfo lightBi{lightBuffer_.buffer, 0U, sizeof(LightUniformBufferGpu)};
+        VkDescriptorBufferInfo lightBi{lightBuffers_[i].buffer, 0U, sizeof(LightUniformBufferGpu)};
         VkDescriptorBufferInfo csmBi{csmUniformBuffers_[i].buffer, 0U, sizeof(CsmUniformBufferGpu)};
         VkDescriptorImageInfo csmImg{csmSampler_, csmArrayView_, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo dynBi{dynamicInstanceBuffers_[i].buffer, 0U, dynamicInstanceBuffers_[i].size};

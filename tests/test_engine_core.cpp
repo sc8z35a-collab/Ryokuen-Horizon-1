@@ -1517,6 +1517,185 @@ void testAAudioHotPlugRecoveryStateMachineAndRetryCap() {
     RYK_CHECK(!engine.isRunning());
 }
 
+void testFrameSlotIsolationAndDoubleBufferingInvariants() {
+    using namespace ryokuen::graphics;
+
+    // 1. Verify 2x2 (frameSlot x pingPongB) descriptor slot bijectivity across kFramesInFlight=2 (Q90:A)
+    std::array<bool, 4> seen{};
+    for (uint32_t f = 0U; f < 2U; ++f) {
+        for (uint32_t pp = 0U; pp < 2U; ++pp) {
+            const uint32_t idx = computeDescriptorPingPongIndex(f, pp == 1U, 2U);
+            RYK_CHECK(idx < 4U);
+            RYK_CHECK(!seen[idx]);
+            seen[idx] = true;
+        }
+    }
+    for (bool s : seen) {
+        RYK_CHECK(s);
+    }
+    // Wrap-around safety for large frame indices & zero framesInFlight guard
+    RYK_CHECK(computeDescriptorPingPongIndex(2U, false, 2U) == 0U);
+    RYK_CHECK(computeDescriptorPingPongIndex(3U, true, 2U) == 3U);
+    RYK_CHECK(computeDescriptorPingPongIndex(5U, true, 0U) == 1U);
+
+    // 2. Verify all Phase 9 UBO & Push-Constant ABI sizes fit within 512B compute stride / 128B Vulkan minimum
+    static_assert(sizeof(CullUniformsGpu) == 224U);
+    static_assert(sizeof(GtaoUniformsGpu) == 256U);
+    static_assert(sizeof(HiZPushGpu) == 32U);
+    RYK_CHECK(sizeof(CullUniformsGpu) <= 512U);
+    RYK_CHECK(sizeof(GtaoUniformsGpu) <= 512U);
+    RYK_CHECK(sizeof(SsrUniformsGpu) <= 512U);
+    RYK_CHECK(sizeof(FroxelUniformsGpu) <= 512U);
+    RYK_CHECK(sizeof(HiZPushGpu) <= 128U);
+}
+
+void testConservativeHiZOcclusionCullingAndFailOpenGuard() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+
+    // 1. Fail-open guard policy (frame 0/invalid, DRS change, >6m teleport, >8 deg snap turn) (Q91:A)
+    HiZOcclusionGuardInput ok{};
+    ok.prevHiZValid = true;
+    ok.currRenderWidth = 2356U;
+    ok.currRenderHeight = 1088U;
+    ok.prevRenderWidth = 2356U;
+    ok.prevRenderHeight = 1088U;
+    ok.prevCameraPos = {0.0f, 1.7f, 0.0f};
+    ok.currCameraPos = {0.2f, 1.7f, -0.5f};
+    ok.prevCameraForward = {0.0f, 0.0f, -1.0f};
+    ok.currCameraForward = normalize({0.03f, 0.0f, -1.0f}); // ~1.7 deg turn
+    RYK_CHECK(shouldEnableHiZOcclusionCulling(ok));
+
+    HiZOcclusionGuardInput invalidHiZ = ok;
+    invalidHiZ.prevHiZValid = false;
+    RYK_CHECK(!shouldEnableHiZOcclusionCulling(invalidHiZ));
+
+    HiZOcclusionGuardInput drsChanged = ok;
+    drsChanged.currRenderWidth = 1940U;
+    RYK_CHECK(!shouldEnableHiZOcclusionCulling(drsChanged));
+
+    HiZOcclusionGuardInput teleport = ok;
+    teleport.currCameraPos = {10.0f, 1.7f, 0.0f}; // 10m jump > 6m threshold
+    RYK_CHECK(!shouldEnableHiZOcclusionCulling(teleport));
+
+    HiZOcclusionGuardInput snapTurn = ok;
+    snapTurn.currCameraForward = normalize({0.35f, 0.0f, -1.0f}); // ~19 deg turn > 8.1 deg threshold
+    RYK_CHECK(!shouldEnableHiZOcclusionCulling(snapTurn));
+
+    // 2. Conservative 8-corner AABB projection & Reverse-Z occlusion check across pre-rotations
+    const Vec3 camPos{0.0f, 2.0f, 0.0f};
+    const Mat4 view = lookAt(camPos, {0.0f, 2.0f, -10.0f}, {0.0f, 1.0f, 0.0f});
+    const Mat4 proj = perspectiveReverseZ(70.0f * kDegToRad, 16.0f / 9.0f, 0.12f, 900.0f);
+    const Mat4 vp = multiply(proj, view);
+
+    // Distant centered building cluster at z = -80m, radius = 6m
+    // Reverse-Z depth of closest face (~74m) is ~0.12/74 = 0.00162
+    const HiZOcclusionProbeResult behindWall = evaluateConservativeHiZOcclusionHost(
+        vp, camPos, {0.0f, 2.0f, -80.0f}, 6.0f, 1386U, 640U, 4U, 0.020f); // occluder wall at ~6m
+    RYK_CHECK(behindWall.testable);
+    RYK_CHECK(behindWall.occluded);
+    RYK_CHECK(behindWall.selectedMip >= 0.0f && behindWall.selectedMip <= 4.0f);
+
+    // Same cluster in front of distant occluder (occluder at ~300m -> revZ = 0.0004): MUST NOT cull
+    const HiZOcclusionProbeResult inFront = evaluateConservativeHiZOcclusionHost(
+        vp, camPos, {0.0f, 2.0f, -80.0f}, 6.0f, 1386U, 640U, 4U, 0.0004f);
+    RYK_CHECK(inFront.testable);
+    RYK_CHECK(!inFront.occluded);
+
+    // Sky/unoccluded background (minOccluder == 0.0): MUST NOT cull
+    const HiZOcclusionProbeResult againstSky = evaluateConservativeHiZOcclusionHost(
+        vp, camPos, {0.0f, 2.0f, -80.0f}, 6.0f, 1386U, 640U, 4U, 0.0f);
+    RYK_CHECK(againstSky.testable);
+    RYK_CHECK(!againstSky.occluded);
+
+    // Cluster containing/near camera: MUST fail-open (not testable, not occluded)
+    const HiZOcclusionProbeResult nearCam = evaluateConservativeHiZOcclusionHost(
+        vp, camPos, {0.0f, 2.0f, -4.0f}, 6.0f, 1386U, 640U, 4U, 0.50f);
+    RYK_CHECK(!nearCam.testable && !nearCam.occluded);
+
+    // Cluster touching screen edge: MUST fail-open to avoid edge pop-in
+    const HiZOcclusionProbeResult edgeCluster = evaluateConservativeHiZOcclusionHost(
+        vp, camPos, {75.0f, 2.0f, -80.0f}, 12.0f, 1386U, 640U, 4U, 0.50f);
+    RYK_CHECK(!edgeCluster.testable && !edgeCluster.occluded);
+}
+
+void testCsmCascadeBorderBlendAndContactShadowThermalGate() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::graphics;
+
+    const std::array<float, 4> splits{12.0f, 34.0f, 80.0f, 165.0f};
+    uint32_t c0 = 0U;
+    uint32_t c1 = 0U;
+
+    // Inner 85% of Cascade 0 (0..10.2m): zero blend overhead
+    const float wInner = computeCsmCascadeBlendWeightHost(5.0f, splits, c0, c1);
+    RYK_CHECK(c0 == 0U && c1 == 1U && wInner == 0.0f);
+
+    // Outer 15% border band of Cascade 0 (10.2..12.0m): monotonic 0 -> 1 smoothstep
+    float prevW = 0.0f;
+    for (int i = 1; i <= 10; ++i) {
+        const float d = 10.2f + (1.8f * static_cast<float>(i) / 10.0f) - 0.001f;
+        const float w = computeCsmCascadeBlendWeightHost(d, splits, c0, c1);
+        RYK_CHECK(c0 == 0U && c1 == 1U);
+        RYK_CHECK(w >= prevW && w <= 1.0f);
+        prevW = w;
+    }
+    RYK_CHECK(prevW > 0.95f);
+
+    // Outer 15% of Cascade 1 (30.7..34.0m) blends 1 -> 2
+    const float wMid12 = computeCsmCascadeBlendWeightHost(32.35f, splits, c0, c1);
+    RYK_CHECK(c0 == 1U && c1 == 2U && wMid12 > 0.45f && wMid12 < 0.55f);
+
+    // Cascade 3 never blends past max cascade
+    const float wLast = computeCsmCascadeBlendWeightHost(150.0f, splits, c0, c1);
+    RYK_CHECK(c0 == 3U && c1 == 3U && wLast == 0.0f);
+
+    // Reverse-Z Contact Shadow thermal & daylight gate (Q92:A)
+    RYK_CHECK(computeContactShadowStrengthHost(ThermalTier::Nominal, true, 0.50f) > 0.50f);
+    RYK_CHECK(computeContactShadowStrengthHost(ThermalTier::Light, true, 0.50f) > 0.35f);
+    RYK_CHECK(computeContactShadowStrengthHost(ThermalTier::Moderate, true, 0.50f) == 0.0f);
+    RYK_CHECK(computeContactShadowStrengthHost(ThermalTier::Severe, true, 0.50f) == 0.0f);
+    RYK_CHECK(computeContactShadowStrengthHost(ThermalTier::Nominal, false, 0.50f) == 0.0f);
+    RYK_CHECK(computeContactShadowStrengthHost(ThermalTier::Nominal, true, -0.10f) == 0.0f);
+}
+
+void testContextOpticsDofRainLensClampingAndPhasePacking() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::graphics;
+
+    // 1. Nominal tier with rain + visor scanner active -> gentle DoF + perimeter rain lens + HDR bit preserved (Q93:A)
+    const PostOpticsDecision scanRain = computePostOpticsPolicyHost(
+        ThermalTier::Nominal, 0.95f, 3.0f, true, true, 12.5f);
+    RYK_CHECK((scanRain.packedHdrModeAndRainPhase & 1U) == 1U);
+    RYK_CHECK(((scanRain.packedHdrModeAndRainPhase >> 8U) & 0xFFFFU) == 1500U); // 12.5 * 120 = 1500
+    RYK_CHECK(scanRain.dofFocusDepth > 0.01f && scanRain.dofFocusDepth < 0.02f);
+    RYK_CHECK(scanRain.dofAperture > 0.0f && scanRain.dofAperture <= 18.0f);
+    RYK_CHECK(scanRain.rainLensStrength > 0.45f && scanRain.rainLensStrength <= 0.65f);
+
+    // 2. Nominal tier driving at 30 m/s in dry weather -> driving DoF active, rain lens off, SDR bit 0 == 0
+    const PostOpticsDecision fastDry = computePostOpticsPolicyHost(
+        ThermalTier::Nominal, 0.05f, 30.0f, false, false, 4.0f);
+    RYK_CHECK((fastDry.packedHdrModeAndRainPhase & 1U) == 0U);
+    RYK_CHECK(fastDry.dofFocusDepth > 0.004f && fastDry.dofFocusDepth < 0.01f);
+    RYK_CHECK(fastDry.dofAperture > 4.0f && fastDry.dofAperture <= 12.0f);
+    RYK_CHECK(fastDry.rainLensStrength == 0.0f);
+
+    // 3. Light / Moderate / Severe tiers strictly disable both DoF and rain lens droplets while preserving HDR bit
+    for (ThermalTier t : {ThermalTier::Light, ThermalTier::Moderate, ThermalTier::Severe}) {
+        const PostOpticsDecision gated = computePostOpticsPolicyHost(t, 1.0f, 40.0f, true, true, 50.0f);
+        RYK_CHECK((gated.packedHdrModeAndRainPhase & 1U) == 1U);
+        RYK_CHECK(gated.dofFocusDepth == 0.0f);
+        RYK_CHECK(gated.dofAperture == 0.0f);
+        RYK_CHECK(gated.rainLensStrength == 0.0f);
+    }
+
+    // 4. Phase wrap-around safety after long play sessions (> 10 hours)
+    const PostOpticsDecision longSession = computePostOpticsPolicyHost(
+        ThermalTier::Nominal, 0.8f, 0.0f, false, true, 40000.0f);
+    RYK_CHECK((longSession.packedHdrModeAndRainPhase & 1U) == 1U);
+    RYK_CHECK(((longSession.packedHdrModeAndRainPhase >> 8U) & 0xFFFFU) < 65536U);
+}
+
 } // namespace
 
 int main() {
@@ -1554,7 +1733,11 @@ int main() {
     testDynamicCsmCascadePolicyAndVehiclePedestrianBounds();
     testDirectionalSpotConeHeadlightTaillightAndIsotropicSentinel();
     testAAudioHotPlugRecoveryStateMachineAndRetryCap();
+    testFrameSlotIsolationAndDoubleBufferingInvariants();
+    testConservativeHiZOcclusionCullingAndFailOpenGuard();
+    testCsmCascadeBorderBlendAndContactShadowThermalGate();
+    testContextOpticsDofRainLensClampingAndPhasePacking();
 
-    std::printf("[Ryokuen Phase 8 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 9 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

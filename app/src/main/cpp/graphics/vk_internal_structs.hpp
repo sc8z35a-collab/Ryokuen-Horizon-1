@@ -6,12 +6,17 @@ namespace ryokuen::graphics {
 
 struct alignas(16) CullUniformsGpu {
     float frustumPlanes[6][4];
+    float prevViewProj[16];
     float cameraPosLodBias[4];
+    float prevDrsHalfUvBounds[4]; // xy=prevHalfUvScale, zw=prevHalfUvMax (Q91:A)
+    float hizParams[4];           // xy=prevHalfRenderSize, z=maxHiZMip, w=enableOcclusion(0/1) (Q91:A)
     uint32_t clusterCount;
     uint32_t pad0;
     uint32_t pad1;
     uint32_t pad2;
 };
+static_assert(sizeof(CullUniformsGpu) == 224U, "CullUniformsGpu must match gpu_cull.comp");
+static_assert(sizeof(CullUniformsGpu) <= 512U, "CullUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) SkyLutUniformsGpu {
     float sunDirTurbidity[4];
@@ -24,11 +29,13 @@ struct alignas(16) GtaoUniformsGpu {
     float view[16];
     float proj[16];
     float invProj[16];
-    float resolutionParams[4]; // xy=halfRenderSize, zw=invHalfRenderSize
+    float resolutionParams[4];     // xy=halfRenderSize, zw=invHalfRenderSize
     float gtaoSettings[4];
-    float drsUvBounds[4];      // xy=fullUvScale, zw=fullUvMax (Q84:A zero-realloc DRS)
+    float drsUvBounds[4];          // xy=fullUvScale, zw=fullUvMax (Q84:A zero-realloc DRS)
+    float sunDirViewAndContact[4]; // xyz=view-space sunDir, w=contactShadowStrength (Q92:A)
 };
-static_assert(sizeof(GtaoUniformsGpu) <= 256U, "GtaoUniformsGpu must fit within kComputeSlotStride");
+static_assert(sizeof(GtaoUniformsGpu) == 256U, "GtaoUniformsGpu must match gtao_halfres.comp");
+static_assert(sizeof(GtaoUniformsGpu) <= 512U, "GtaoUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) FroxelUniformsGpu {
     float invViewProj[16];
@@ -38,7 +45,7 @@ struct alignas(16) FroxelUniformsGpu {
     uint32_t gridDimsLights[4];
     uint32_t shadowFlags[4]; // x=enableCsmGodRays(0/1), y=frameIndex, z/w=reserved (Q78:A)
 };
-static_assert(sizeof(FroxelUniformsGpu) <= 256U, "FroxelUniformsGpu must fit within kComputeSlotStride");
+static_assert(sizeof(FroxelUniformsGpu) <= 512U, "FroxelUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) SsrUniformsGpu {
     float viewProj[16];
@@ -48,7 +55,7 @@ struct alignas(16) SsrUniformsGpu {
     float drsFullUvBounds[4]; // xy=fullUvScale, zw=fullUvMax (Q84:A)
     float drsHalfUvBounds[4]; // xy=halfUvScale, zw=halfUvMax (Q84:A)
 };
-static_assert(sizeof(SsrUniformsGpu) <= 256U, "SsrUniformsGpu must fit within kComputeSlotStride");
+static_assert(sizeof(SsrUniformsGpu) <= 512U, "SsrUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) Sgsr2UniformsGpu {
     uint32_t renderSize[2];
@@ -92,8 +99,10 @@ struct HiZPushGpu {
     float invSrcH;
     float maxSrcU;
     float maxSrcV;
+    uint32_t isFirstMip; // 1 = depth_ -> mip0 (max/min), 0 = mip(N-1) -> mipN (Q91:A)
+    uint32_t pad0;
 };
-static_assert(sizeof(HiZPushGpu) == 24U, "HiZPushGpu must match hiz_downsample.comp");
+static_assert(sizeof(HiZPushGpu) == 32U, "HiZPushGpu must match hiz_downsample.comp");
 
 struct BloomPushGpu {
     uint32_t dstWidth;

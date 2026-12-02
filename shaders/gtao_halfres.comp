@@ -9,14 +9,15 @@ layout(set = 0, binding = 0) uniform GtaoParams {
     mat4 view;
     mat4 proj;
     mat4 invProj;
-    vec4 resolutionParams; // xy=halfRenderSize, zw=invHalfRenderSize
-    vec4 gtaoSettings;     // x=radiusMeters, y=falloffRange, z=power, w=frameJitter
-    vec4 drsUvBounds;      // xy=fullUvScale, zw=fullUvMax (Q84:A)
+    vec4 resolutionParams;     // xy=halfRenderSize, zw=invHalfRenderSize
+    vec4 gtaoSettings;         // x=radiusMeters, y=falloffRange, z=power, w=frameJitter
+    vec4 drsUvBounds;          // xy=fullUvScale, zw=fullUvMax (Q84:A)
+    vec4 sunDirViewAndContact; // xyz=view-space sunDir, w=contactShadowStrength (Q92:A)
 } uGtao;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
 layout(set = 0, binding = 2) uniform sampler2D uNormalTex;
-layout(set = 0, binding = 3, r8) uniform writeonly image2D uAoOut;
+layout(set = 0, binding = 3, rg8) uniform writeonly image2D uAoOut;
 
 const float PI = 3.14159265359;
 
@@ -44,6 +45,54 @@ vec3 octDecode(vec2 f) {
     return normalize(n);
 }
 
+// 6-tap Reverse-Z Screen-Space Contact Shadow micro-raymarch along view-space sun vector (0..22m, Q92:A)
+mediump float traceContactShadow(vec3 viewPos, vec3 viewNormal, float noise) {
+    float strength = clamp(uGtao.sunDirViewAndContact.w, 0.0, 0.75);
+    float linearDist = -viewPos.z;
+    if (strength <= 0.005 || linearDist <= 0.25 || linearDist >= 22.0) {
+        return 1.0;
+    }
+
+    vec3 sunV = normalize(uGtao.sunDirViewAndContact.xyz + vec3(1e-5));
+    if (dot(viewNormal, sunV) <= 0.02) {
+        return 1.0;
+    }
+
+    const int kSteps = 6;
+    float rayLen = mix(0.32, 0.68, clamp(linearDist / 16.0, 0.0, 1.0));
+    float occ = 0.0;
+
+    for (int i = 1; i <= kSteps; ++i) {
+        float t = ((float(i) - 0.35 + noise * 0.5) / float(kSteps)) * rayLen;
+        vec3 samplePosV = viewPos + sunV * t;
+        vec4 clip = uGtao.proj * vec4(samplePosV, 1.0);
+        if (clip.w <= 0.05) {
+            break;
+        }
+        vec2 sampleUv = (clip.xy / clip.w) * 0.5 + 0.5;
+        if (any(lessThan(sampleUv, vec2(0.005))) || any(greaterThan(sampleUv, vec2(0.995)))) {
+            break;
+        }
+        float sceneDepth = textureLod(uDepthTex, toDrsFullUv(sampleUv), 0.0).r;
+        if (sceneDepth <= 1e-6) {
+            continue;
+        }
+        vec3 scenePosV = reconstructViewPos(sampleUv, sceneDepth);
+        // View space looks down -Z: closer surface has larger (less negative) Z
+        float deltaZ = scenePosV.z - samplePosV.z;
+        float minBias = 0.018 + 0.002 * linearDist;
+        float maxThickness = 0.26 + 0.008 * linearDist;
+        if (deltaZ > minBias && deltaZ < maxThickness) {
+            float edgeFade = smoothstep(0.005, 0.05, min(min(sampleUv.x, 1.0 - sampleUv.x), min(sampleUv.y, 1.0 - sampleUv.y)));
+            float thickFade = 1.0 - smoothstep(maxThickness * 0.55, maxThickness, deltaZ);
+            occ = max(occ, edgeFade * thickFade);
+        }
+    }
+
+    float distFade = smoothstep(22.0, 15.0, linearDist);
+    return clamp(1.0 - occ * strength * distFade, 0.35, 1.0);
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= uint(uGtao.resolutionParams.x) || gid.y >= uint(uGtao.resolutionParams.y)) {
@@ -54,7 +103,7 @@ void main() {
     vec2 physUv = toDrsFullUv(uv);
     float centerDepth = textureLod(uDepthTex, physUv, 0.0).r;
     if (centerDepth <= 1e-6) {
-        imageStore(uAoOut, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(uAoOut, ivec2(gid), vec4(1.0, 1.0, 0.0, 1.0));
         return;
     }
 
@@ -120,5 +169,6 @@ void main() {
 
     mediump float ao = clamp(visibility / float(kSliceCount), 0.0, 1.0);
     ao = pow(ao, max(uGtao.gtaoSettings.z, 0.5));
-    imageStore(uAoOut, ivec2(gid), vec4(ao, 0.0, 0.0, 0.0));
+    mediump float contactShadow = traceContactShadow(viewPos, viewNormal, noise);
+    imageStore(uAoOut, ivec2(gid), vec4(ao, contactShadow, 0.0, 1.0));
 }

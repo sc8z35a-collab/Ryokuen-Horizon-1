@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 9,
+  "version": 10,
   "metadata": {
-    "timestamp": "2026-12-01T23:45:00Z",
+    "timestamp": "2026-12-02T01:45:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.8.0-phase8",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Zero-Reallocation Dynamic Resolution Scaling (DRS 1.0..0.65) coupled to SGSR 2.0/TAAU with non-bleeding sub-rect UV clamping, Cascade 0-1 dynamic vehicle & live 16-bone GPU-skinned pedestrian CSM shadow casters, 48B directional vehicle headlight/taillight spot cones across deferred PBR + 3D Froxel volumetric fog + Ray Query surfel shading, Android NDK deadlock-safe AAudio hot-plug disconnect recovery, Android 17 dynamic WindowInsets (displayCutout | captionBar | systemGestures) + density/fontScale config continuity, full 2.25 km^2 traversal, closed-loop GPU auto-exposure, 3x3 Joint-Bilateral reflection denoiser, and ML-DSA-65 Save Vault v3."
+      "version": "0.9.0-phase9",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with full kFramesInFlight=2 Zero-Sync-Hazard double-buffering (UBO/SSBO/Light/RT TLAS + static postDescSet_ eliminating VUID-vkUpdateDescriptorSets-None-03047), dual-output TAAU/SGSR 2.0 Bloom+AutoExposure parity, persistent 5-mip RG32F Reverse-Z Min/Max Hi-Z pyramid with conservative fail-open GPU occlusion culling, seamless 15% CSM cascade-border blending, integrated half-res RG8 GTAO + 6-tap Reverse-Z screen-space contact shadows, thermal-gated context-driven DoF & perimeter raindrop lens optics inside 128B PostPushGpu, Zero-Reallocation DRS (1.0..0.65), Cascade 0-1 dynamic vehicle & 16-bone skinned pedestrian CSM shadows, 48B directional headlight/taillight spot cones, NDK deadlock-safe AAudio hot-plug recovery, Android 17 dynamic WindowInsets + density continuity, and ML-DSA-65 Save Vault v3."
     }
   },
   "components": [

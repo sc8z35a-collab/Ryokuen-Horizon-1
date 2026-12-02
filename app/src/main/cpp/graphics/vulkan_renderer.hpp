@@ -74,7 +74,7 @@ struct PostPushGpu {
     float fogBlend;
     float scannerParams[4];    // x=pulseIntensity, y=pulseRadiusNorm, zw=targetScreenUv
     float fogRangeParams[4];   // x=cameraNear(0.12), y=fogNear(0.25), z=fogMaxDist(180.0), w=gpuAutoExposureBlend(0..1)
-    float cameraForward[4];    // xyz=worldCameraForward, w=reserved
+    float cameraForward[4];    // xyz=worldCameraForward, w=rainLensStrength(0..0.65) (Q93:A)
     float drsFullUvBounds[4];  // xy=fullUvScale, zw=fullUvMax for uDepthTex & uGbuf1 (Q84:A)
     float drsHalfUvBounds[4];  // xy=halfUvScale, zw=halfUvMax for uGtaoTex & uReflectionTex (Q84:A)
 };
@@ -88,6 +88,7 @@ struct GpuImageResource {
     VkExtent3D extent{1U, 1U, 1U};
     VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
     VkImageLayout currentLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    uint32_t mipLevels{1U};
     bool is3D{false};
     bool aliased{false};
 };
@@ -111,7 +112,8 @@ public:
     static constexpr uint32_t kFramesInFlight = 2U;
     static constexpr uint32_t kCsmResolution = 1024U;
     static constexpr uint32_t kTimestampSlotsPerFrame = 2U;
-    static constexpr VkDeviceSize kComputeSlotStride = 256U;
+    static constexpr VkDeviceSize kComputeSlotStride = 512U;
+    static constexpr uint32_t kMaxHiZMips = 5U;
 
     VulkanTbdrRenderer() = default;
     ~VulkanTbdrRenderer();
@@ -198,11 +200,12 @@ private:
     void updateComputeDescriptorSets();
 
     bool createImageHandleOnly(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
-                               VkImageAspectFlags aspect, bool is3D, GpuImageResource& out);
+                               VkImageAspectFlags aspect, bool is3D, GpuImageResource& out,
+                               uint32_t mipLevels = 1U);
     bool createImageViewForResource(GpuImageResource& img);
     bool createImageResource(VkExtent3D extent, VkFormat format, VkImageUsageFlags usage,
                              VkImageAspectFlags aspect, bool lazyPreferred, bool is3D,
-                             GpuImageResource& out);
+                             GpuImageResource& out, uint32_t mipLevels = 1U);
     void destroyImageResource(GpuImageResource& img);
 
     bool createBufferResource(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -214,7 +217,7 @@ private:
     bool createFramebuffers();
     bool createGraphicsPipelines();
     void updateSubpassInputDescriptors();
-    void updatePostDescriptorSet(bool useSgsr2, bool useHistoryB);
+    void updatePostDescriptorSet();
 
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const;
     bool loadSpirvShaderModule(const char* assetPath, VkShaderModule& outModule) const;
@@ -232,6 +235,16 @@ private:
                          VkAccessFlags srcAccess,
                          VkAccessFlags dstAccess,
                          bool discardPreviousContents = false) const;
+    void transitionImageMip(VkCommandBuffer cmd,
+                            VkImage image,
+                            VkImageAspectFlags aspect,
+                            uint32_t mipLevel,
+                            VkImageLayout oldLayout,
+                            VkImageLayout newLayout,
+                            VkPipelineStageFlags srcStage,
+                            VkPipelineStageFlags dstStage,
+                            VkAccessFlags srcAccess,
+                            VkAccessFlags dstAccess) const;
 
     ANativeWindow* window_{nullptr};
     AAssetManager* assetManager_{nullptr};
@@ -281,8 +294,10 @@ private:
     GpuImageResource depth_;
     GpuImageResource hdrScene_;
 
-    // Phase 4-7 Render Graph Compute Targets (transient compute images packed into VulkanAliasedMemoryPool)
+    // Phase 4-9 Render Graph Compute Targets (hiZTex_ is persistent multi-mip RG32F for prev-frame occlusion, Q91:A)
     GpuImageResource hiZTex_;
+    std::array<VkImageView, kMaxHiZMips> hiZMipViews_{};
+    uint32_t hiZMipCount_{1U};
     GpuImageResource gtaoTex_;
     GpuImageResource skyLutTex_;
     GpuImageResource froxelFogTex_;
@@ -352,13 +367,21 @@ private:
     ComputePassPipeline bloomPipe_{};
     ComputePassPipeline autoExposurePipe_{};
     ComputePassPipeline autoExposureReducePipe_{};
+
+    // Phase 9 (Q90:A, Q91:A): Per-frame, multi-mip & 2x2 frame*pingPong compute descriptor sets (zero CPU/GPU races)
     VkDescriptorSet skinningAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet gpuCullAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet skyLutAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet gtaoAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet froxelFogAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet ssrAltDescSet_{VK_NULL_HANDLE};
+    VkDescriptorSet sgsr2ConvertAltDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet reflDenoiseRtDescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomDown1DescSet_{VK_NULL_HANDLE};
     VkDescriptorSet bloomUpDescSet_{VK_NULL_HANDLE};
-    VkDescriptorSet sgsr2UpscaleAltDescSet_{VK_NULL_HANDLE};
-    VkDescriptorSet taauAltDescSet_{VK_NULL_HANDLE};
+    std::array<VkDescriptorSet, kMaxHiZMips - 1U> hiZExtraMipDescSets_{};
+    std::array<VkDescriptorSet, 3> sgsr2UpscaleExtraDescSets_{};
+    std::array<VkDescriptorSet, 3> taauExtraDescSets_{};
 
     // Geometry, Lighting, Dynamic Entities & Compute Buffers
     GpuBufferResource vertexBuffer_{};
@@ -378,22 +401,23 @@ private:
     uint32_t pedVertexCount_{0U};
     uint32_t pedIndexCount_{0U};
 
-    GpuBufferResource lightBuffer_{};
     std::vector<world::CityLightGpu> heroCityLights_;
     uint32_t cityLightCount_{0U};
     uint32_t activeDynamicLightCount_{0U};
 
-    GpuBufferResource cullClusterBuffer_{};
     GpuBufferResource cullIndirectBuffer_{};
     GpuBufferResource cullCountBuffer_{};
     GpuBufferResource histogramBuffer_{};
     GpuBufferResource exposureStateBuffer_{};
 
+    // Phase 9 (Q90:A): All CPU-updated per-frame UBOs and SSBOs fully double-buffered across kFramesInFlight
     std::array<GpuBufferResource, kFramesInFlight> frameUniformBuffers_{};
+    std::array<GpuBufferResource, kFramesInFlight> lightBuffers_{};
     std::array<GpuBufferResource, kFramesInFlight> csmUniformBuffers_{};
     std::array<GpuBufferResource, kFramesInFlight> dynamicInstanceBuffers_{};
     std::array<GpuBufferResource, kFramesInFlight> pedBoneBuffers_{};
-    GpuBufferResource computeParamsUbo_{};
+    std::array<GpuBufferResource, kFramesInFlight> cullClusterBuffers_{};
+    std::array<GpuBufferResource, kFramesInFlight> computeParamsUbos_{};
 
     VkCommandPool commandPool_{VK_NULL_HANDLE};
     std::array<VkCommandBuffer, kFramesInFlight> commandBuffers_{};
@@ -404,6 +428,14 @@ private:
 
     math::Mat4 prevViewProj_{};
     math::Vec2 prevJitter_{0.0f, 0.0f};
+    math::Vec3 prevCameraPos_{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevCameraForward_{0.0f, 0.0f, -1.0f};
+    std::array<float, 4> prevDrsHalfUvBounds_{1.0f, 1.0f, 1.0f, 1.0f};
+    uint32_t prevDrsRenderWidth_{0U};
+    uint32_t prevDrsRenderHeight_{0U};
+    uint32_t prevDrsHalfRenderWidth_{0U};
+    uint32_t prevDrsHalfRenderHeight_{0U};
+    bool prevHiZValid_{false};
     uint32_t currentFrame_{0U};
     uint32_t totalFrameCounter_{0U};
     uint32_t consecutiveOutOfDateCount_{0U};

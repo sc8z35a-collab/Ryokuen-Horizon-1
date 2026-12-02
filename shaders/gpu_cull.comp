@@ -20,7 +20,10 @@ struct DrawIndexedIndirectCmd {
 
 layout(set = 0, binding = 0) uniform CullUniforms {
     vec4 frustumPlanes[6];
-    vec4 cameraPosLodBias; // xyz=cameraPos, w=lodDistanceScale
+    mat4 prevViewProj;
+    vec4 cameraPosLodBias;    // xyz=cameraPos, w=lodDistanceScale
+    vec4 prevDrsHalfUvBounds; // xy=prevHalfUvScale, zw=prevHalfUvMax (Q91:A)
+    vec4 hizParams;           // xy=prevHalfRenderSize, z=maxHiZMip, w=enableOcclusion(0/1)
     uint clusterCount;
     uint pad0;
     uint pad1;
@@ -38,6 +41,69 @@ layout(std430, set = 0, binding = 2) writeonly buffer IndirectCommandBuffer {
 layout(std430, set = 0, binding = 3) buffer DrawCountBuffer {
     uint visibleCount;
 };
+
+layout(set = 0, binding = 4) uniform sampler2D uPrevHiZ;
+
+bool isOccludedByPrevHiZ(vec3 center, float radius) {
+    if (uCull.hizParams.w < 0.5) {
+        return false;
+    }
+
+    // Never cull clusters containing or very close to the camera
+    vec3 toCenter = center - uCull.cameraPosLodBias.xyz;
+    float safeNearDist = radius * 1.25 + 1.5;
+    if (dot(toCenter, toCenter) <= safeNearDist * safeNearDist) {
+        return false;
+    }
+
+    vec2 ndcMin = vec2(1e9);
+    vec2 ndcMax = vec2(-1e9);
+    float maxRevZ = 0.0;
+
+    for (int cx = 0; cx < 2; ++cx) {
+        float ox = (cx == 0) ? -radius : radius;
+        for (int cy = 0; cy < 2; ++cy) {
+            float oy = (cy == 0) ? -radius : radius;
+            for (int cz = 0; cz < 2; ++cz) {
+                float oz = (cz == 0) ? -radius : radius;
+                vec4 clip = uCull.prevViewProj * vec4(center + vec3(ox, oy, oz), 1.0);
+                // Fail-open if any corner straddles or sits behind the near plane
+                if (clip.w <= 0.12) {
+                    return false;
+                }
+                vec3 ndc = clip.xyz / clip.w;
+                ndcMin = min(ndcMin, ndc.xy);
+                ndcMax = max(ndcMax, ndc.xy);
+                maxRevZ = max(maxRevZ, clamp(ndc.z, 0.0, 1.0));
+            }
+        }
+    }
+
+    vec2 uvMin = ndcMin * 0.5 + 0.5;
+    vec2 uvMax = ndcMax * 0.5 + 0.5;
+    // Fail-open if AABB touched or exited the previous frame viewport border
+    if (uvMin.x < 0.01 || uvMin.y < 0.01 || uvMax.x > 0.99 || uvMax.y > 0.99 ||
+        uvMax.x <= uvMin.x || uvMax.y <= uvMin.y) {
+        return false;
+    }
+
+    vec2 spanPx = (uvMax - uvMin) * uCull.hizParams.xy;
+    float maxSpan = max(max(spanPx.x, spanPx.y), 1.0);
+    float mip = clamp(ceil(log2(maxSpan)), 0.0, uCull.hizParams.z);
+
+    // Clamp logical AABB corners strictly inside previous DRS sub-rect to avoid cross-border bleed
+    vec2 physMin = clamp(uvMin * uCull.prevDrsHalfUvBounds.xy, vec2(0.0), uCull.prevDrsHalfUvBounds.zw);
+    vec2 physMax = clamp(uvMax * uCull.prevDrsHalfUvBounds.xy, vec2(0.0), uCull.prevDrsHalfUvBounds.zw);
+
+    // Channel .g holds the conservative farthest Reverse-Z occluder depth across each texel footprint
+    float d00 = textureLod(uPrevHiZ, vec2(physMin.x, physMin.y), mip).g;
+    float d10 = textureLod(uPrevHiZ, vec2(physMax.x, physMin.y), mip).g;
+    float d01 = textureLod(uPrevHiZ, vec2(physMin.x, physMax.y), mip).g;
+    float d11 = textureLod(uPrevHiZ, vec2(physMax.x, physMax.y), mip).g;
+    float minOccluderRevZ = min(min(d00, d10), min(d01, d11));
+
+    return (minOccluderRevZ > 1e-6) && ((maxRevZ + 1e-4) < minOccluderRevZ);
+}
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
@@ -62,6 +128,11 @@ void main() {
         if (dot(plane.xyz, center) + plane.w < -radius) {
             return;
         }
+    }
+
+    // Conservative previous-frame Hi-Z pyramid occlusion culling (fail-open guarded, Q91:A)
+    if (isOccludedByPrevHiZ(center, radius)) {
+        return;
     }
 
     uint dst = atomicAdd(visibleCount, 1u);

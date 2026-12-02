@@ -35,8 +35,9 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 8).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 9).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
+ * - Full kFramesInFlight=2 Zero-Sync-Hazard Vulkan 1.3 + persistent RG32F Hi-Z occlusion + CSM blend + Contact Shadows.
  * - Android 16 BasicEnvelopeBuilder haptics + Android 17 PQC ML-DSA-65 Save Vault,
  *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
  *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
@@ -228,7 +229,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 8 DRS+DynCSM+Spot+AudioRec Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 9 SyncZero+HiZCull+CSMBlend+Contact Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,

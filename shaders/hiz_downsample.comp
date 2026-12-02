@@ -1,15 +1,18 @@
 #version 460
 
-// Reverse-Z Hi-Z hierarchical depth mip downsample (takes maximum = closest surface for safe skipping)
+// Phase 9 Reverse-Z Min/Max Hi-Z Pyramid Downsample (Q91:A):
+// R = max (closest surface for SSR/RT ray-marching), G = min (farthest occluder for conservative occlusion culling)
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uSrcDepth;
-layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDstMip;
+layout(set = 0, binding = 1, rg32f) uniform writeonly image2D uDstMip;
 
 layout(push_constant) uniform HiZPush {
     uvec2 dstSize;
     vec2 invSrcSize;
     vec2 maxSrcUv;
+    uint isFirstMip;
+    uint pad0;
 } uPush;
 
 void main() {
@@ -18,9 +21,23 @@ void main() {
         return;
     }
 
-    vec2 baseUv = min((vec2(gid) * 2.0 + 1.0) * uPush.invSrcSize, uPush.maxSrcUv);
-    vec4 g = textureGather(uSrcDepth, baseUv, 0);
-    // Reverse-Z: larger depth value is nearer to camera
-    float closest = max(max(g.x, g.y), max(g.z, g.w));
-    imageStore(uDstMip, ivec2(gid), vec4(closest, 0.0, 0.0, 0.0));
+    if (uPush.isFirstMip != 0u) {
+        vec2 baseUv = min((vec2(gid) * 2.0 + 1.0) * uPush.invSrcSize, uPush.maxSrcUv);
+        vec4 g = textureGather(uSrcDepth, baseUv, 0);
+        float closest = max(max(g.x, g.y), max(g.z, g.w));
+        float farthest = min(min(g.x, g.y), min(g.z, g.w));
+        imageStore(uDstMip, ivec2(gid), vec4(closest, farthest, 0.0, 0.0));
+    } else {
+        vec2 uv00 = min((vec2(gid) * 2.0 + vec2(0.5, 0.5)) * uPush.invSrcSize, uPush.maxSrcUv);
+        vec2 uv10 = min((vec2(gid) * 2.0 + vec2(1.5, 0.5)) * uPush.invSrcSize, uPush.maxSrcUv);
+        vec2 uv01 = min((vec2(gid) * 2.0 + vec2(0.5, 1.5)) * uPush.invSrcSize, uPush.maxSrcUv);
+        vec2 uv11 = min((vec2(gid) * 2.0 + vec2(1.5, 1.5)) * uPush.invSrcSize, uPush.maxSrcUv);
+        vec2 s00 = textureLod(uSrcDepth, uv00, 0.0).rg;
+        vec2 s10 = textureLod(uSrcDepth, uv10, 0.0).rg;
+        vec2 s01 = textureLod(uSrcDepth, uv01, 0.0).rg;
+        vec2 s11 = textureLod(uSrcDepth, uv11, 0.0).rg;
+        float closest = max(max(s00.x, s10.x), max(s01.x, s11.x));
+        float farthest = min(min(s00.y, s10.y), min(s01.y, s11.y));
+        imageStore(uDstMip, ivec2(gid), vec4(closest, farthest, 0.0, 0.0));
+    }
 }

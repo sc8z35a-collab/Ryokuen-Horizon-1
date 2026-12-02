@@ -73,17 +73,7 @@ vec3 octDecode(vec2 f) {
     return normalize(n);
 }
 
-// 4-Cascade Stabilized PCF Soft Shadow with rotated Poisson kernel
-float sampleCsmShadow(vec3 worldPos, vec3 N, vec3 L, float viewDist) {
-    if (uCsm.shadowSettings.z < 0.5) {
-        return 1.0;
-    }
-
-    int cascadeIdx = 3;
-    if (viewDist < uCsm.cascadeSplits.x) cascadeIdx = 0;
-    else if (viewDist < uCsm.cascadeSplits.y) cascadeIdx = 1;
-    else if (viewDist < uCsm.cascadeSplits.z) cascadeIdx = 2;
-
+float sampleSingleCsmCascade(int cascadeIdx, vec3 worldPos, vec3 N, vec3 L, mat2 rot) {
     float slopeScale = clamp(1.0 - max(dot(N, L), 0.0), 0.1, 1.0);
     vec3 biasedPos = worldPos + N * (uCsm.shadowSettings.y * (1.0 + float(cascadeIdx) * 0.6) * slopeScale);
     vec4 lightClip = uCsm.cascadeViewProj[cascadeIdx] * vec4(biasedPos, 1.0);
@@ -96,18 +86,55 @@ float sampleCsmShadow(vec3 worldPos, vec3 N, vec3 L, float viewDist) {
         return 1.0;
     }
 
-    float angle = interleavedGradientNoise(gl_FragCoord.xy) * 2.0 * PI;
-    float s = sin(angle);
-    float c = cos(angle);
-    mat2 rot = mat2(c, -s, s, c);
     float filterRadius = uCsm.shadowSettings.x * (1.35 + float(cascadeIdx) * 0.45);
-
     float shadowSum = 0.0;
     for (int i = 0; i < 8; ++i) {
         vec2 offset = (rot * kPoissonDisk[i]) * filterRadius;
         shadowSum += texture(uCsmShadowMap, vec4(shadowUv + offset, float(cascadeIdx), compareDepth));
     }
     return shadowSum * 0.125;
+}
+
+// 4-Cascade Stabilized PCF Soft Shadow with rotated Poisson kernel & seamless 15% border cascade blend (Q92:A)
+float sampleCsmShadow(vec3 worldPos, vec3 N, vec3 L, float viewDist) {
+    if (uCsm.shadowSettings.z < 0.5) {
+        return 1.0;
+    }
+
+    int cascadeIdx = 3;
+    float splitStart = uCsm.cascadeSplits.z;
+    float splitEnd = uCsm.cascadeSplits.w;
+    if (viewDist < uCsm.cascadeSplits.x) {
+        cascadeIdx = 0;
+        splitStart = 0.0;
+        splitEnd = uCsm.cascadeSplits.x;
+    } else if (viewDist < uCsm.cascadeSplits.y) {
+        cascadeIdx = 1;
+        splitStart = uCsm.cascadeSplits.x;
+        splitEnd = uCsm.cascadeSplits.y;
+    } else if (viewDist < uCsm.cascadeSplits.z) {
+        cascadeIdx = 2;
+        splitStart = uCsm.cascadeSplits.y;
+        splitEnd = uCsm.cascadeSplits.z;
+    }
+
+    float ign = interleavedGradientNoise(gl_FragCoord.xy);
+    float angle = ign * 2.0 * PI;
+    float s = sin(angle);
+    float c = cos(angle);
+    mat2 rot = mat2(c, -s, s, c);
+
+    float primaryShadow = sampleSingleCsmCascade(cascadeIdx, worldPos, N, L, rot);
+    if (cascadeIdx < 3) {
+        float range = max(splitEnd - splitStart, 1e-3);
+        float blendStart = splitEnd - range * 0.15;
+        if (viewDist > blendStart) {
+            float blendT = smoothstep(blendStart, splitEnd, viewDist);
+            float nextShadow = sampleSingleCsmCascade(cascadeIdx + 1, worldPos, N, L, rot);
+            return mix(primaryShadow, nextShadow, blendT);
+        }
+    }
+    return primaryShadow;
 }
 
 // Exact inverse of shaders/sky_lut.comp non-linear horizon-focused equirectangular projection (Q71:A)

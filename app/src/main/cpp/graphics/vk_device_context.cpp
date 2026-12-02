@@ -158,6 +158,7 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     consecutiveOutOfDateCount_ = 0U;
     lastRenderElapsedSec_ = 0.0f;
     bundledAssetsVerified_ = false;
+    prevHiZValid_ = false;
 
     if (!loadIntegrityManifest()) return false;
     if (!verifyAndAuditBundledAssets()) return false;
@@ -197,10 +198,11 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     if (!createSwapchainResources()) return false;
 
     initialized_ = true;
-    RYK_CTX_LOGI("Phase 8 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
+    RYK_CTX_LOGI("Phase 9 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
                  compiledGraph_.executionOrder.size(),
                  static_cast<unsigned long long>(aliasedMemoryPool_.allocatedBytes() / 1024ULL),
                  static_cast<unsigned long long>(physicalAliasPlan_.unaliasedBytes / 1024ULL),
+                 hiZMipCount_,
                  static_cast<unsigned long long>(geometryArena_.totalArenaBytes() / 1024ULL),
                  dynamicRenderingLocalReadActive_ ? 1 : 0,
                  drawIndirectCountActive_ ? 1 : 0,
@@ -264,9 +266,12 @@ void VulkanTbdrRenderer::shutdown() {
         }
 
         for (uint32_t i = 0; i < kFramesInFlight; ++i) {
+            destroyBufferResource(computeParamsUbos_[i]);
+            destroyBufferResource(cullClusterBuffers_[i]);
             destroyBufferResource(pedBoneBuffers_[i]);
             destroyBufferResource(dynamicInstanceBuffers_[i]);
             destroyBufferResource(csmUniformBuffers_[i]);
+            destroyBufferResource(lightBuffers_[i]);
             destroyBufferResource(frameUniformBuffers_[i]);
             if (imageAvailableSems_[i] != VK_NULL_HANDLE) {
                 vkDestroySemaphore(device_, imageAvailableSems_[i], nullptr);
@@ -282,13 +287,10 @@ void VulkanTbdrRenderer::shutdown() {
             }
         }
 
-        destroyBufferResource(computeParamsUbo_);
         destroyBufferResource(exposureStateBuffer_);
         destroyBufferResource(histogramBuffer_);
         destroyBufferResource(cullCountBuffer_);
         destroyBufferResource(cullIndirectBuffer_);
-        destroyBufferResource(cullClusterBuffer_);
-        destroyBufferResource(lightBuffer_);
         destroyBufferResource(pedIndexBuffer_);
         destroyBufferResource(pedSkinnedOutBuffer_);
         destroyBufferResource(pedBaseVertexBuffer_);
@@ -727,7 +729,7 @@ void VulkanTbdrRenderer::destroyBufferResource(GpuBufferResource& buf) {
 bool VulkanTbdrRenderer::loadOrCreatePipelineCache() {
     std::vector<char> initialData;
     if (!cacheDir_.empty()) {
-        const std::string path = cacheDir_ + "/ryokuen_pso_v8.cache";
+        const std::string path = cacheDir_ + "/ryokuen_pso_v9.cache";
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (ifs.is_open()) {
             const auto sz = ifs.tellg();
@@ -752,8 +754,8 @@ void VulkanTbdrRenderer::savePipelineCache() const {
         dataSize == 0U || dataSize > kMaxPsoCacheBytes) return;
     std::vector<char> bytes(dataSize);
     if (vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, bytes.data()) != VK_SUCCESS) return;
-    const std::string tmpPath = cacheDir_ + "/ryokuen_pso_v8.cache.tmp";
-    const std::string finalPath = cacheDir_ + "/ryokuen_pso_v8.cache";
+    const std::string tmpPath = cacheDir_ + "/ryokuen_pso_v9.cache.tmp";
+    const std::string finalPath = cacheDir_ + "/ryokuen_pso_v9.cache";
     std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
     if (ofs.is_open()) {
         ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -785,6 +787,7 @@ bool VulkanTbdrRenderer::createSwapchainResources() {
         return true;
     }
     surfaceMinimized_ = false;
+    prevHiZValid_ = false;
     swapchainExtent_ = {guard.clampedWidth, guard.clampedHeight};
     surfacePreTransform_ = surfCaps.currentTransform;
 
@@ -865,11 +868,12 @@ bool VulkanTbdrRenderer::createSwapchainResources() {
     if (!createFramebuffers()) return false;
     if (!createGraphicsPipelines()) return false;
     if (!createComputePipelines()) return false;
-    updatePostDescriptorSet(true, true);
+    updatePostDescriptorSet();
     return true;
 }
 
 void VulkanTbdrRenderer::destroySwapchainResources() {
+    prevHiZValid_ = false;
     destroyComputePipelines();
     if (postPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, postPipeline_, nullptr); postPipeline_ = VK_NULL_HANDLE; }
     if (postPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, postPipelineLayout_, nullptr); postPipelineLayout_ = VK_NULL_HANDLE; }
@@ -910,9 +914,33 @@ void VulkanTbdrRenderer::transitionImage(VkCommandBuffer cmd,
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = img.image;
-    barrier.subresourceRange = {img.aspect, 0U, 1U, 0U, 1U};
+    barrier.subresourceRange = {img.aspect, 0U, std::max(img.mipLevels, 1U), 0U, 1U};
     vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0U, 0U, nullptr, 0U, nullptr, 1U, &barrier);
     img.currentLayout = newLayout;
+}
+
+void VulkanTbdrRenderer::transitionImageMip(VkCommandBuffer cmd,
+                                            VkImage image,
+                                            VkImageAspectFlags aspect,
+                                            uint32_t mipLevel,
+                                            VkImageLayout oldLayout,
+                                            VkImageLayout newLayout,
+                                            VkPipelineStageFlags srcStage,
+                                            VkPipelineStageFlags dstStage,
+                                            VkAccessFlags srcAccess,
+                                            VkAccessFlags dstAccess) const {
+    if (image == VK_NULL_HANDLE) return;
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstAccessMask = dstAccess;
+    barrier.oldLayout = oldLayout;
+    barrier.newLayout = newLayout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {aspect, mipLevel, 1U, 0U, 1U};
+    vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0U, 0U, nullptr, 0U, nullptr, 1U, &barrier);
 }
 
 bool VulkanTbdrRenderer::resize(uint32_t width, uint32_t height) {

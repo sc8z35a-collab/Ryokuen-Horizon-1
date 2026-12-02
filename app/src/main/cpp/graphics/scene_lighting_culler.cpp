@@ -510,4 +510,192 @@ SwapchainResizeDecision evaluateSwapchainResizeGuard(uint32_t requestedWidth,
     return d;
 }
 
+uint32_t computeDescriptorPingPongIndex(uint32_t frameSlot,
+                                        bool pingPongB,
+                                        uint32_t framesInFlight) noexcept {
+    const uint32_t slots = std::max(framesInFlight, 1U);
+    const uint32_t f = frameSlot % slots;
+    return f * 2U + (pingPongB ? 1U : 0U);
+}
+
+bool shouldEnableHiZOcclusionCulling(const HiZOcclusionGuardInput& input) noexcept {
+    if (!input.prevHiZValid) {
+        return false;
+    }
+    if (input.currRenderWidth < 64U || input.currRenderHeight < 64U ||
+        input.currRenderWidth != input.prevRenderWidth ||
+        input.currRenderHeight != input.prevRenderHeight) {
+        return false;
+    }
+    // Fail-open on large camera jump / teleport (> 6 m in one frame)
+    const math::Vec3 delta = input.currCameraPos - input.prevCameraPos;
+    if (math::dot(delta, delta) > 36.0f) {
+        return false;
+    }
+    // Fail-open on rapid snap rotation (> ~8.1 deg/frame, cos(8.1 deg) ~= 0.990)
+    const math::Vec3 prevF = math::normalize(input.prevCameraForward);
+    const math::Vec3 currF = math::normalize(input.currCameraForward);
+    if (math::dot(prevF, currF) < 0.990f) {
+        return false;
+    }
+    return true;
+}
+
+HiZOcclusionProbeResult evaluateConservativeHiZOcclusionHost(
+    const math::Mat4& prevViewProj,
+    const math::Vec3& cameraPos,
+    const math::Vec3& sphereCenter,
+    float sphereRadius,
+    uint32_t prevHalfRenderWidth,
+    uint32_t prevHalfRenderHeight,
+    uint32_t maxHiZMip,
+    float sampledMinOccluderReverseZ) noexcept {
+    HiZOcclusionProbeResult res{};
+    if (sphereRadius <= 0.0f || prevHalfRenderWidth < 16U || prevHalfRenderHeight < 16U) {
+        return res;
+    }
+
+    // Never cull clusters containing or very close to the camera
+    const math::Vec3 toCenter = sphereCenter - cameraPos;
+    const float safeNearDist = sphereRadius * 1.25f + 1.5f;
+    if (math::dot(toCenter, toCenter) <= safeNearDist * safeNearDist) {
+        return res;
+    }
+
+    float minX = 1e9f;
+    float minY = 1e9f;
+    float maxX = -1e9f;
+    float maxY = -1e9f;
+    float maxRevZ = 0.0f;
+
+    for (int cx = 0; cx < 2; ++cx) {
+        const float ox = (cx == 0) ? -sphereRadius : sphereRadius;
+        for (int cy = 0; cy < 2; ++cy) {
+            const float oy = (cy == 0) ? -sphereRadius : sphereRadius;
+            for (int cz = 0; cz < 2; ++cz) {
+                const float oz = (cz == 0) ? -sphereRadius : sphereRadius;
+                const math::Vec4 corner{
+                    sphereCenter.x + ox, sphereCenter.y + oy, sphereCenter.z + oz, 1.0f
+                };
+                const math::Vec4 clip = math::multiply(prevViewProj, corner);
+                // Fail-open if any corner straddles or sits behind the near plane
+                if (clip.w <= 0.12f) {
+                    return res;
+                }
+                const float invW = 1.0f / clip.w;
+                const float ndcX = clip.x * invW;
+                const float ndcY = clip.y * invW;
+                const float ndcZ = std::clamp(clip.z * invW, 0.0f, 1.0f);
+                minX = std::min(minX, ndcX);
+                minY = std::min(minY, ndcY);
+                maxX = std::max(maxX, ndcX);
+                maxY = std::max(maxY, ndcY);
+                maxRevZ = std::max(maxRevZ, ndcZ);
+            }
+        }
+    }
+
+    const math::Vec2 uvMin{minX * 0.5f + 0.5f, minY * 0.5f + 0.5f};
+    const math::Vec2 uvMax{maxX * 0.5f + 0.5f, maxY * 0.5f + 0.5f};
+    // Fail-open if AABB touched or exited the previous frame viewport edge
+    if (uvMin.x < 0.01f || uvMin.y < 0.01f || uvMax.x > 0.99f || uvMax.y > 0.99f ||
+        uvMax.x <= uvMin.x || uvMax.y <= uvMin.y) {
+        return res;
+    }
+
+    const float spanW = (uvMax.x - uvMin.x) * static_cast<float>(prevHalfRenderWidth);
+    const float spanH = (uvMax.y - uvMin.y) * static_cast<float>(prevHalfRenderHeight);
+    const float maxSpan = std::max(std::max(spanW, spanH), 1.0f);
+    const float mip = std::clamp(std::ceil(std::log2(maxSpan)), 0.0f, static_cast<float>(maxHiZMip));
+
+    res.testable = true;
+    res.clusterMaxReverseZ = maxRevZ;
+    res.selectedMip = mip;
+    res.uvMin = uvMin;
+    res.uvMax = uvMax;
+    // Reverse-Z conservative test: occluded ONLY if closest cluster corner is strictly behind farthest occluder
+    res.occluded = (sampledMinOccluderReverseZ > 1e-6f) && ((maxRevZ + 1e-4f) < sampledMinOccluderReverseZ);
+    return res;
+}
+
+float computeCsmCascadeBlendWeightHost(float viewDist,
+                                       const std::array<float, 4>& splits,
+                                       uint32_t& outPrimaryCascade,
+                                       uint32_t& outNextCascade) noexcept {
+    uint32_t c0 = 3U;
+    if (viewDist < splits[0]) {
+        c0 = 0U;
+    } else if (viewDist < splits[1]) {
+        c0 = 1U;
+    } else if (viewDist < splits[2]) {
+        c0 = 2U;
+    }
+    outPrimaryCascade = c0;
+    if (c0 >= 3U) {
+        outNextCascade = 3U;
+        return 0.0f;
+    }
+
+    outNextCascade = c0 + 1U;
+    const float splitStart = (c0 == 0U) ? 0.0f : splits[c0 - 1U];
+    const float splitEnd = splits[c0];
+    const float range = std::max(splitEnd - splitStart, 1e-3f);
+    const float blendStart = splitEnd - range * 0.15f;
+    if (viewDist <= blendStart) {
+        return 0.0f;
+    }
+    const float t = std::clamp((viewDist - blendStart) / std::max(splitEnd - blendStart, 1e-4f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float computeContactShadowStrengthHost(core::ThermalTier tier,
+                                       bool csmEnabled,
+                                       float sunElevationY) noexcept {
+    if (!csmEnabled || sunElevationY <= 0.02f) {
+        return 0.0f;
+    }
+    if (tier == core::ThermalTier::Nominal) {
+        return 0.55f;
+    }
+    if (tier == core::ThermalTier::Light) {
+        return 0.42f;
+    }
+    return 0.0f;
+}
+
+PostOpticsDecision computePostOpticsPolicyHost(core::ThermalTier tier,
+                                               float rainWetness,
+                                               float cameraSpeedMps,
+                                               bool scannerActive,
+                                               bool hdr10Enabled,
+                                               float elapsedSeconds) noexcept {
+    PostOpticsDecision out{};
+    const uint32_t hdrBit = hdr10Enabled ? 1U : 0U;
+    const float wrappedTime = std::fmod(std::max(elapsedSeconds, 0.0f) * 120.0f, 65536.0f);
+    const uint32_t phase16 = static_cast<uint32_t>(std::clamp(wrappedTime, 0.0f, 65535.0f)) & 0xFFFFU;
+    out.packedHdrModeAndRainPhase = hdrBit | (phase16 << 8U);
+
+    // Thermal gate: context DoF & perimeter rain lens droplets run on Nominal tier only (Q93:A)
+    if (tier != core::ThermalTier::Nominal) {
+        return out;
+    }
+
+    const float clampedRain = std::clamp(rainWetness, 0.0f, 1.0f);
+    if (clampedRain > 0.15f) {
+        out.rainLensStrength = std::clamp((clampedRain - 0.15f) * 0.76f, 0.0f, 0.65f);
+    }
+
+    if (scannerActive) {
+        // Focus gently around ~8m visor scan plane (Reverse-Z near=0.12 -> 0.12/8.0 = 0.015)
+        out.dofFocusDepth = 0.015f;
+        out.dofAperture = 14.0f;
+    } else if (cameraSpeedMps > 12.0f) {
+        // High-speed driving focus around ~18m road horizon (Reverse-Z 0.12/18.0 ~= 0.0067)
+        const float speedT = std::clamp((cameraSpeedMps - 12.0f) / 28.0f, 0.0f, 1.0f);
+        out.dofFocusDepth = 0.0067f;
+        out.dofAperture = 12.0f * speedT;
+    }
+    return out;
+}
+
 } // namespace ryokuen::graphics

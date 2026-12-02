@@ -29,6 +29,7 @@ struct RtBufferSlice {
 // 35m TLAS per frame, dispatching shaders/rt_reflections_rq.comp with unified Sky LUT & dynamic uLights.
 class VulkanRayQueryContext {
 public:
+    static constexpr uint32_t kFramesInFlight = 2U;
     static constexpr uint32_t kMaxArenaBlasSlots = GeometryArenaPlanner::kSlotCount;
     static constexpr uint32_t kMaxDynamicBubbleInstances = 24U;
     static constexpr uint32_t kMaxTotalTlasInstances =
@@ -68,10 +69,11 @@ public:
                              VkImageView ssrFallbackView,
                              VkImageView rtReflectionOutView,
                              VkImageView skyLutView,
-                             VkBuffer lightBuffer,
+                             const std::array<VkBuffer, kFramesInFlight>& lightBuffers,
                              VkDeviceSize lightBufferBytes);
 
     void recordBuildTlasAndDispatch(VkCommandBuffer cmd,
+                                    uint32_t frameSlot,
                                     const math::Mat4& invViewProj,
                                     const math::Vec3& cameraPos,
                                     const math::Vec3& sunDir,
@@ -150,15 +152,16 @@ private:
     RtBufferSlice arenaBlasScratchBuf_{};
     ArenaBlasBudgetPlanner arenaBlasPlanner_{};
 
-    VkAccelerationStructureKHR tlas_{VK_NULL_HANDLE};
-    RtBufferSlice tlasBuf_{};
-    RtBufferSlice tlasScratchBuf_{};
-    RtBufferSlice tlasInstancesBuf_{};
-    RtBufferSlice rtParamsUbo_{};
+    // Phase 9 (Q90:A): Full kFramesInFlight double-buffering eliminates CPU/GPU WRITE_AFTER_READ hazards
+    std::array<VkAccelerationStructureKHR, kFramesInFlight> tlas_{};
+    std::array<RtBufferSlice, kFramesInFlight> tlasBufs_{};
+    std::array<RtBufferSlice, kFramesInFlight> tlasScratchBufs_{};
+    std::array<RtBufferSlice, kFramesInFlight> tlasInstancesBufs_{};
+    std::array<RtBufferSlice, kFramesInFlight> rtParamsUbos_{};
 
     VkDescriptorSetLayout descLayout_{VK_NULL_HANDLE};
     VkDescriptorPool descPool_{VK_NULL_HANDLE};
-    VkDescriptorSet descSet_{VK_NULL_HANDLE};
+    std::array<VkDescriptorSet, kFramesInFlight> descSets_{};
     VkPipelineLayout pipelineLayout_{VK_NULL_HANDLE};
     VkPipeline pipeline_{VK_NULL_HANDLE};
 

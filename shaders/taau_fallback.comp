@@ -20,6 +20,7 @@ layout(set = 0, binding = 1) uniform sampler2D uCurrentColor;
 layout(set = 0, binding = 2) uniform sampler2D uPrevHistory;
 layout(set = 0, binding = 3) uniform sampler2D uVelocity;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uOutHistory;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutUpscaled;
 
 vec3 rgbToYCoCg(vec3 c) {
     return vec3(
@@ -50,7 +51,9 @@ void main() {
 
     vec3 currRgb = max(textureLod(uCurrentColor, currUv, 0.0).rgb, vec3(0.0));
     if (uTaau.resetHistory != 0u) {
-        imageStore(uOutHistory, ivec2(gid), vec4(currRgb, 1.0));
+        vec4 resetCol = vec4(currRgb, 1.0);
+        imageStore(uOutHistory, ivec2(gid), resetCol);
+        imageStore(uOutUpscaled, ivec2(gid), resetCol);
         return;
     }
 
@@ -84,5 +87,7 @@ void main() {
         outRgb = max(yCoCgToRgb(mix(histYcc, currYcc, alpha)), vec3(0.0));
     }
 
-    imageStore(uOutHistory, ivec2(gid), vec4(outRgb, 1.0));
+    vec4 finalCol = vec4(outRgb, 1.0);
+    imageStore(uOutHistory, ivec2(gid), finalCol);
+    imageStore(uOutUpscaled, ivec2(gid), finalCol);
 }
