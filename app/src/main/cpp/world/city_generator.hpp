@@ -16,9 +16,12 @@ struct CityVertex {
 };
 
 struct CityLightGpu {
-    float posRadius[4];      // xyz=worldPos, w=radius
-    float colorIntensity[4]; // rgb=linearColor, w=intensity
+    float posRadius[4];       // xyz=worldPos, w=radius
+    float colorIntensity[4];  // rgb=linearColor, w=intensity
+    // xyz=normalized light emission direction, w=cos(outerHalfAngle); w <= -1.0f denotes isotropic point light (Q86:A)
+    float spotDirCosAngle[4]{0.0f, -1.0f, 0.0f, -2.0f};
 };
+static_assert(sizeof(CityLightGpu) == 48U, "CityLightGpu must match std140 48-byte layout in GLSL shaders");
 
 struct ClusterBoundsGpu {
     float sphereCenterRadius[4];

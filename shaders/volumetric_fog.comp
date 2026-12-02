@@ -11,6 +11,7 @@ const int MAX_CITY_LIGHTS = 32;
 struct CityLight {
     vec4 posRadius;
     vec4 colorIntensity;
+    vec4 spotDirCosAngle; // xyz=normalized emission dir, w=cos(outerHalfAngle) or <=-1.0 for isotropic (Q86:A)
 };
 
 layout(set = 0, binding = 0) uniform FroxelUniforms {
@@ -39,6 +40,16 @@ layout(set = 0, binding = 4) uniform sampler2DArrayShadow uCsmShadowMap;
 float hgPhase(float cosTheta, float g) {
     float g2 = g * g;
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
+}
+
+float evaluateSpotCone(vec3 lightToSampleDir, vec4 spotDirCosAngle) {
+    if (spotDirCosAngle.w <= -0.99) {
+        return 1.0;
+    }
+    float cosOuter = clamp(spotDirCosAngle.w, -0.95, 0.995);
+    float cosInner = min(cosOuter + (1.0 - cosOuter) * 0.35, 0.999);
+    float cosTheta = dot(lightToSampleDir, normalize(spotDirCosAngle.xyz));
+    return smoothstep(cosOuter, cosInner, cosTheta);
 }
 
 float interleavedGradientNoise(vec2 pixelCoord, float frameOffset) {
@@ -119,10 +130,13 @@ void main() {
             if (d2 < r * r) {
                 highp float d = sqrt(d2);
                 highp vec3 L = toLight / max(d, 1e-4);
-                mediump float falloff = clamp(1.0 - d / r, 0.0, 1.0);
-                mediump float phase = hgPhase(dot(rayDir, L), 0.55);
-                inScatter += uLights.lights[i].colorIntensity.rgb * (uLights.lights[i].colorIntensity.w * 0.03)
-                             * (falloff * falloff) * phase;
+                mediump float spot = evaluateSpotCone(-L, uLights.lights[i].spotDirCosAngle);
+                if (spot > 0.001) {
+                    mediump float falloff = clamp(1.0 - d / r, 0.0, 1.0);
+                    mediump float phase = hgPhase(dot(rayDir, L), 0.55);
+                    inScatter += uLights.lights[i].colorIntensity.rgb * (uLights.lights[i].colorIntensity.w * 0.03)
+                                 * (falloff * falloff) * phase * spot;
+                }
             }
         }
 

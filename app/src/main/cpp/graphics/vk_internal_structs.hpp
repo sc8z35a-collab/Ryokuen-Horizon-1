@@ -24,8 +24,9 @@ struct alignas(16) GtaoUniformsGpu {
     float view[16];
     float proj[16];
     float invProj[16];
-    float resolutionParams[4];
+    float resolutionParams[4]; // xy=halfRenderSize, zw=invHalfRenderSize
     float gtaoSettings[4];
+    float drsUvBounds[4];      // xy=fullUvScale, zw=fullUvMax (Q84:A zero-realloc DRS)
 };
 static_assert(sizeof(GtaoUniformsGpu) <= 256U, "GtaoUniformsGpu must fit within kComputeSlotStride");
 
@@ -44,7 +45,10 @@ struct alignas(16) SsrUniformsGpu {
     float invViewProj[16];
     float cameraPosFrame[4];
     float resRoughness[4];
+    float drsFullUvBounds[4]; // xy=fullUvScale, zw=fullUvMax (Q84:A)
+    float drsHalfUvBounds[4]; // xy=halfUvScale, zw=halfUvMax (Q84:A)
 };
+static_assert(sizeof(SsrUniformsGpu) <= 256U, "SsrUniformsGpu must fit within kComputeSlotStride");
 
 struct alignas(16) Sgsr2UniformsGpu {
     uint32_t renderSize[2];
@@ -86,7 +90,10 @@ struct HiZPushGpu {
     uint32_t dstHeight;
     float invSrcW;
     float invSrcH;
+    float maxSrcU;
+    float maxSrcV;
 };
+static_assert(sizeof(HiZPushGpu) == 24U, "HiZPushGpu must match hiz_downsample.comp");
 
 struct BloomPushGpu {
     uint32_t dstWidth;
@@ -131,7 +138,7 @@ struct alignas(16) ExposureStateGpu {
 };
 static_assert(sizeof(ExposureStateGpu) == 16U, "ExposureStateGpu must match std430 layout");
 
-// 3x3 depth/normal/roughness-aware Joint-Bilateral reflection denoiser push constants (Q80:A, 32B)
+// 3x3 depth/normal/roughness-aware Joint-Bilateral reflection denoiser push constants (Q80:A, Q84:A, 64B <= 128B)
 struct ReflDenoisePushGpu {
     uint32_t width;
     uint32_t height;
@@ -141,8 +148,22 @@ struct ReflDenoisePushGpu {
     float depthSigma;
     float normalPower;
     float roughnessSigma;
+    float fullUvScale[2];
+    float fullUvMax[2];
+    float halfUvScale[2];
+    float halfUvMax[2];
 };
-static_assert(sizeof(ReflDenoisePushGpu) == 32U, "ReflDenoisePushGpu must match reflection_denoise.comp");
+static_assert(sizeof(ReflDenoisePushGpu) == 64U, "ReflDenoisePushGpu must match reflection_denoise.comp");
+
+// Dynamic vehicle & 16-bone skinned pedestrian CSM shadow caster push constants (Q85:A, 80B <= 128B)
+struct ShadowDynamicPushGpu {
+    float lightViewProj[16];
+    uint32_t useSkinnedVerts;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(ShadowDynamicPushGpu) == 80U, "ShadowDynamicPushGpu must match shadow_csm_dynamic.vert");
 
 struct ClusterBoundsGpu {
     float sphereCenterRadius[4];

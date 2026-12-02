@@ -9,6 +9,7 @@ layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDstMip;
 layout(push_constant) uniform HiZPush {
     uvec2 dstSize;
     vec2 invSrcSize;
+    vec2 maxSrcUv;
 } uPush;
 
 void main() {
@@ -17,7 +18,7 @@ void main() {
         return;
     }
 
-    vec2 baseUv = (vec2(gid) * 2.0 + 1.0) * uPush.invSrcSize;
+    vec2 baseUv = min((vec2(gid) * 2.0 + 1.0) * uPush.invSrcSize, uPush.maxSrcUv);
     vec4 g = textureGather(uSrcDepth, baseUv, 0);
     // Reverse-Z: larger depth value is nearer to camera
     float closest = max(max(g.x, g.y), max(g.z, g.w));

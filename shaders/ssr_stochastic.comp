@@ -8,8 +8,10 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform SsrParams {
     mat4 viewProj;
     mat4 invViewProj;
-    vec4 cameraPosFrame; // xyz=cameraPos, w=frameIndex
-    vec4 resRoughness;   // xy=halfSize, z=maxRoughness, w=thickness
+    vec4 cameraPosFrame;   // xyz=cameraPos, w=frameIndex
+    vec4 resRoughness;     // xy=halfRenderSize, z=maxRoughness, w=thickness
+    vec4 drsFullUvBounds;  // xy=fullUvScale, zw=fullUvMax (Q84:A)
+    vec4 drsHalfUvBounds;  // xy=halfUvScale, zw=halfUvMax (Q84:A)
 } uSsr;
 
 layout(set = 0, binding = 1) uniform sampler2D uSceneColor;
@@ -18,6 +20,14 @@ layout(set = 0, binding = 3) uniform sampler2D uGbuf1;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uSsrOut;
 
 const float PI = 3.14159265359;
+
+vec2 toDrsFullUv(vec2 logicalUv) {
+    return clamp(logicalUv * uSsr.drsFullUvBounds.xy, vec2(0.0), uSsr.drsFullUvBounds.zw);
+}
+
+vec2 toDrsHalfUv(vec2 logicalUv) {
+    return clamp(logicalUv * uSsr.drsHalfUvBounds.xy, vec2(0.0), uSsr.drsHalfUvBounds.zw);
+}
 
 vec2 hash22(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
@@ -54,13 +64,13 @@ void main() {
     }
 
     vec2 uv = (vec2(gid) + 0.5) / uSsr.resRoughness.xy;
-    float depth = textureLod(uHiZDepth, uv, 0.0).r;
+    float depth = textureLod(uHiZDepth, toDrsHalfUv(uv), 0.0).r;
     if (depth <= 1e-6) {
         imageStore(uSsrOut, ivec2(gid), vec4(0.0));
         return;
     }
 
-    vec4 g1 = textureLod(uGbuf1, uv, 0.0);
+    vec4 g1 = textureLod(uGbuf1, toDrsFullUv(uv), 0.0);
     float roughness = g1.b;
     if (roughness > uSsr.resRoughness.z) {
         imageStore(uSsrOut, ivec2(gid), vec4(0.0));
@@ -98,10 +108,10 @@ void main() {
             break;
         }
 
-        highp float sceneDepth = textureLod(uHiZDepth, sampleUv, 0.0).r;
+        highp float sceneDepth = textureLod(uHiZDepth, toDrsHalfUv(sampleUv), 0.0).r;
         highp float diff = sceneDepth - sampleNdc.z;
         if (sceneDepth > 1e-6 && diff > 0.0 && diff < uSsr.resRoughness.w) {
-            hitColor = textureLod(uSceneColor, sampleUv, roughness * 3.0).rgb;
+            hitColor = textureLod(uSceneColor, toDrsFullUv(sampleUv), 0.0).rgb;
             mediump vec2 edgeDist = vec2(min(sampleUv, 1.0 - sampleUv));
             mediump float edgeFade = smoothstep(0.0, 0.12, min(edgeDist.x, edgeDist.y));
             mediump float roughFade = 1.0 - smoothstep(uSsr.resRoughness.z * 0.65, uSsr.resRoughness.z, roughness);

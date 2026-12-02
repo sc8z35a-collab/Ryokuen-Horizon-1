@@ -24,6 +24,18 @@ aaudio_data_callback_result_t ryokuenAudioCallback(AAudioStream* /*stream*/,
     engine->renderStereoFrames(std::span<float>(out, static_cast<size_t>(numFrames) * 2U));
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
+
+// Android NDK AAudio error callback (Q87:A):
+// MUST NOT call AAudioStream_requestStop/AAudioStream_close on this callback thread (causes deadlock).
+// Sets an atomic flag handled off-callback by SpatialAudioEngine::pollRecovery() on the engine tick thread.
+void ryokuenAudioErrorCallback(AAudioStream* /*stream*/,
+                               void* userData,
+                               aaudio_result_t /*error*/) {
+    auto* engine = static_cast<SpatialAudioEngine*>(userData);
+    if (engine != nullptr) {
+        engine->notifyStreamDisconnected();
+    }
+}
 #endif
 
 } // namespace
@@ -54,11 +66,24 @@ float SpatialAudioEngine::computeDopplerRatio(const math::Vec3& listenerPos,
     return std::clamp((kSpeedOfSound + vL) / denom, 0.5f, 2.0f);
 }
 
+void SpatialAudioEngine::notifyStreamDisconnected() noexcept {
+    running_.store(false, std::memory_order_release);
+    disconnectFlag_.store(true, std::memory_order_release);
+}
+
 bool SpatialAudioEngine::start() {
+    streamActiveDesired_.store(true, std::memory_order_release);
+    disconnectFlag_.store(false, std::memory_order_release);
     if (running_.load(std::memory_order_acquire)) {
         return true;
     }
 #ifdef __ANDROID__
+    if (aaudioStream_ != nullptr) {
+        auto* stale = static_cast<AAudioStream*>(aaudioStream_);
+        AAudioStream_requestStop(stale);
+        AAudioStream_close(stale);
+        aaudioStream_ = nullptr;
+    }
     AAudioStreamBuilder* builder = nullptr;
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) {
         return false;
@@ -71,6 +96,7 @@ bool SpatialAudioEngine::start() {
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setDataCallback(builder, ryokuenAudioCallback, this);
+    AAudioStreamBuilder_setErrorCallback(builder, ryokuenAudioErrorCallback, this);
 
     AAudioStream* stream = nullptr;
     const aaudio_result_t openRes = AAudioStreamBuilder_openStream(builder, &stream);
@@ -84,11 +110,15 @@ bool SpatialAudioEngine::start() {
     }
     aaudioStream_ = stream;
 #endif
+    reconnectController_.resetOnHealthy();
     running_.store(true, std::memory_order_release);
     return true;
 }
 
 void SpatialAudioEngine::stop() {
+    streamActiveDesired_.store(false, std::memory_order_release);
+    disconnectFlag_.store(false, std::memory_order_release);
+    reconnectController_.clearPendingOnExplicitStop();
     running_.store(false, std::memory_order_release);
 #ifdef __ANDROID__
     if (aaudioStream_ != nullptr) {
@@ -98,6 +128,31 @@ void SpatialAudioEngine::stop() {
         aaudioStream_ = nullptr;
     }
 #endif
+}
+
+bool SpatialAudioEngine::pollRecovery(float dtSeconds) {
+    if (!streamActiveDesired_.load(std::memory_order_acquire)) {
+        disconnectFlag_.store(false, std::memory_order_release);
+        return false;
+    }
+    if (disconnectFlag_.exchange(false, std::memory_order_acq_rel)) {
+        reconnectController_.notifyDisconnect();
+#ifdef __ANDROID__
+        // Safe off-callback stream teardown immediately upon observing disconnect
+        if (aaudioStream_ != nullptr) {
+            auto* deadStream = static_cast<AAudioStream*>(aaudioStream_);
+            AAudioStream_requestStop(deadStream);
+            AAudioStream_close(deadStream);
+            aaudioStream_ = nullptr;
+        }
+#endif
+    }
+    if (!reconnectController_.shouldAttemptReconnect(dtSeconds)) {
+        return false;
+    }
+    const bool reopened = start();
+    reconnectController_.recordReconnectResult(reopened);
+    return reopened;
 }
 
 void SpatialAudioEngine::renderStereoFrames(std::span<float> interleavedOut) noexcept {

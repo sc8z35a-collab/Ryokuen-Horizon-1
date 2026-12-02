@@ -20,7 +20,19 @@ layout(push_constant) uniform ReflDenoisePush {
     float depthSigma;
     float normalPower;
     float roughnessSigma;
+    vec2  fullUvScale;
+    vec2  fullUvMax;
+    vec2  halfUvScale;
+    vec2  halfUvMax;
 } uDenoise;
+
+vec2 toDrsFullUv(vec2 logicalUv) {
+    return clamp(logicalUv * uDenoise.fullUvScale, vec2(0.0), uDenoise.fullUvMax);
+}
+
+vec2 toDrsHalfUv(vec2 logicalUv) {
+    return clamp(logicalUv * uDenoise.halfUvScale, vec2(0.0), uDenoise.halfUvMax);
+}
 
 vec3 octDecode(vec2 f) {
     f = f * 2.0 - 1.0;
@@ -38,18 +50,19 @@ void main() {
     }
 
     vec2 uv = (vec2(gid) + 0.5) * uDenoise.invRes;
-    float centerDepth = textureLod(uHiZDepth, uv, 0.0).r;
+    vec2 centerHalfUv = toDrsHalfUv(uv);
+    float centerDepth = textureLod(uHiZDepth, centerHalfUv, 0.0).r;
     if (centerDepth <= 1e-6) {
         imageStore(uDenoisedOut, ivec2(gid), vec4(0.0));
         return;
     }
 
-    vec4 centerG1 = textureLod(uGbuf1, uv, 0.0);
+    vec4 centerG1 = textureLod(uGbuf1, toDrsFullUv(uv), 0.0);
     vec3 centerN = octDecode(centerG1.rg);
     float centerRough = centerG1.b;
     float centerLinDepth = uDenoise.cameraNear / max(centerDepth, 1e-5);
 
-    vec4 centerRefl = clamp(textureLod(uRawReflection, uv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+    vec4 centerRefl = clamp(textureLod(uRawReflection, centerHalfUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
     // Mirror-sharp puddles (roughness < 0.04) stay tight; slightly rougher wet asphalt uses broader 3x3 kernel
     float kernelScale = mix(0.65, 1.35, clamp(centerRough / 0.35, 0.0, 1.0));
 
@@ -62,7 +75,8 @@ void main() {
         for (int dx = -1; dx <= 1; ++dx) {
             vec2 sampleUv = clamp(uv + vec2(float(dx), float(dy)) * uDenoise.invRes * kernelScale,
                                   vec2(0.001), vec2(0.999));
-            float sDepth = textureLod(uHiZDepth, sampleUv, 0.0).r;
+            vec2 sampleHalfUv = toDrsHalfUv(sampleUv);
+            float sDepth = textureLod(uHiZDepth, sampleHalfUv, 0.0).r;
             if (sDepth <= 1e-6) {
                 continue;
             }
@@ -70,7 +84,7 @@ void main() {
             float relDepthDiff = abs(sLinDepth - centerLinDepth) / max(centerLinDepth * uDenoise.depthSigma, 0.08);
             float wDepth = exp(-relDepthDiff * relDepthDiff);
 
-            vec4 sG1 = textureLod(uGbuf1, sampleUv, 0.0);
+            vec4 sG1 = textureLod(uGbuf1, toDrsFullUv(sampleUv), 0.0);
             vec3 sN = octDecode(sG1.rg);
             float wNormal = pow(max(dot(centerN, sN), 0.0), uDenoise.normalPower);
 
@@ -80,7 +94,7 @@ void main() {
             float wSpatial = kSpatial[dx + 1] * kSpatial[dy + 1];
             float w = wSpatial * wDepth * wNormal * wRough;
 
-            vec4 sRefl = clamp(textureLod(uRawReflection, sampleUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+            vec4 sRefl = clamp(textureLod(uRawReflection, sampleHalfUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
             accumRgb += sRefl.rgb * w;
             accumConf += sRefl.a * w;
             weightSum += w;

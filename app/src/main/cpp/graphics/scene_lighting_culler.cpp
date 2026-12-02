@@ -172,6 +172,7 @@ uint32_t buildDynamicUrbanLightList(
 
     auto pushCandidate = [&](const math::Vec3& pos, float radius,
                              float r, float g, float b, float intensity,
+                             const math::Vec3& spotDir, float cosOuterHalfAngle,
                              float priorityWeight, uint64_t tieKey) {
         const float dist = math::length(pos - cameraPos);
         if (dist > radius + 165.0f) {
@@ -188,31 +189,46 @@ uint32_t buildDynamicUrbanLightList(
         cl.colorIntensity[1] = std::clamp(g, 0.0f, 1.5f);
         cl.colorIntensity[2] = std::clamp(b, 0.0f, 1.5f);
         cl.colorIntensity[3] = std::clamp(intensity, 0.0f, 48.0f);
+        const math::Vec3 nSpot = math::normalize(spotDir);
+        cl.spotDirCosAngle[0] = nSpot.x;
+        cl.spotDirCosAngle[1] = nSpot.y;
+        cl.spotDirCosAngle[2] = nSpot.z;
+        cl.spotDirCosAngle[3] = cosOuterHalfAngle;
         candidates.push_back({cl, (dist + 1.0f) * visWeight * priorityWeight, tieKey});
     };
 
-    // 1. Player (index 0) and NPC vehicle headlights (-Z forward) & crimson taillights (+Z rear)
+    // 1. Player (index 0) and NPC vehicle directional headlights (-Z forward cone) & crimson taillights (+Z rear cone, Q86:A)
+    constexpr float kHeadlightCosOuter = 0.898794f; // cos(26 deg) focused forward beam
+    constexpr float kTaillightCosOuter = 0.573576f; // cos(55 deg) broad crimson rear glow
+    constexpr math::Vec3 kIsotropicDir{0.0f, -1.0f, 0.0f};
+    constexpr float kIsotropicSentinel = -2.0f;
+
     for (size_t i = 0U; i < vehicleInstances.size(); ++i) {
         const auto& v = vehicleInstances[i];
         const math::Vec3 pos{v.currModel[12], v.currModel[13], v.currModel[14]};
         const math::Vec3 rearDir = math::normalize({v.currModel[8], v.currModel[9], v.currModel[10]});
         const math::Vec3 fwdDir = -rearDir;
         const bool isPlayer = (i == 0U);
-        const float headIntensity = (isPlayer ? 22.0f : 14.0f) * (0.65f + 0.75f * nightFactor) * wetBoost;
-        const float tailIntensity = (isPlayer ? 11.5f : 7.5f) * (0.70f + 0.65f * nightFactor) * wetBoost;
+        const float headIntensity = (isPlayer ? 28.0f : 18.0f) * (0.65f + 0.75f * nightFactor) * wetBoost;
+        const float tailIntensity = (isPlayer ? 13.0f : 8.5f) * (0.70f + 0.65f * nightFactor) * wetBoost;
 
-        const math::Vec3 headPos = pos + fwdDir * 4.4f + math::Vec3{0.0f, 0.90f, 0.0f};
-        const math::Vec3 tailPos = pos + rearDir * 2.7f + math::Vec3{0.0f, 0.80f, 0.0f};
+        // Place emitter right at bumper lens and tilt beam slightly downward toward wet asphalt
+        const math::Vec3 headPos = pos + fwdDir * 2.35f + math::Vec3{0.0f, 0.78f, 0.0f};
+        const math::Vec3 tailPos = pos + rearDir * 2.35f + math::Vec3{0.0f, 0.76f, 0.0f};
+        const math::Vec3 headBeamDir = math::normalize({fwdDir.x, fwdDir.y - 0.12f, fwdDir.z});
+        const math::Vec3 tailBeamDir = math::normalize({rearDir.x, rearDir.y - 0.08f, rearDir.z});
 
-        pushCandidate(headPos, isPlayer ? 26.0f : 18.0f,
+        pushCandidate(headPos, isPlayer ? 32.0f : 22.0f,
                       0.94f, 0.96f, 1.00f, headIntensity,
+                      headBeamDir, kHeadlightCosOuter,
                       isPlayer ? 0.12f : 0.65f, 0x10000ULL + static_cast<uint64_t>(i) * 2ULL);
-        pushCandidate(tailPos, isPlayer ? 12.0f : 8.5f,
+        pushCandidate(tailPos, isPlayer ? 14.0f : 9.5f,
                       1.00f, 0.08f, 0.12f, tailIntensity,
+                      tailBeamDir, kTaillightCosOuter,
                       isPlayer ? 0.22f : 0.85f, 0x10001ULL + static_cast<uint64_t>(i) * 2ULL);
     }
 
-    // 2. Active 3x3 streamed district streetlamps & neon beacons
+    // 2. Active 3x3 streamed district streetlamps & neon beacons (isotropic point lights)
     static constexpr std::array<std::array<float, 2>, 4> kCellLightOffsets{{
         {-78.0f, -78.0f}, {78.0f, -78.0f}, {-78.0f, 78.0f}, {78.0f, 78.0f}
     }};
@@ -237,17 +253,20 @@ uint32_t buildDynamicUrbanLightList(
             const float basePower = isAccent ? 20.0f : 16.0f;
             pushCandidate({wx, height, wz}, radius,
                           rgb[0], rgb[1], rgb[2], basePower * urbanScale,
+                          kIsotropicDir, kIsotropicSentinel,
                           0.92f, (kv.first << 4U) | static_cast<uint64_t>(k));
         }
     }
 
-    // 3. Central hero-slice landmark lights
+    // 3. Central hero-slice landmark & parked-car lights (preserve authored spotDirCosAngle)
     for (size_t i = 0U; i < heroLights.size(); ++i) {
         const auto& hl = heroLights[i];
         pushCandidate({hl.posRadius[0], hl.posRadius[1], hl.posRadius[2]},
                       hl.posRadius[3],
                       hl.colorIntensity[0], hl.colorIntensity[1], hl.colorIntensity[2],
                       hl.colorIntensity[3] * urbanScale,
+                      {hl.spotDirCosAngle[0], hl.spotDirCosAngle[1], hl.spotDirCosAngle[2]},
+                      hl.spotDirCosAngle[3],
                       0.85f, 0x20000ULL + static_cast<uint64_t>(i));
     }
 
@@ -264,6 +283,85 @@ uint32_t buildDynamicUrbanLightList(
         outLights[i] = candidates[i].light;
     }
     return outCount;
+}
+
+float computeSpotConeAttenuation(const math::Vec3& lightPos,
+                                 const math::Vec3& spotDir,
+                                 float cosOuterHalfAngle,
+                                 const math::Vec3& samplePos) noexcept {
+    if (!std::isfinite(cosOuterHalfAngle) || cosOuterHalfAngle <= -0.99f) {
+        return 1.0f; // Isotropic point light sentinel
+    }
+    const math::Vec3 lightToSample = samplePos - lightPos;
+    const float dist = math::length(lightToSample);
+    if (dist < 1e-4f) {
+        return 1.0f;
+    }
+    const math::Vec3 toSampleDir = lightToSample * (1.0f / dist);
+    const math::Vec3 nSpot = math::normalize(spotDir);
+    const float cosTheta = math::dot(toSampleDir, nSpot);
+    const float cosOuter = std::clamp(cosOuterHalfAngle, -0.95f, 0.995f);
+    // Smooth inner penumbra ~35% inside the outer cone toward axis
+    const float cosInner = std::min(cosOuter + (1.0f - cosOuter) * 0.35f, 0.999f);
+    const float t = std::clamp((cosTheta - cosOuter) / std::max(cosInner - cosOuter, 1e-4f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+DrsViewportState computeDrsViewport(uint32_t displayWidth,
+                                    uint32_t displayHeight,
+                                    float requestedScale) noexcept {
+    DrsViewportState s{};
+    s.displayWidth = std::max(displayWidth, 1U);
+    s.displayHeight = std::max(displayHeight, 1U);
+    s.allocHalfWidth = std::max(s.displayWidth / 2U, 1U);
+    s.allocHalfHeight = std::max(s.displayHeight / 2U, 1U);
+
+    const float safeScale = std::isfinite(requestedScale) ? requestedScale : 1.0f;
+    s.effectiveScale = std::clamp(safeScale, 0.65f, 1.0f);
+
+    auto quantizeEven = [](uint32_t fullDim, float scale) noexcept -> uint32_t {
+        if (fullDim <= 2U) {
+            return fullDim;
+        }
+        const auto scaled = static_cast<uint32_t>(std::floor(static_cast<float>(fullDim) * scale));
+        const uint32_t even = scaled & ~1U;
+        return std::clamp(even, 2U, fullDim);
+    };
+
+    s.renderWidth = (s.effectiveScale >= 0.999f) ? s.displayWidth : quantizeEven(s.displayWidth, s.effectiveScale);
+    s.renderHeight = (s.effectiveScale >= 0.999f) ? s.displayHeight : quantizeEven(s.displayHeight, s.effectiveScale);
+    s.halfRenderWidth = std::clamp(s.renderWidth / 2U, 1U, s.allocHalfWidth);
+    s.halfRenderHeight = std::clamp(s.renderHeight / 2U, 1U, s.allocHalfHeight);
+
+    const float dw = static_cast<float>(s.displayWidth);
+    const float dh = static_cast<float>(s.displayHeight);
+    const float rw = static_cast<float>(s.renderWidth);
+    const float rh = static_cast<float>(s.renderHeight);
+    s.fullUvScaleX = rw / dw;
+    s.fullUvScaleY = rh / dh;
+    s.fullUvMaxX = std::clamp((rw - 0.5f) / dw, 0.0f, 1.0f);
+    s.fullUvMaxY = std::clamp((rh - 0.5f) / dh, 0.0f, 1.0f);
+
+    const float ahw = static_cast<float>(s.allocHalfWidth);
+    const float ahh = static_cast<float>(s.allocHalfHeight);
+    const float hrw = static_cast<float>(s.halfRenderWidth);
+    const float hrh = static_cast<float>(s.halfRenderHeight);
+    s.halfUvScaleX = hrw / ahw;
+    s.halfUvScaleY = hrh / ahh;
+    s.halfUvMaxX = std::clamp((hrw - 0.5f) / ahw, 0.0f, 1.0f);
+    s.halfUvMaxY = std::clamp((hrh - 0.5f) / ahh, 0.0f, 1.0f);
+    return s;
+}
+
+bool shouldRenderDynamicShadowsForCascade(uint32_t cascadeIndex,
+                                          core::ThermalTier tier,
+                                          bool csmEnabled) noexcept {
+    if (!csmEnabled || cascadeIndex >= 2U) {
+        return false;
+    }
+    return tier == core::ThermalTier::Nominal ||
+           tier == core::ThermalTier::Light ||
+           tier == core::ThermalTier::Moderate;
 }
 
 float computeFroxelSliceZHost(float reverseZDepth,

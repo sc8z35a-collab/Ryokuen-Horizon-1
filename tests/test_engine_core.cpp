@@ -1035,11 +1035,15 @@ void testDynamicUrban32LightStreamerPriorityAndClamping() {
             RYK_CHECK(outLights[i].colorIntensity[3] >= 0.0f && outLights[i].colorIntensity[3] <= 48.0f);
 
             const Vec3 lp{outLights[i].posRadius[0], outLights[i].posRadius[1], outLights[i].posRadius[2]};
-            if (length(lp - Vec3{pos.x, 0.9f, pos.z - 4.4f}) < 1.5f) {
+            if (length(lp - Vec3{pos.x, 0.78f, pos.z - 2.35f}) < 1.2f) {
                 foundPlayerHeadlight = true;
+                RYK_CHECK(outLights[i].spotDirCosAngle[3] > 0.85f);
+                RYK_CHECK(outLights[i].spotDirCosAngle[2] < -0.90f);
             }
-            if (length(lp - Vec3{pos.x, 0.8f, pos.z + 2.7f}) < 1.5f) {
+            if (length(lp - Vec3{pos.x, 0.76f, pos.z + 2.35f}) < 1.2f) {
                 foundPlayerTaillight = true;
+                RYK_CHECK(outLights[i].spotDirCosAngle[3] > 0.50f && outLights[i].spotDirCosAngle[3] < 0.70f);
+                RYK_CHECK(outLights[i].spotDirCosAngle[2] > 0.90f);
             }
         }
         RYK_CHECK(foundPlayerHeadlight);
@@ -1342,6 +1346,177 @@ void testAndroid17SwapchainResizeGuardAndSaveWorldBoundsTamperRejection() {
     RYK_CHECK(!SaveSerializer::deserializeWithAntiRollback(SaveSerializer::serialize(infSave), 1ULL, parsed));
 }
 
+void testZeroReallocationDrsViewportClampingAndParity() {
+    using namespace ryokuen::graphics;
+
+    // 1. Native 1.0x POCO F7 (2772x1280) must preserve exact full dimensions & non-bleed uvMax
+    const DrsViewportState full = computeDrsViewport(2772U, 1280U, 1.0f);
+    RYK_CHECK(full.renderWidth == 2772U && full.renderHeight == 1280U);
+    RYK_CHECK(full.halfRenderWidth == 1386U && full.halfRenderHeight == 640U);
+    RYK_CHECK(std::fabs(full.fullUvScaleX - 1.0f) < 1e-5f);
+    RYK_CHECK(std::fabs(full.fullUvScaleY - 1.0f) < 1e-5f);
+    RYK_CHECK(full.fullUvMaxX < 1.0f && full.fullUvMaxX > 0.999f);
+    RYK_CHECK(full.halfUvMaxY < 1.0f && full.halfUvMaxY > 0.998f);
+
+    // 2. Sweep thermal DRS range [0.50 .. 1.25] + NaN/Inf across phone, foldable & tiny resolutions
+    const std::array<std::pair<uint32_t, uint32_t>, 4> sizes{{{2772U, 1280U}, {2208U, 1840U}, {1280U, 2772U}, {101U, 73U}}};
+    const std::array<float, 7> scales{
+        0.50f, 0.65f, 0.72f, 0.85f, 1.0f, 1.25f, std::numeric_limits<float>::quiet_NaN()
+    };
+    for (const auto& [dw, dh] : sizes) {
+        for (float req : scales) {
+            const DrsViewportState s = computeDrsViewport(dw, dh, req);
+            RYK_CHECK(s.effectiveScale >= 0.65f && s.effectiveScale <= 1.0f);
+            RYK_CHECK(s.renderWidth >= 2U && s.renderWidth <= dw);
+            RYK_CHECK(s.renderHeight >= 2U && s.renderHeight <= dh);
+            if (s.effectiveScale < 0.999f && dw > 2U && dh > 2U) {
+                // Even-aligned render dimensions eliminate half-texel Hi-Z drift
+                RYK_CHECK((s.renderWidth & 1U) == 0U);
+                RYK_CHECK((s.renderHeight & 1U) == 0U);
+            }
+            RYK_CHECK(s.halfRenderWidth >= 1U && s.halfRenderWidth <= s.allocHalfWidth);
+            RYK_CHECK(s.halfRenderHeight >= 1U && s.halfRenderHeight <= s.allocHalfHeight);
+            // Strict bilinear non-bleeding invariant: uvMax < uvScale so linear sampling never touches texel renderWidth
+            RYK_CHECK(s.fullUvMaxX < s.fullUvScaleX);
+            RYK_CHECK(s.fullUvMaxY < s.fullUvScaleY);
+            RYK_CHECK(s.halfUvMaxX < s.halfUvScaleX);
+            RYK_CHECK(s.halfUvMaxY < s.halfUvScaleY);
+            RYK_CHECK(s.fullUvMaxX >= 0.0f && s.fullUvMaxX <= 1.0f);
+            RYK_CHECK(s.halfUvMaxY >= 0.0f && s.halfUvMaxY <= 1.0f);
+        }
+    }
+
+    // 3. Verify 0.65x DRS achieves >55% pixel area savings on POCO F7 (2772x1280)
+    const DrsViewportState low = computeDrsViewport(2772U, 1280U, 0.65f);
+    const double areaRatio = (static_cast<double>(low.renderWidth) * low.renderHeight) /
+                             (static_cast<double>(low.displayWidth) * low.displayHeight);
+    RYK_CHECK(areaRatio < 0.43 && areaRatio > 0.41);
+}
+
+void testDynamicCsmCascadePolicyAndVehiclePedestrianBounds() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+
+    // 1. Dynamic vehicle & 16-bone skinned pedestrian shadow casters enabled ONLY on Cascades 0..1 for Nominal/Light/Moderate (Q85:A)
+    RYK_CHECK(shouldRenderDynamicShadowsForCascade(0U, ThermalTier::Nominal, true));
+    RYK_CHECK(shouldRenderDynamicShadowsForCascade(1U, ThermalTier::Nominal, true));
+    RYK_CHECK(shouldRenderDynamicShadowsForCascade(0U, ThermalTier::Light, true));
+    RYK_CHECK(shouldRenderDynamicShadowsForCascade(1U, ThermalTier::Moderate, true));
+    RYK_CHECK(!shouldRenderDynamicShadowsForCascade(2U, ThermalTier::Nominal, true));
+    RYK_CHECK(!shouldRenderDynamicShadowsForCascade(3U, ThermalTier::Nominal, true));
+    RYK_CHECK(!shouldRenderDynamicShadowsForCascade(0U, ThermalTier::Severe, true));
+    RYK_CHECK(!shouldRenderDynamicShadowsForCascade(1U, ThermalTier::Severe, true));
+    RYK_CHECK(!shouldRenderDynamicShadowsForCascade(0U, ThermalTier::Nominal, false));
+
+    // 2. Verify ShadowDynamicPushGpu & dynamic rig bounds fit Vulkan 128B guaranteed push-constant minimum
+    static_assert(sizeof(ShadowDynamicPushGpu) == 80U);
+    const DynamicRigAssets rigs = generateDynamicRigAssets();
+    RYK_CHECK(!rigs.vehicleVertices.empty() && !rigs.vehicleIndices.empty());
+    RYK_CHECK(!rigs.pedestrianSkinnedVertices.empty() && !rigs.pedestrianIndices.empty());
+    for (uint32_t idx : rigs.vehicleIndices) {
+        RYK_CHECK(idx < rigs.vehicleVertices.size());
+    }
+    for (uint32_t idx : rigs.pedestrianIndices) {
+        RYK_CHECK(idx < rigs.pedestrianSkinnedVertices.size());
+    }
+}
+
+void testDirectionalSpotConeHeadlightTaillightAndIsotropicSentinel() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::math;
+    using namespace ryokuen::world;
+
+    static_assert(sizeof(CityLightGpu) == 48U);
+
+    const Vec3 lightPos{0.0f, 0.8f, 0.0f};
+    const Vec3 fwdDir = normalize({0.0f, -0.12f, -1.0f});
+    constexpr float kCos26 = 0.898794f;
+
+    // Directly along forward headlight axis -> full intensity (1.0)
+    const float onAxis = computeSpotConeAttenuation(lightPos, fwdDir, kCos26, lightPos + fwdDir * 12.0f);
+    RYK_CHECK(onAxis > 0.99f);
+
+    // Strictly behind headlight -> strictly zero (eliminates backward leakage)
+    const float behind = computeSpotConeAttenuation(lightPos, fwdDir, kCos26, lightPos - fwdDir * 10.0f);
+    RYK_CHECK(behind == 0.0f);
+
+    // 90 degrees off axis -> strictly zero
+    const float sideways = computeSpotConeAttenuation(lightPos, fwdDir, kCos26, {10.0f, 0.8f, 0.0f});
+    RYK_CHECK(sideways == 0.0f);
+
+    // Mid-penumbra (~22 deg off axis: cos(22 deg) ~ 0.927 inside [0.8988, 0.9342]) -> strictly smooth (0, 1)
+    const Vec3 penumbraPos = lightPos + normalize({0.3746f, -0.111f, -0.9205f}) * 10.0f;
+    const float penumbra = computeSpotConeAttenuation(lightPos, fwdDir, kCos26, penumbraPos);
+    RYK_CHECK(penumbra > 0.05f && penumbra < 0.99f);
+
+    // Isotropic point-light sentinel (cosOuter <= -1.0) shines 1.0 in every direction
+    RYK_CHECK(computeSpotConeAttenuation(lightPos, {0.0f, -1.0f, 0.0f}, -2.0f, {10.0f, 5.0f, 10.0f}) == 1.0f);
+    RYK_CHECK(computeSpotConeAttenuation(lightPos, {0.0f, -1.0f, 0.0f}, -2.0f, {-10.0f, -2.0f, -10.0f}) == 1.0f);
+    RYK_CHECK(computeSpotConeAttenuation(lightPos, {0.0f, -1.0f, 0.0f}, std::numeric_limits<float>::quiet_NaN(), {5.0f, 0.0f, 0.0f}) == 1.0f);
+}
+
+void testAAudioHotPlugRecoveryStateMachineAndRetryCap() {
+    using namespace ryokuen::audio;
+
+    // 1. Pure bounded exponential-backoff reconnect controller (Q87:A)
+    AudioReconnectController ctrl;
+    RYK_CHECK(!ctrl.isDisconnectPending());
+    RYK_CHECK(!ctrl.shouldAttemptReconnect(0.05f));
+
+    ctrl.notifyDisconnect();
+    RYK_CHECK(ctrl.isDisconnectPending());
+    RYK_CHECK(ctrl.disconnectCount() == 1U);
+    // Initial 0.25s cooldown suppresses immediate reconnect spin
+    RYK_CHECK(!ctrl.shouldAttemptReconnect(0.10f));
+    RYK_CHECK(ctrl.shouldAttemptReconnect(0.20f));
+
+    // Successful reconnect resets attempts & increments recovery counter
+    ctrl.recordReconnectResult(true);
+    RYK_CHECK(!ctrl.isDisconnectPending());
+    RYK_CHECK(ctrl.successfulRecoveries() == 1U);
+    RYK_CHECK(ctrl.attemptsRemaining() == AudioReconnectController::kMaxReconnectAttempts);
+
+    // Persistent HAL failure must exhaust cleanly after kMaxReconnectAttempts (8) without infinite retry loop
+    ctrl.notifyDisconnect();
+    uint32_t attempts = 0U;
+    for (uint32_t step = 0U; step < 500U; ++step) {
+        if (ctrl.shouldAttemptReconnect(0.10f)) {
+            ++attempts;
+            ctrl.recordReconnectResult(false);
+        }
+    }
+    RYK_CHECK(attempts == AudioReconnectController::kMaxReconnectAttempts);
+    RYK_CHECK(ctrl.isExhausted());
+    RYK_CHECK(!ctrl.shouldAttemptReconnect(0.50f));
+
+    // 2. SpatialAudioEngine end-to-end off-callback disconnect -> pollRecovery cycle
+    SpatialAudioEngine engine;
+    RYK_CHECK(engine.start());
+    RYK_CHECK(engine.isRunning());
+    engine.notifyStreamDisconnected();
+    RYK_CHECK(!engine.isRunning());
+    // Must wait through initial cooldown before recovering
+    RYK_CHECK(!engine.pollRecovery(0.05f));
+    bool recovered = false;
+    for (uint32_t i = 0U; i < 10U; ++i) {
+        if (engine.pollRecovery(0.05f)) {
+            recovered = true;
+            break;
+        }
+    }
+    RYK_CHECK(recovered);
+    RYK_CHECK(engine.isRunning());
+    RYK_CHECK(engine.reconnectRecoveryCount() == 1U);
+    RYK_CHECK(engine.disconnectEventCount() == 1U);
+
+    // Explicit stop clears pending disconnect (background audio hardening)
+    engine.notifyStreamDisconnected();
+    engine.stop();
+    RYK_CHECK(!engine.pollRecovery(0.50f));
+    RYK_CHECK(!engine.isRunning());
+}
+
 } // namespace
 
 int main() {
@@ -1375,7 +1550,11 @@ int main() {
     testFroxelInverseExponentialSyncAndClosedLoopGpuAutoExposure();
     testEnergyConservingFresnelReflectionsAndQcomTileMemoryHeapProbe();
     testAndroid17SwapchainResizeGuardAndSaveWorldBoundsTamperRejection();
+    testZeroReallocationDrsViewportClampingAndParity();
+    testDynamicCsmCascadePolicyAndVehiclePedestrianBounds();
+    testDirectionalSpotConeHeadlightTaillightAndIsotropicSentinel();
+    testAAudioHotPlugRecoveryStateMachineAndRetryCap();
 
-    std::printf("[Ryokuen Phase 7 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 8 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

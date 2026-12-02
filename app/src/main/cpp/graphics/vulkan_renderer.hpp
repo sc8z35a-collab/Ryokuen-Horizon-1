@@ -72,11 +72,13 @@ struct PostPushGpu {
     float gtaoStrength;
     float reflectionBlend;
     float fogBlend;
-    float scannerParams[4];  // x=pulseIntensity, y=pulseRadiusNorm, zw=targetScreenUv
-    float fogRangeParams[4]; // x=cameraNear(0.12), y=fogNear(0.25), z=fogMaxDist(180.0), w=gpuAutoExposureBlend(0..1)
-    float cameraForward[4];  // xyz=worldCameraForward, w=reserved
+    float scannerParams[4];    // x=pulseIntensity, y=pulseRadiusNorm, zw=targetScreenUv
+    float fogRangeParams[4];   // x=cameraNear(0.12), y=fogNear(0.25), z=fogMaxDist(180.0), w=gpuAutoExposureBlend(0..1)
+    float cameraForward[4];    // xyz=worldCameraForward, w=reserved
+    float drsFullUvBounds[4];  // xy=fullUvScale, zw=fullUvMax for uDepthTex & uGbuf1 (Q84:A)
+    float drsHalfUvBounds[4];  // xy=halfUvScale, zw=halfUvMax for uGtaoTex & uReflectionTex (Q84:A)
 };
-static_assert(sizeof(PostPushGpu) == 96U, "PostPushGpu must match post_agx_hdr.frag push_constant layout (<=128B)");
+static_assert(sizeof(PostPushGpu) == 128U, "PostPushGpu must match post_agx_hdr.frag push_constant layout (==128B)");
 
 struct GpuImageResource {
     VkImage image{VK_NULL_HANDLE};
@@ -164,6 +166,8 @@ public:
     [[nodiscard]] bool geometryArenaHasPendingUploads() const noexcept { return geometryArena_.hasPendingUploads(); }
     [[nodiscard]] uint64_t physicalAliasedPoolBytes() const noexcept { return aliasedMemoryPool_.allocatedBytes(); }
     [[nodiscard]] uint64_t physicalUnaliasedBytes() const noexcept { return physicalAliasPlan_.unaliasedBytes; }
+    [[nodiscard]] uint32_t lastDrsRenderWidth() const noexcept { return lastRenderWidth_; }
+    [[nodiscard]] uint32_t lastDrsRenderHeight() const noexcept { return lastRenderHeight_; }
 
 private:
     bool loadIntegrityManifest();
@@ -178,6 +182,7 @@ private:
                                  const world::DynamicRigAssets& dynamicRigs,
                                  core::MemoryBudgetManager& budget);
     bool createCsmResources(core::MemoryBudgetManager& budget);
+    bool createDynamicCsmPipeline();
     void destroyCsmResources();
     bool createSamplers();
     bool createDescriptorSetLayoutsAndPool();
@@ -303,6 +308,8 @@ private:
     std::array<VkFramebuffer, kCsmCascadeCount> csmFramebuffers_{};
     VkPipelineLayout csmPipelineLayout_{VK_NULL_HANDLE};
     VkPipeline csmPipeline_{VK_NULL_HANDLE};
+    VkPipelineLayout csmDynamicPipelineLayout_{VK_NULL_HANDLE};
+    VkPipeline csmDynamicPipeline_{VK_NULL_HANDLE};
 
     // Main TBDR 2-Subpass RenderPass (writes linear RGBA16F hdrScene_) + Final PostAgx Swapchain Pass
     VkRenderPass tbdrRenderPass_{VK_NULL_HANDLE};
@@ -400,6 +407,8 @@ private:
     uint32_t currentFrame_{0U};
     uint32_t totalFrameCounter_{0U};
     uint32_t consecutiveOutOfDateCount_{0U};
+    uint32_t lastRenderWidth_{0U};
+    uint32_t lastRenderHeight_{0U};
     float lastRenderElapsedSec_{0.0f};
     float lastMeasuredGpuMs_{0.0f};
     bool initialized_{false};

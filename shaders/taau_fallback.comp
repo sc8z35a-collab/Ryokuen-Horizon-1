@@ -44,18 +44,22 @@ void main() {
     }
 
     vec2 uv = (vec2(gid) + 0.5) * uTaau.invDisplaySize;
-    vec3 currRgb = max(textureLod(uCurrentColor, uv, 0.0).rgb, vec3(0.0));
+    vec2 subUvScale = vec2(uTaau.renderSize) * uTaau.invDisplaySize;
+    vec2 subUvMax = max((vec2(uTaau.renderSize) - vec2(0.5)) * uTaau.invDisplaySize, vec2(0.0));
+    vec2 currUv = clamp(uv * subUvScale, vec2(0.0), subUvMax);
+
+    vec3 currRgb = max(textureLod(uCurrentColor, currUv, 0.0).rgb, vec3(0.0));
     if (uTaau.resetHistory != 0u) {
         imageStore(uOutHistory, ivec2(gid), vec4(currRgb, 1.0));
         return;
     }
 
-    // 3x3 neighborhood YCoCg mean and standard deviation for ghost-free clipping
+    // 3x3 neighborhood YCoCg mean and standard deviation for ghost-free clipping (strictly inside DRS sub-rect)
     vec3 m1 = vec3(0.0);
     vec3 m2 = vec3(0.0);
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            vec2 sUv = clamp(uv + vec2(dx, dy) * uTaau.invRenderSize, vec2(0.0), vec2(1.0));
+            vec2 sUv = clamp(currUv + vec2(dx, dy) * uTaau.invDisplaySize, vec2(0.0), subUvMax);
             vec3 ycc = rgbToYCoCg(max(textureLod(uCurrentColor, sUv, 0.0).rgb, vec3(0.0)));
             m1 += ycc;
             m2 += ycc * ycc;
@@ -67,7 +71,7 @@ void main() {
     vec3 boxMin = mu - gamma * sigma;
     vec3 boxMax = mu + gamma * sigma;
 
-    vec2 vel = textureLod(uVelocity, uv, 0.0).xy;
+    vec2 vel = textureLod(uVelocity, currUv, 0.0).xy;
     vec2 prevUv = uv - vel;
     bool validPrev = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
 

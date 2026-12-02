@@ -77,6 +77,21 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     const uint32_t quarterW = bloomMip1_.extent.width;
     const uint32_t quarterH = bloomMip1_.extent.height;
 
+    // Zero-Reallocation Dynamic Resolution Scaling (DRS) sub-rect state coupled to SGSR 2.0 / TAAU (Q84:A)
+    const DrsViewportState drs = computeDrsViewport(w, h, rgSchedule.effectiveDrsScale);
+    const uint32_t renderW = drs.renderWidth;
+    const uint32_t renderH = drs.renderHeight;
+    const uint32_t halfRenderW = drs.halfRenderWidth;
+    const uint32_t halfRenderH = drs.halfRenderHeight;
+    const std::array<float, 4> drsFullBounds{
+        drs.fullUvScaleX, drs.fullUvScaleY, drs.fullUvMaxX, drs.fullUvMaxY
+    };
+    const std::array<float, 4> drsHalfBounds{
+        drs.halfUvScaleX, drs.halfUvScaleY, drs.halfUvMaxX, drs.halfUvMaxY
+    };
+    lastRenderWidth_ = renderW;
+    lastRenderHeight_ = renderH;
+
     // Vulkan Pre-Rotation (Q56:A) + Android 17 sw>=600dp arbitrary aspect resizability clamp (Q67:A)
     const uint32_t preRotBits = static_cast<uint32_t>(surfacePreTransform_);
     const bool quarterTurn = math::isQuarterTurnTransform(preRotBits);
@@ -96,7 +111,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     const math::Mat4 clipToPrevClip = math::multiply(prevViewProj_, invVp);
 
     const math::Vec3 sunDir = math::sunDirectionFromTime(timeOfDayHours);
-    const math::Vec2 jitter = math::haltonJitter(totalFrameCounter_, w, h);
+    const math::Vec2 jitter = math::haltonJitter(totalFrameCounter_, renderW, renderH);
     const FrustumPlanes frustum = extractVulkanReverseZFrustum(vp);
 
     // Compute physical sun/moon tint once for both deferred lighting & RT hit-point surfel shading (Q74:A)
@@ -118,7 +133,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     const uint32_t vehCount = static_cast<uint32_t>(std::min<size_t>(vehInsts.size(), world::kMaxDynamicVehicles));
     const uint32_t pedCount = static_cast<uint32_t>(std::min<size_t>(pedInsts.size(), world::kMaxDynamicPedestrians));
 
-    // 1. Dynamic 32-Light Urban, Vehicle Headlight/Taillight & District Streamer (Q72:A)
+    // 1. Dynamic 32-Light Urban, Vehicle Directional Headlight/Taillight & District Streamer (Q72:A, Q86:A)
     std::array<world::CityLightGpu, 32> dynamicLights{};
     const uint32_t maxLightsBudget = std::min(thermalState.maxDynamicLights, 32U);
     activeDynamicLightCount_ = buildDynamicUrbanLightList(
@@ -157,8 +172,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ubo.sunDirIntensity[2] = sunDir.z; ubo.sunDirIntensity[3] = 5.5f;
     ubo.weatherParams[0] = timeOfDayHours; ubo.weatherParams[1] = rainWetness;
     ubo.weatherParams[2] = fogDensity; ubo.weatherParams[3] = exposureEv;
-    ubo.screenParams[0] = static_cast<float>(w); ubo.screenParams[1] = static_cast<float>(h);
-    ubo.screenParams[2] = rgSchedule.effectiveDrsScale;
+    ubo.screenParams[0] = static_cast<float>(renderW); ubo.screenParams[1] = static_cast<float>(renderH);
+    ubo.screenParams[2] = drs.effectiveScale;
     ubo.screenParams[3] = caps_.enableHdr10PqOutput ? 1.0f : 0.0f;
     ubo.jitterParams[0] = jitter.x * 0.25f; ubo.jitterParams[1] = jitter.y * 0.25f;
     ubo.jitterParams[2] = prevJitter_.x; ubo.jitterParams[3] = prevJitter_.y;
@@ -203,10 +218,13 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     std::memcpy(gtaoU.view, view.m.data(), 64U);
     std::memcpy(gtaoU.proj, proj.m.data(), 64U);
     std::memcpy(gtaoU.invProj, invProj.m.data(), 64U);
-    gtaoU.resolutionParams[0] = static_cast<float>(halfW); gtaoU.resolutionParams[1] = static_cast<float>(halfH);
-    gtaoU.resolutionParams[2] = 1.0f / static_cast<float>(halfW); gtaoU.resolutionParams[3] = 1.0f / static_cast<float>(halfH);
+    gtaoU.resolutionParams[0] = static_cast<float>(halfRenderW);
+    gtaoU.resolutionParams[1] = static_cast<float>(halfRenderH);
+    gtaoU.resolutionParams[2] = 1.0f / static_cast<float>(halfRenderW);
+    gtaoU.resolutionParams[3] = 1.0f / static_cast<float>(halfRenderH);
     gtaoU.gtaoSettings[0] = 1.35f; gtaoU.gtaoSettings[1] = 0.75f;
     gtaoU.gtaoSettings[2] = 1.15f; gtaoU.gtaoSettings[3] = static_cast<float>(totalFrameCounter_ & 63U);
+    std::memcpy(gtaoU.drsUvBounds, drsFullBounds.data(), sizeof(gtaoU.drsUvBounds));
     std::memcpy(compBase + 2U * kComputeSlotStride, &gtaoU, sizeof(gtaoU));
 
     // Gate 4-CSM volumetric god-rays to Nominal/Light thermal tiers; auto-skip under Moderate/Severe (Q78:A)
@@ -234,15 +252,17 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     std::memcpy(ssrU.invViewProj, invVp.m.data(), 64U);
     ssrU.cameraPosFrame[0] = cameraPos.x; ssrU.cameraPosFrame[1] = cameraPos.y;
     ssrU.cameraPosFrame[2] = cameraPos.z; ssrU.cameraPosFrame[3] = static_cast<float>(totalFrameCounter_ & 255U);
-    ssrU.resRoughness[0] = static_cast<float>(halfW); ssrU.resRoughness[1] = static_cast<float>(halfH);
+    ssrU.resRoughness[0] = static_cast<float>(halfRenderW); ssrU.resRoughness[1] = static_cast<float>(halfRenderH);
     ssrU.resRoughness[2] = 0.36f; ssrU.resRoughness[3] = 0.045f;
+    std::memcpy(ssrU.drsFullUvBounds, drsFullBounds.data(), sizeof(ssrU.drsFullUvBounds));
+    std::memcpy(ssrU.drsHalfUvBounds, drsHalfBounds.data(), sizeof(ssrU.drsHalfUvBounds));
     std::memcpy(compBase + 4U * kComputeSlotStride, &ssrU, sizeof(ssrU));
 
     Sgsr2UniformsGpu sgsrU{};
-    sgsrU.renderSize[0] = w; sgsrU.renderSize[1] = h;
+    sgsrU.renderSize[0] = renderW; sgsrU.renderSize[1] = renderH;
     sgsrU.displaySize[0] = w; sgsrU.displaySize[1] = h;
-    sgsrU.renderSizeRcp[0] = 1.0f / static_cast<float>(w); sgsrU.renderSizeRcp[1] = 1.0f / static_cast<float>(h);
-    sgsrU.displaySizeRcp[0] = sgsrU.renderSizeRcp[0]; sgsrU.displaySizeRcp[1] = sgsrU.renderSizeRcp[1];
+    sgsrU.renderSizeRcp[0] = 1.0f / static_cast<float>(renderW); sgsrU.renderSizeRcp[1] = 1.0f / static_cast<float>(renderH);
+    sgsrU.displaySizeRcp[0] = 1.0f / static_cast<float>(w); sgsrU.displaySizeRcp[1] = 1.0f / static_cast<float>(h);
     sgsrU.jitterOffset[0] = jitter.x * 0.25f; sgsrU.jitterOffset[1] = jitter.y * 0.25f;
     std::memcpy(sgsrU.clipToPrevClip, clipToPrevClip.m.data(), 64U);
     sgsrU.preExposure = 1.0f; sgsrU.cameraFovAngleHor = 70.0f * math::kDegToRad * logicalAspect;
@@ -252,10 +272,10 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     std::memcpy(compBase + 5U * kComputeSlotStride, &sgsrU, sizeof(sgsrU));
 
     TaauUniformsGpu taauU{};
-    taauU.renderSize[0] = w; taauU.renderSize[1] = h;
+    taauU.renderSize[0] = renderW; taauU.renderSize[1] = renderH;
     taauU.displaySize[0] = w; taauU.displaySize[1] = h;
-    taauU.invRenderSize[0] = 1.0f / static_cast<float>(w); taauU.invRenderSize[1] = 1.0f / static_cast<float>(h);
-    taauU.invDisplaySize[0] = taauU.invRenderSize[0]; taauU.invDisplaySize[1] = taauU.invRenderSize[1];
+    taauU.invRenderSize[0] = 1.0f / static_cast<float>(renderW); taauU.invRenderSize[1] = 1.0f / static_cast<float>(renderH);
+    taauU.invDisplaySize[0] = 1.0f / static_cast<float>(w); taauU.invDisplaySize[1] = 1.0f / static_cast<float>(h);
     taauU.blendAlpha = 0.12f; taauU.varianceGamma = 1.25f;
     taauU.resetHistory = (totalFrameCounter_ == 0U) ? 1U : 0U;
     std::memcpy(compBase + 6U * kComputeSlotStride, &taauU, sizeof(taauU));
@@ -380,9 +400,9 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ++drawCalls;
     }
 
-    // [Stage 2] 4-Cascade Stabilized Directional Shadow Maps (Hero Slice + 3x3 Streamed Arena Cells)
+    // [Stage 2] 4-Cascade Stabilized Directional Shadow Maps (Hero Slice + 3x3 Arena + Dynamic Vehicles/Skinned Crowd C0-1, Q85:A)
     if (rgSchedule.enableCsm || totalFrameCounter_ == 0U) {
-        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Shadow_4CascadeCSM", 0.9f, 0.65f, 0.2f);
+        ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Shadow_4CascadeCSM_WithDynamic", 0.9f, 0.65f, 0.2f);
         VkClearValue csmClear{};
         csmClear.depthStencil = {1.0f, 0U};
         for (uint32_t c = 0U; c < kCsmCascadeCount; ++c) {
@@ -398,13 +418,43 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
             vkCmdDrawIndexed(cmd, cityIndexCount_, 1U, 0U, 0, 0U);
             ++drawCalls;
             geometryArena_.recordDrawStreamedCells(cmd, drawCalls);
+
+            // Dynamic vehicle & 16-bone GPU-skinned pedestrian shadow casters in Cascades 0..1 (0..45m, thermal-gated, Q85:A)
+            if (csmDynamicPipeline_ != VK_NULL_HANDLE &&
+                shouldRenderDynamicShadowsForCascade(c, thermalState.tier, rgSchedule.enableCsm)) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, csmDynamicPipeline_);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, csmDynamicPipelineLayout_,
+                                        0U, 1U, &frameDescSets_[currentFrame_], 0U, nullptr);
+                ShadowDynamicPushGpu dynPush{};
+                std::memcpy(dynPush.lightViewProj, csm.lightViewProj[c].m.data(), 64U);
+                if (vehCount > 0U && vehicleIndexCount_ > 0U) {
+                    dynPush.useSkinnedVerts = 0U;
+                    vkCmdPushConstants(cmd, csmDynamicPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(dynPush), &dynPush);
+                    vkCmdBindVertexBuffers(cmd, 0U, 1U, &vehicleVertexBuffer_.buffer, &vbOffset);
+                    vkCmdBindIndexBuffer(cmd, vehicleIndexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
+                    vkCmdDrawIndexed(cmd, vehicleIndexCount_, vehCount, 0U, 0, 0U);
+                    ++drawCalls;
+                }
+                if (pedCount > 0U && pedIndexCount_ > 0U) {
+                    dynPush.useSkinnedVerts = useLiveSkinnedPeds ? 1U : 0U;
+                    vkCmdPushConstants(cmd, csmDynamicPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(dynPush), &dynPush);
+                    vkCmdBindVertexBuffers(cmd, 0U, 1U, &pedBaseVertexBuffer_.buffer, &vbOffset);
+                    vkCmdBindIndexBuffer(cmd, pedIndexBuffer_.buffer, 0U, VK_INDEX_TYPE_UINT32);
+                    vkCmdDrawIndexed(cmd, pedIndexCount_, pedCount, 0U, 0, vehCount);
+                    ++drawCalls;
+                }
+            }
             vkCmdEndRenderPass(cmd);
         }
     }
 
     // [Stage 3] On-Chip TBDR G-Buffer + GPU-Culled 3x3 Arena + 1-Draw HLOD Skyline + Skinned Crowd + Deferred PBR
-    VkViewport viewport{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
-    VkRect2D scissor{{0, 0}, swapchainExtent_};
+    // Shrinks TBDR renderArea/viewport/scissor to active DRS sub-rect [renderW x renderH] with zero image reallocation (Q84:A)
+    const VkExtent2D renderExtent{renderW, renderH};
+    VkViewport renderViewport{0.0f, 0.0f, static_cast<float>(renderW), static_cast<float>(renderH), 0.0f, 1.0f};
+    VkRect2D renderScissor{{0, 0}, renderExtent};
+    VkViewport displayViewport{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+    VkRect2D displayScissor{{0, 0}, swapchainExtent_};
     auto recordGBufferDraws = [&]() {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbufferPipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gbufferPipelineLayout_, 0U, 1U, &frameDescSets_[currentFrame_], 0U, nullptr);
@@ -495,15 +545,15 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
 
         VkRenderingInfo ri{};
         ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        ri.renderArea = {{0, 0}, swapchainExtent_};
+        ri.renderArea = renderScissor;
         ri.layerCount = 1U;
         ri.colorAttachmentCount = static_cast<uint32_t>(colorAtts.size());
         ri.pColorAttachments = colorAtts.data();
         ri.pDepthAttachment = &depthAtt;
 
         pfnCmdBeginRendering_(cmd, &ri);
-        vkCmdSetViewport(cmd, 0U, 1U, &viewport);
-        vkCmdSetScissor(cmd, 0U, 1U, &scissor);
+        vkCmdSetViewport(cmd, 0U, 1U, &renderViewport);
+        vkCmdSetScissor(cmd, 0U, 1U, &renderScissor);
 
         const std::array<uint32_t, 5> gbufLocMap{VK_ATTACHMENT_UNUSED, 0U, 1U, 2U, 3U};
         VkRenderingAttachmentLocationInfo gbufLocInfo{
@@ -560,11 +610,11 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
 
         VkRenderPassBeginInfo tbdrRpbi{
             VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, tbdrRenderPass_,
-            tbdrFramebuffer_, {{0, 0}, swapchainExtent_}, 6U, clears.data()
+            tbdrFramebuffer_, renderScissor, 6U, clears.data()
         };
         vkCmdBeginRenderPass(cmd, &tbdrRpbi, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(cmd, 0U, 1U, &viewport);
-        vkCmdSetScissor(cmd, 0U, 1U, &scissor);
+        vkCmdSetViewport(cmd, 0U, 1U, &renderViewport);
+        vkCmdSetScissor(cmd, 0U, 1U, &renderScissor);
 
         recordGBufferDraws();
 
@@ -582,15 +632,19 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         depth_.currentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     }
 
-    // [Stage 4] Aliased Hi-Z Reverse-Z Downsample + Half-Res GTAO + Shadowed 3D Froxel Volumetric Fog (Q78:A)
+    // [Stage 4] Aliased Hi-Z Reverse-Z Downsample + Half-Res GTAO (DRS-scaled) + Shadowed 3D Froxel Volumetric Fog (Q78:A, Q84:A)
     {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_HiZ_Downsample", 0.4f, 0.8f, 0.7f);
         transitionImage(cmd, hiZTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
-        HiZPushGpu hp{halfW, halfH, 1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h)};
+        HiZPushGpu hp{
+            halfRenderW, halfRenderH,
+            1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h),
+            drs.fullUvMaxX, drs.fullUvMaxY
+        };
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiZPipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hiZPipe_.pipelineLayout, 0U, 1U, &hiZPipe_.descSet, 0U, nullptr);
         vkCmdPushConstants(cmd, hiZPipe_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(hp), &hp);
-        vkCmdDispatch(cmd, divUp(halfW, 8U), divUp(halfH, 8U), 1U);
+        vkCmdDispatch(cmd, divUp(halfRenderW, 8U), divUp(halfRenderH, 8U), 1U);
         transitionImage(cmd, hiZTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
     }
@@ -600,7 +654,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         transitionImage(cmd, gtaoTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gtaoPipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gtaoPipe_.pipelineLayout, 0U, 1U, &gtaoPipe_.descSet, 0U, nullptr);
-        vkCmdDispatch(cmd, divUp(halfW, 8U), divUp(halfH, 8U), 1U);
+        vkCmdDispatch(cmd, divUp(halfRenderW, 8U), divUp(halfRenderH, 8U), 1U);
         transitionImage(cmd, gtaoTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
     }
@@ -618,13 +672,13 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ++drawCalls;
     }
 
-    // [Stage 5] Half-Res Stochastic SSR + Optional Live RT + 3x3 Joint-Bilateral Reflection Denoiser (Q74:A, Q80:A)
+    // [Stage 5] DRS Half-Res Stochastic SSR + Optional Live RT + 3x3 Joint-Bilateral Reflection Denoiser (Q74:A, Q80:A, Q84:A)
     if (rgSchedule.enableSsr || totalFrameCounter_ == 0U) {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_StochasticSSR", 0.3f, 0.85f, 0.95f);
         transitionImage(cmd, ssrOutTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssrPipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ssrPipe_.pipelineLayout, 0U, 1U, &ssrPipe_.descSet, 0U, nullptr);
-        vkCmdDispatch(cmd, divUp(halfW, 8U), divUp(halfH, 8U), 1U);
+        vkCmdDispatch(cmd, divUp(halfRenderW, 8U), divUp(halfRenderH, 8U), 1U);
         transitionImage(cmd, ssrOutTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
     }
@@ -633,7 +687,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_SelectiveRayQuery_ArenaBLAS_Surfel", 0.95f, 0.35f, 0.85f);
         transitionImage(cmd, rtReflectionTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
         rayQueryCtx_.recordBuildTlasAndDispatch(cmd, invVp, cameraPos, sunDir, sunColor, rainWetness,
-                                                activeDynamicLightCount_, halfW, halfH, totalFrameCounter_,
+                                                activeDynamicLightCount_, halfRenderW, halfRenderH,
+                                                drsFullBounds, drsHalfBounds, totalFrameCounter_,
                                                 true, dynamicScene, geometryArena_.slots());
         transitionImage(cmd, rtReflectionTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
@@ -643,20 +698,24 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Compute_JointBilateral_ReflDenoise", 0.35f, 0.9f, 0.85f);
         transitionImage(cmd, denoisedReflTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
         ReflDenoisePushGpu rdp{
-            halfW, halfH,
-            1.0f / static_cast<float>(halfW), 1.0f / static_cast<float>(halfH),
-            0.12f, 0.14f, 12.0f, 18.0f
+            halfRenderW, halfRenderH,
+            1.0f / static_cast<float>(halfRenderW), 1.0f / static_cast<float>(halfRenderH),
+            0.12f, 0.14f, 12.0f, 18.0f,
+            {drs.fullUvScaleX, drs.fullUvScaleY},
+            {drs.fullUvMaxX, drs.fullUvMaxY},
+            {drs.halfUvScaleX, drs.halfUvScaleY},
+            {drs.halfUvMaxX, drs.halfUvMaxY}
         };
         VkDescriptorSet denoiseSet = useLiveRayQuery ? reflDenoiseRtDescSet_ : reflDenoisePipe_.descSet;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reflDenoisePipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, reflDenoisePipe_.pipelineLayout, 0U, 1U, &denoiseSet, 0U, nullptr);
         vkCmdPushConstants(cmd, reflDenoisePipe_.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(rdp), &rdp);
-        vkCmdDispatch(cmd, divUp(halfW, 8U), divUp(halfH, 8U), 1U);
+        vkCmdDispatch(cmd, divUp(halfRenderW, 8U), divUp(halfRenderH, 8U), 1U);
         transitionImage(cmd, denoisedReflTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         ++drawCalls;
     }
 
-    // [Stage 6] Temporal Upscaling: Qualcomm SGSR 2.0 (2-pass) OR TAAU Fallback (aliased transient scratch)
+    // [Stage 6] Temporal Upscaling: Qualcomm SGSR 2.0 (Convert@DRS -> Upscale@Display) OR TAAU Fallback (Q84:A)
     GpuImageResource& prevHist = pingPongB ? historyA_ : historyB_;
     GpuImageResource& currHist = pingPongB ? historyB_ : historyA_;
     if (prevHist.currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -670,7 +729,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         transitionImage(cmd, sgsrYcocgTex_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sgsr2ConvertPipe_.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sgsr2ConvertPipe_.pipelineLayout, 0U, 1U, &sgsr2ConvertPipe_.descSet, 0U, nullptr);
-        vkCmdDispatch(cmd, divUp(w, 8U), divUp(h, 8U), 1U);
+        vkCmdDispatch(cmd, divUp(renderW, 8U), divUp(renderH, 8U), 1U);
         ++drawCalls;
 
         transitionImage(cmd, sgsrMdaTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -778,16 +837,16 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         transitionImage(cmd, bloomUpTex_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, true);
     }
 
-    // [Stage 8] Final Swapchain Post-Process Composite + Diegetic Horizon-Log Visor Scanner (Q78:A, Q79:A, Q80:A)
+    // [Stage 8] Final Swapchain Post-Process Composite + Diegetic Horizon-Log Visor Scanner (Q78:A, Q79:A, Q80:A, Q84:A)
     {
         ScopedDebugPassLabel lbl(cmd, debugMarkers_, "Graphics_PostAgxHdr_HorizonScanner", 0.95f, 0.35f, 0.35f);
         VkRenderPassBeginInfo postRpbi{
             VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, postRenderPass_,
-            swapchainFramebuffers_[imageIndex], {{0, 0}, swapchainExtent_}, 0U, nullptr
+            swapchainFramebuffers_[imageIndex], displayScissor, 0U, nullptr
         };
         vkCmdBeginRenderPass(cmd, &postRpbi, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdSetViewport(cmd, 0U, 1U, &viewport);
-        vkCmdSetScissor(cmd, 0U, 1U, &scissor);
+        vkCmdSetViewport(cmd, 0U, 1U, &displayViewport);
+        vkCmdSetScissor(cmd, 0U, 1U, &displayScissor);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout_, 0U, 1U, &postDescSet_, 0U, nullptr);
 
@@ -829,6 +888,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
         postP.cameraForward[1] = cleanCamFwd.y;
         postP.cameraForward[2] = cleanCamFwd.z;
         postP.cameraForward[3] = 0.0f;
+        std::memcpy(postP.drsFullUvBounds, drsFullBounds.data(), sizeof(postP.drsFullUvBounds));
+        std::memcpy(postP.drsHalfUvBounds, drsHalfBounds.data(), sizeof(postP.drsHalfUvBounds));
 
         vkCmdPushConstants(cmd, postPipelineLayout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(postP), &postP);
         vkCmdDraw(cmd, 3U, 1U, 0U, 0U);

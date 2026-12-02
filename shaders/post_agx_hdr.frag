@@ -36,6 +36,8 @@ layout(push_constant) uniform PostParams {
     vec4  scannerParams;   // x=pulseIntensity(0..1), y=pulseRadiusNorm(0..1), zw=targetScreenUv(-1 if offscreen)
     vec4  fogRangeParams;  // x=cameraNear(0.12), y=fogNear(0.25), z=fogMaxDist(180.0), w=gpuAutoExposureBlend(0..1)
     vec4  cameraForward;   // xyz=worldCameraForward, w=reserved
+    vec4  drsFullUvBounds; // xy=fullUvScale, zw=fullUvMax for uDepthTex & uGbuf1 (Q84:A)
+    vec4  drsHalfUvBounds; // xy=halfUvScale, zw=halfUvMax for uGtaoTex & uReflectionTex (Q84:A)
 } uPost;
 
 layout(location = 0) in vec2 inUv;
@@ -95,16 +97,20 @@ void main() {
     mediump vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
     mediump vec3 scene = clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0), vec3(4096.0));
 
+    // Map full-screen display UV to active Zero-Reallocation DRS sub-rects for pre-upscale targets (Q84:A)
+    highp vec2 fullSubUv = clamp(inUv * uPost.drsFullUvBounds.xy, vec2(0.0), uPost.drsFullUvBounds.zw);
+    highp vec2 halfSubUv = clamp(inUv * uPost.drsHalfUvBounds.xy, vec2(0.0), uPost.drsHalfUvBounds.zw);
+
     // Keep Reverse-Z depth read in highp FP32
-    highp float depth = textureLod(uDepthTex, inUv, 0.0).r;
+    highp float depth = textureLod(uDepthTex, fullSubUv, 0.0).r;
     if (depth > 1e-6) {
-        mediump float ao = textureLod(uGtaoTex, inUv, 0.0).r;
+        mediump float ao = textureLod(uGtaoTex, halfSubUv, 0.0).r;
         scene *= mix(1.0, clamp(ao, 0.25, 1.0), clamp(uPost.gtaoStrength, 0.0, 1.0));
 
         // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A)
-        mediump vec4 refl = clamp(textureLod(uReflectionTex, inUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+        mediump vec4 refl = clamp(textureLod(uReflectionTex, halfSubUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
         if (refl.a > 0.005 && uPost.reflectionBlend > 0.005) {
-            vec4 g1 = textureLod(uGbuf1, inUv, 0.0);
+            vec4 g1 = textureLod(uGbuf1, fullSubUv, 0.0);
             vec3 worldN = octDecode(g1.rg);
             mediump float roughness = clamp(g1.b, 0.0, 1.0);
             bool isClearCoat = (int(round(g1.a * 3.0)) == 1);

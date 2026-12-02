@@ -9,8 +9,9 @@ layout(set = 0, binding = 0) uniform GtaoParams {
     mat4 view;
     mat4 proj;
     mat4 invProj;
-    vec4 resolutionParams; // xy=halfSize, zw=invHalfSize
+    vec4 resolutionParams; // xy=halfRenderSize, zw=invHalfRenderSize
     vec4 gtaoSettings;     // x=radiusMeters, y=falloffRange, z=power, w=frameJitter
+    vec4 drsUvBounds;      // xy=fullUvScale, zw=fullUvMax (Q84:A)
 } uGtao;
 
 layout(set = 0, binding = 1) uniform sampler2D uDepthTex;
@@ -22,6 +23,10 @@ const float PI = 3.14159265359;
 float interleavedGradientNoise(vec2 pixel) {
     vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
     return fract(magic.z * fract(dot(pixel, magic.xy)));
+}
+
+vec2 toDrsFullUv(vec2 logicalUv) {
+    return clamp(logicalUv * uGtao.drsUvBounds.xy, vec2(0.0), uGtao.drsUvBounds.zw);
 }
 
 vec3 reconstructViewPos(vec2 uv, float depth) {
@@ -46,7 +51,8 @@ void main() {
     }
 
     vec2 uv = (vec2(gid) + 0.5) * uGtao.resolutionParams.zw;
-    float centerDepth = textureLod(uDepthTex, uv, 0.0).r;
+    vec2 physUv = toDrsFullUv(uv);
+    float centerDepth = textureLod(uDepthTex, physUv, 0.0).r;
     if (centerDepth <= 1e-6) {
         imageStore(uAoOut, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
         return;
@@ -54,7 +60,7 @@ void main() {
 
     vec3 viewPos = reconstructViewPos(uv, centerDepth);
     vec3 viewDir = normalize(-viewPos);
-    vec3 worldNormal = octDecode(textureLod(uNormalTex, uv, 0.0).rg);
+    vec3 worldNormal = octDecode(textureLod(uNormalTex, physUv, 0.0).rg);
     vec3 viewNormal = normalize(mat3(uGtao.view) * worldNormal);
 
     float noise = interleavedGradientNoise(vec2(gid) + vec2(uGtao.gtaoSettings.w * 7.0));
@@ -84,7 +90,7 @@ void main() {
             highp vec2 offsetUv = vec2(omega) * (frac * screenRadius) * uGtao.resolutionParams.zw;
 
             highp vec2 uv1 = clamp(uv + offsetUv, vec2(0.001), vec2(0.999));
-            highp float d1 = textureLod(uDepthTex, uv1, 0.0).r;
+            highp float d1 = textureLod(uDepthTex, toDrsFullUv(uv1), 0.0).r;
             if (d1 > 1e-6) {
                 highp vec3 hVec = reconstructViewPos(uv1, d1) - viewPos;
                 highp float hLen = length(hVec);
@@ -94,7 +100,7 @@ void main() {
             }
 
             highp vec2 uv2 = clamp(uv - offsetUv, vec2(0.001), vec2(0.999));
-            highp float d2 = textureLod(uDepthTex, uv2, 0.0).r;
+            highp float d2 = textureLod(uDepthTex, toDrsFullUv(uv2), 0.0).r;
             if (d2 > 1e-6) {
                 highp vec3 hVec = reconstructViewPos(uv2, d2) - viewPos;
                 highp float hLen = length(hVec);

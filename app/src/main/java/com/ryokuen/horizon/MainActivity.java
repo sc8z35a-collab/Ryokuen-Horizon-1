@@ -6,7 +6,9 @@ import android.app.GameManager;
 import android.app.GameState;
 import android.content.Context;
 import android.content.res.AssetManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -33,10 +35,11 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 5).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 8).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
  * - Android 16 BasicEnvelopeBuilder haptics + Android 17 PQC ML-DSA-65 Save Vault,
- *   Background Audio Hardening, large-screen arbitrary resizability & TRIGGER_TYPE_ANOMALY hooks.
+ *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
+ *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
  * - Android Game State API (GameManager.setGameState) synchronized with 3x3 arena streaming state.
  * - Act 5 three-branch verdict HUD panel + tamper-recovery status banner.
  */
@@ -77,8 +80,10 @@ public final class MainActivity extends Activity
     private boolean audioActive = false;
     private boolean verdictPanelVisible = false;
 
+    private FrameLayout rootLayout;
     private SurfaceView surfaceView;
     private TextView hudTelemetryView;
+    private LinearLayout actionsPanel;
     private LinearLayout verdictPanel;
     private KeystoreSaveVault saveVault;
     private HapticsEngine hapticsEngine;
@@ -208,13 +213,13 @@ public final class MainActivity extends Activity
     }
 
     private void buildAdaptiveLayout() {
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.BLACK);
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(Color.BLACK);
 
         surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener(this::handleTouch);
-        root.addView(surfaceView, new FrameLayout.LayoutParams(
+        rootLayout.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -223,39 +228,39 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 5 Arena+HLOD+LocalRead Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 8 DRS+DynCSM+Spot+AudioRec Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
         hudLp.setMargins(24, 24, 24, 24);
-        root.addView(hudTelemetryView, hudLp);
+        rootLayout.addView(hudTelemetryView, hudLp);
 
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.addView(createHudButton("SCAN", v -> {
+        actionsPanel = new LinearLayout(this);
+        actionsPanel.setOrientation(LinearLayout.HORIZONTAL);
+        actionsPanel.addView(createHudButton("SCAN", v -> {
             if (engineHandle != 0L) {
                 nativeTriggerScanPulse(engineHandle);
             }
             hapticsEngine.playUiClick();
         }));
-        actions.addView(createHudButton("WEATHER", v -> {
+        actionsPanel.addView(createHudButton("WEATHER", v -> {
             weatherCyclePulse = true;
             hapticsEngine.playUiClick();
         }));
-        actions.addView(createHudButton("DRIVE", v -> {
+        actionsPanel.addView(createHudButton("DRIVE", v -> {
             vehicleTogglePulse = true;
             hapticsEngine.playGearShiftPulse();
         }));
-        actions.addView(createHudButton("DRIFT/CR", v -> {
+        actionsPanel.addView(createHudButton("DRIFT/CR", v -> {
             crouchActive = !crouchActive;
             hapticsEngine.playUiClick();
         }));
-        actions.addView(createHudButton("SPRINT", v -> {
+        actionsPanel.addView(createHudButton("SPRINT", v -> {
             sprintActive = !sprintActive;
             hapticsEngine.playUiClick();
         }));
-        actions.addView(createHudButton("TIME+", v -> {
+        actionsPanel.addView(createHudButton("TIME+", v -> {
             fastTimeHeld = !fastTimeHeld;
             hapticsEngine.playUiClick();
         }));
@@ -265,7 +270,7 @@ public final class MainActivity extends Activity
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
         actLp.setMargins(24, 24, 24, 24);
-        root.addView(actions, actLp);
+        rootLayout.addView(actionsPanel, actLp);
 
         // Act 5 Three-Branch Verdict Modal Bar (hidden until all 6 Civic Grid nodes are decrypted, Q68:A)
         verdictPanel = new LinearLayout(this);
@@ -282,9 +287,45 @@ public final class MainActivity extends Activity
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         verdictLp.setMargins(24, 24, 24, 36);
-        root.addView(verdictPanel, verdictLp);
+        rootLayout.addView(verdictPanel, verdictLp);
 
-        setContentView(root);
+        // Android 15-17 Edge-to-Edge dynamic safe-insets: displayCutout | captionBar | systemGestures (Q87:A)
+        rootLayout.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+            Insets safe = windowInsets.getInsets(
+                    WindowInsets.Type.displayCutout()
+                            | WindowInsets.Type.captionBar()
+                            | WindowInsets.Type.systemGestures());
+            int basePad = Math.max(16, Math.round(12f * getResources().getDisplayMetrics().density));
+            applyHudSafeMargins(hudTelemetryView, safe.left + basePad, safe.top + basePad, basePad, basePad);
+            applyHudSafeMargins(actionsPanel, basePad, safe.top + basePad, safe.right + basePad, basePad);
+            applyHudSafeMargins(verdictPanel,
+                    safe.left + basePad, basePad, safe.right + basePad, safe.bottom + basePad);
+            return windowInsets;
+        });
+
+        setContentView(rootLayout);
+        rootLayout.requestApplyInsets();
+    }
+
+    private void applyHudSafeMargins(View target, int left, int top, int right, int bottom) {
+        if (target == null) {
+            return;
+        }
+        if (target.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
+            if (lp.leftMargin != left || lp.topMargin != top || lp.rightMargin != right || lp.bottomMargin != bottom) {
+                lp.setMargins(left, top, right, bottom);
+                target.setLayoutParams(lp);
+            }
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        configureEdgeToEdgeImmersive();
+        if (rootLayout != null) {
+            rootLayout.requestApplyInsets();
+        }
     }
 
     private Button createHudButton(String label, View.OnClickListener listener) {

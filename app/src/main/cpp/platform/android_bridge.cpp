@@ -407,6 +407,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     engine->crowdAi.step(dt, engine->frameCounter, camPos, engine->smoothedRainWetness);
     engine->dynamicScene.buildFrameData(engine->vehicle, engine->crowdAi, static_cast<float>(elapsedSec));
 
+    // Off-callback AAudio hot-plug disconnect recovery (Android NDK deadlock-safe, Q87:A)
+    engine->spatialAudio.pollRecovery(dt);
+
     ryokuen::audio::SpatialAudioParams audioParams{};
     audioParams.listenerPos = camPos;
     audioParams.listenerForward = camFwd;
@@ -535,13 +538,15 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                          ? engine->vehicle.cockpitEyePosition()
                          : engine->player.eyePosition();
     const std::string objective = engine->missionDirector.objectiveSummary(pos);
-    char buf[960]{};
+    char buf[1024]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s | %s %.0fkm/h G%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) | %s",
+                  "%s | %s | %s %.0fkm/h G%u | DRS=%ux%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) AudRec=%u | %s",
                   base.c_str(),
                   ryokuen::world::WorldStreamer::districtName(engine->worldStreamer.currentDistrict()),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
                   cockpit.speedKmh, cockpit.gear,
+                  engine->renderer.lastDrsRenderWidth(),
+                  engine->renderer.lastDrsRenderHeight(),
                   engine->renderer.geometryArenaResidentSlots(),
                   engine->renderer.geometryArenaHlodCount(),
                   engine->renderer.isDrawIndirectCountActive() ? 1 : 0,
@@ -552,6 +557,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                   engine->renderer.isQcomTileMemoryHeapSupported() ? 1 : 0,
                   engine->renderer.isRayQueryLive() ? 1 : 0,
                   engine->renderer.builtArenaBlasCount(),
+                  engine->spatialAudio.reconnectRecoveryCount(),
                   objective.c_str());
     return env->NewStringUTF(buf);
 }

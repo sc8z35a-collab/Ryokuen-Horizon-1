@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 8,
+  "version": 9,
   "metadata": {
-    "timestamp": "2026-12-01T22:55:00Z",
+    "timestamp": "2026-12-01T23:45:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.7.0-phase7",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with full 2.25 km^2 5-district traversal & global 4-CSM depth invariance, district-following crowd/traffic AI, vehicle-to-foot handoff, 4-CSM shadowed 3D Froxel volumetric god-rays with exact inverse-exponential depth sync, closed-loop 256-bin GPU auto-exposure eye adaptation, 3x3 Joint-Bilateral reflection denoiser with energy-conserving Fresnel compositing, modularized Vulkan device/pipeline/frame units with VK_QCOM_tile_memory_heap probing, Android 17 App Bubbles resize-guard hardening, NaN/Inf & world-bounds fail-closed Save Vault v3 (ML-DSA-65), APK Signature Scheme v3.2 PQC dual-signer readiness, and APA custom Perfetto real-device benchmark harness."
+      "version": "0.8.0-phase8",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Zero-Reallocation Dynamic Resolution Scaling (DRS 1.0..0.65) coupled to SGSR 2.0/TAAU with non-bleeding sub-rect UV clamping, Cascade 0-1 dynamic vehicle & live 16-bone GPU-skinned pedestrian CSM shadow casters, 48B directional vehicle headlight/taillight spot cones across deferred PBR + 3D Froxel volumetric fog + Ray Query surfel shading, Android NDK deadlock-safe AAudio hot-plug disconnect recovery, Android 17 dynamic WindowInsets (displayCutout | captionBar | systemGestures) + density/fontScale config continuity, full 2.25 km^2 traversal, closed-loop GPU auto-exposure, 3x3 Joint-Bilateral reflection denoiser, and ML-DSA-65 Save Vault v3."
     }
   },
   "components": [
@@ -28,12 +28,12 @@
     {
       "type": "library",
       "name": "SnapdragonGameStudios/snapdragon-gsr",
-      "version": "2.0.0-commit-d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e",
+      "version": "2.0.0-commit-d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e-drs-subrect",
       "scope": "required",
-      "description": "Qualcomm Snapdragon Game Super Resolution 2.0 (BSD-3-Clause) temporal upscaling compute shaders ported to Vulkan 1.3 GLSL 460.",
+      "description": "Qualcomm Snapdragon Game Super Resolution 2.0 (BSD-3-Clause) temporal upscaling compute shaders ported to Vulkan 1.3 GLSL 460 with Phase 8 integer-clamped Zero-Reallocation DRS sub-rect reads (shaders/sgsr2_upscale.comp).",
       "licenses": [{ "license": { "id": "BSD-3-Clause" } }],
       "hashes": [
-        { "alg": "SHA-256", "content": "168b415d231cd9a6a1542c0c9894ac4efb621ec19505f95c7f71751def7e6253" }
+        { "alg": "SHA-256", "content": "6093a9f3f170cad23f22a6b23603b1b01e6686b2cb9378fd48aa6ef655c16cad" }
       ],
       "externalReferences": [{ "type": "vcs", "url": "https://github.com/SnapdragonGameStudios/snapdragon-gsr" }]
     },

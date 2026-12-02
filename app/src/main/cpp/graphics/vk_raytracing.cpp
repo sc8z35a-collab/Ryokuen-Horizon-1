@@ -13,6 +13,8 @@ struct RayReflectionParamsGpu {
     float sunDirWetness[4];
     float sunColorAndLightCount[4]; // rgb=sunColor, w=uintBitsToFloat(activeLightCount)
     uint32_t resAndFlags[4];
+    float drsFullUvBounds[4];       // xy=fullUvScale, zw=fullUvMax (Q84:A)
+    float drsHalfUvBounds[4];       // xy=halfUvScale, zw=halfUvMax (Q84:A)
 };
 
 uint32_t divUpRt(uint32_t v, uint32_t g) noexcept {
@@ -603,6 +605,8 @@ void VulkanRayQueryContext::recordBuildTlasAndDispatch(
     uint32_t activeLightCount,
     uint32_t halfWidth,
     uint32_t halfHeight,
+    const std::array<float, 4>& drsFullUvBounds,
+    const std::array<float, 4>& drsHalfUvBounds,
     uint32_t frameIndex,
     bool enableRayQuery,
     const world::DynamicEntitySceneSync& dynamicScene,
@@ -766,6 +770,8 @@ void VulkanRayQueryContext::recordBuildTlasAndDispatch(
     ubo.resAndFlags[1] = halfHeight;
     ubo.resAndFlags[2] = enableRayQuery ? 1U : 0U;
     ubo.resAndFlags[3] = frameIndex;
+    std::memcpy(ubo.drsFullUvBounds, drsFullUvBounds.data(), sizeof(ubo.drsFullUvBounds));
+    std::memcpy(ubo.drsHalfUvBounds, drsHalfUvBounds.data(), sizeof(ubo.drsHalfUvBounds));
     std::memcpy(rtParamsUbo_.mapped, &ubo, sizeof(ubo));
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);

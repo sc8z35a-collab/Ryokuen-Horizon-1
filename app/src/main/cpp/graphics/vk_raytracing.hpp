@@ -80,6 +80,8 @@ public:
                                     uint32_t activeLightCount,
                                     uint32_t halfWidth,
                                     uint32_t halfHeight,
+                                    const std::array<float, 4>& drsFullUvBounds,
+                                    const std::array<float, 4>& drsHalfUvBounds,
                                     uint32_t frameIndex,
                                     bool enableRayQuery,
                                     const world::DynamicEntitySceneSync& dynamicScene,

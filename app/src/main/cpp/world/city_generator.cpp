@@ -123,13 +123,20 @@ void pushBox(CityMeshData& out,
 }
 
 void pushLight(CityMeshData& out, const math::Vec3& pos, float radius,
-               float r, float g, float b, float intensity) {
+               float r, float g, float b, float intensity,
+               const math::Vec3& spotDir = {0.0f, -1.0f, 0.0f},
+               float cosOuterHalfAngle = -2.0f) {
     if (out.lights.size() >= 32U) {
         return;
     }
     CityLightGpu l{};
     l.posRadius[0] = pos.x; l.posRadius[1] = pos.y; l.posRadius[2] = pos.z; l.posRadius[3] = radius;
     l.colorIntensity[0] = r; l.colorIntensity[1] = g; l.colorIntensity[2] = b; l.colorIntensity[3] = intensity;
+    const math::Vec3 nDir = math::normalize(spotDir);
+    l.spotDirCosAngle[0] = nDir.x;
+    l.spotDirCosAngle[1] = nDir.y;
+    l.spotDirCosAngle[2] = nDir.z;
+    l.spotDirCosAngle[3] = cosOuterHalfAngle;
     out.lights.push_back(l);
 }
 
@@ -159,8 +166,10 @@ void pushParkedSportsCar(CityMeshData& out, const math::Vec3& pos, float paintR,
         out.colliders.back().isVehicleTrigger = true;
     }
 
-    pushLight(out, {pos.x, pos.y + 0.9f, pos.z - 3.6f}, 18.0f, 1.0f, 0.92f, 0.78f, 16.0f);
-    pushLight(out, {pos.x, pos.y + 0.9f, pos.z + 2.9f}, 10.0f, 1.0f, 0.10f, 0.06f, 8.0f);
+    pushLight(out, {pos.x, pos.y + 0.9f, pos.z - 2.4f}, 18.0f, 1.0f, 0.92f, 0.78f, 16.0f,
+              {0.0f, -0.12f, -1.0f}, 0.8988f); // ~26 deg forward headlight cone
+    pushLight(out, {pos.x, pos.y + 0.9f, pos.z + 2.4f}, 10.0f, 1.0f, 0.10f, 0.06f, 8.0f,
+              {0.0f, -0.08f, 1.0f}, 0.5736f);  // ~55 deg rear taillight cone
 }
 
 } // namespace

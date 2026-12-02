@@ -33,10 +33,90 @@ struct AudioReactiveSnapshot {
     float engineHarmonicEnergy{0.0f};
 };
 
+// Pure bounded exponential-backoff reconnect controller for AAudio device hot-plug recovery (Q87:A).
+// Disconnect notifications arrive on the AAudio error callback thread; actual stream stop/close/reopen
+// MUST execute strictly off the callback thread (e.g., native engine tick) to avoid NDK deadlock.
+class AudioReconnectController {
+public:
+    static constexpr uint32_t kMaxReconnectAttempts = 8U;
+    static constexpr float kInitialCooldownSeconds = 0.25f;
+    static constexpr float kMaxCooldownSeconds = 2.0f;
+
+    void notifyDisconnect() noexcept {
+        disconnectPending_ = true;
+        ++disconnectCount_;
+        if (cooldownRemaining_ <= 0.0f && attemptsRemaining_ > 0U) {
+            cooldownRemaining_ = kInitialCooldownSeconds;
+        }
+    }
+
+    void resetOnHealthy() noexcept {
+        disconnectPending_ = false;
+        attemptsRemaining_ = kMaxReconnectAttempts;
+        attemptIndex_ = 0U;
+        cooldownRemaining_ = 0.0f;
+        exhausted_ = false;
+    }
+
+    void clearPendingOnExplicitStop() noexcept {
+        disconnectPending_ = false;
+        cooldownRemaining_ = 0.0f;
+    }
+
+    // Advances recovery timer by dtSeconds. Returns true iff the caller should attempt stream reopen now.
+    [[nodiscard]] bool shouldAttemptReconnect(float dtSeconds) noexcept {
+        if (!disconnectPending_ || exhausted_ || attemptsRemaining_ == 0U) {
+            return false;
+        }
+        const float dt = (dtSeconds > 0.0f && dtSeconds < 1.0f) ? dtSeconds : 0.016f;
+        cooldownRemaining_ -= dt;
+        if (cooldownRemaining_ > 0.0f) {
+            return false;
+        }
+        return true;
+    }
+
+    void recordReconnectResult(bool succeeded) noexcept {
+        if (succeeded) {
+            ++successfulRecoveries_;
+            resetOnHealthy();
+            return;
+        }
+        ++attemptIndex_;
+        if (attemptsRemaining_ > 0U) {
+            --attemptsRemaining_;
+        }
+        if (attemptsRemaining_ == 0U) {
+            exhausted_ = true;
+            disconnectPending_ = false;
+            cooldownRemaining_ = 0.0f;
+        } else {
+            const float shift = static_cast<float>(1U << (attemptIndex_ > 3U ? 3U : attemptIndex_));
+            const float nextCooldown = kInitialCooldownSeconds * shift;
+            cooldownRemaining_ = (nextCooldown < kMaxCooldownSeconds) ? nextCooldown : kMaxCooldownSeconds;
+        }
+    }
+
+    [[nodiscard]] bool isDisconnectPending() const noexcept { return disconnectPending_; }
+    [[nodiscard]] bool isExhausted() const noexcept { return exhausted_; }
+    [[nodiscard]] uint32_t disconnectCount() const noexcept { return disconnectCount_; }
+    [[nodiscard]] uint32_t successfulRecoveries() const noexcept { return successfulRecoveries_; }
+    [[nodiscard]] uint32_t attemptsRemaining() const noexcept { return attemptsRemaining_; }
+
+private:
+    bool disconnectPending_{false};
+    bool exhausted_{false};
+    uint32_t attemptsRemaining_{kMaxReconnectAttempts};
+    uint32_t attemptIndex_{0U};
+    uint32_t disconnectCount_{0U};
+    uint32_t successfulRecoveries_{0U};
+    float cooldownRemaining_{0.0f};
+};
+
 // Lock-free procedural 3D spatial audio mixer (stereo ILD panning, inverse-square attenuation,
 // Doppler pitch shift, procedural rain/engine harmonics, and acoustic zone delay-line reverb).
-// Uses Android NDK AAudio low-latency callback on Android (minSdk 35+) and pauses immediately
-// on background lifecycle events to satisfy Android 17 Background audio hardening.
+// Uses Android NDK AAudio low-latency callback + error callback hot-plug recovery on Android (minSdk 35+)
+// and pauses immediately on background lifecycle events to satisfy Android 17 Background audio hardening.
 class SpatialAudioEngine {
 public:
     static constexpr uint32_t kSampleRate = 48000U;
@@ -52,12 +132,20 @@ public:
     bool start();
     void stop();
 
+    // Thread-safe flag invoked ONLY by AAudio error callback (never closes stream on callback thread, Q87:A)
+    void notifyStreamDisconnected() noexcept;
+
+    // Polled from native engine tick thread (off audio callback thread) to safely close & reopen disconnected streams
+    bool pollRecovery(float dtSeconds);
+
     void updateListenerParams(const SpatialAudioParams& params) noexcept;
 
     // Lock-free real-time audio callback renderer (interleaved stereo float32)
     void renderStereoFrames(std::span<float> interleavedOut) noexcept;
 
     [[nodiscard]] bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
+    [[nodiscard]] uint32_t reconnectRecoveryCount() const noexcept { return reconnectController_.successfulRecoveries(); }
+    [[nodiscard]] uint32_t disconnectEventCount() const noexcept { return reconnectController_.disconnectCount(); }
 
     // Lock-free readout of smoothed acoustic transients for GPU FrameUniforms::audioReactiveParams
     [[nodiscard]] AudioReactiveSnapshot latestReactiveSnapshot() const noexcept {
@@ -79,9 +167,12 @@ private:
     std::array<SpatialAudioParams, 2> paramBuffers_{};
     std::atomic<uint32_t> activeParamIndex_{0U};
     std::atomic<bool> running_{false};
+    std::atomic<bool> streamActiveDesired_{false};
+    std::atomic<bool> disconnectFlag_{false};
     std::atomic<float> rainImpactEnergy_{0.0f};
     std::atomic<float> lowFreqRumbleEnergy_{0.0f};
     std::atomic<float> engineHarmonicEnergy_{0.0f};
+    AudioReconnectController reconnectController_{};
 
     // Audio-thread private DSP state (never touched by game thread while running)
     uint32_t noiseState_{0x9E3779B9U};

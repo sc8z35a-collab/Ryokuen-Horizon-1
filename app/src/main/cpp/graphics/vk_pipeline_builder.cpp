@@ -275,7 +275,82 @@ bool VulkanTbdrRenderer::createCsmResources(core::MemoryBudgetManager& budget) {
     return ok;
 }
 
+bool VulkanTbdrRenderer::createDynamicCsmPipeline() {
+    if (csmRenderPass_ == VK_NULL_HANDLE || frameDescSetLayout_ == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(ShadowDynamicPushGpu)};
+    VkPipelineLayoutCreateInfo plci{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0U,
+        1U, &frameDescSetLayout_, 1U, &pcr
+    };
+    if (vkCreatePipelineLayout(device_, &plci, nullptr, &csmDynamicPipelineLayout_) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkShaderModule dynShadowVert = VK_NULL_HANDLE;
+    if (!loadSpirvShaderModule("shaders/shadow_csm_dynamic.vert.spv", dynShadowVert)) {
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo st{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U,
+        VK_SHADER_STAGE_VERTEX_BIT, dynShadowVert, "main", nullptr
+    };
+    VkVertexInputBindingDescription vBind{0U, sizeof(world::CityVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vAttr{0U, 0U, VK_FORMAT_R32G32B32_SFLOAT, offsetof(world::CityVertex, pos)};
+    VkPipelineVertexInputStateCreateInfo vi{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0U, 1U, &vBind, 1U, &vAttr
+    };
+    VkPipelineInputAssemblyStateCreateInfo ia{
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0U,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE
+    };
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kCsmResolution), static_cast<float>(kCsmResolution), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kCsmResolution, kCsmResolution}};
+    VkPipelineViewportStateCreateInfo vpState{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0U, 1U, &vp, 1U, &sc
+    };
+
+    VkPipelineRasterizationStateCreateInfo rast{};
+    rast.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rast.polygonMode = VK_POLYGON_MODE_FILL;
+    rast.cullMode = VK_CULL_MODE_BACK_BIT;
+    rast.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rast.depthBiasEnable = VK_TRUE;
+    rast.depthBiasConstantFactor = 1.6f;
+    rast.depthBiasSlopeFactor = 1.8f;
+    rast.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0U,
+        VK_SAMPLE_COUNT_1_BIT, VK_FALSE, 1.0f, nullptr, VK_FALSE, VK_FALSE
+    };
+    VkPipelineDepthStencilStateCreateInfo ds{
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0U,
+        VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_FALSE, VK_FALSE, {}, {}, 0.0f, 1.0f
+    };
+    VkPipelineColorBlendStateCreateInfo cb{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0U,
+        VK_FALSE, VK_LOGIC_OP_COPY, 0U, nullptr, {0, 0, 0, 0}
+    };
+
+    VkGraphicsPipelineCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pci.stageCount = 1U; pci.pStages = &st; pci.pVertexInputState = &vi; pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vpState; pci.pRasterizationState = &rast; pci.pMultisampleState = &ms;
+    pci.pDepthStencilState = &ds; pci.pColorBlendState = &cb;
+    pci.layout = csmDynamicPipelineLayout_; pci.renderPass = csmRenderPass_;
+
+    const bool ok = (vkCreateGraphicsPipelines(device_, pipelineCache_, 1U, &pci, nullptr, &csmDynamicPipeline_) == VK_SUCCESS);
+    vkDestroyShaderModule(device_, dynShadowVert, nullptr);
+    return ok;
+}
+
 void VulkanTbdrRenderer::destroyCsmResources() {
+    if (csmDynamicPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, csmDynamicPipeline_, nullptr); csmDynamicPipeline_ = VK_NULL_HANDLE; }
+    if (csmDynamicPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, csmDynamicPipelineLayout_, nullptr); csmDynamicPipelineLayout_ = VK_NULL_HANDLE; }
     if (csmPipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, csmPipeline_, nullptr); csmPipeline_ = VK_NULL_HANDLE; }
     if (csmPipelineLayout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, csmPipelineLayout_, nullptr); csmPipelineLayout_ = VK_NULL_HANDLE; }
     for (uint32_t i = 0; i < kCsmCascadeCount; ++i) {

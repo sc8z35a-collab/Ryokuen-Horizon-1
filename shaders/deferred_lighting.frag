@@ -5,8 +5,9 @@ const int MAX_CITY_LIGHTS = 32;
 const int NUM_CSM_CASCADES = 4;
 
 struct CityLight {
-    vec4 posRadius;      // xyz=worldPos, w=radius
-    vec4 colorIntensity; // rgb=linearColor, w=luminousIntensity
+    vec4 posRadius;       // xyz=worldPos, w=radius
+    vec4 colorIntensity;  // rgb=linearColor, w=luminousIntensity
+    vec4 spotDirCosAngle; // xyz=normalized light emission dir, w=cos(outerHalfAngle) or <=-1.0 for isotropic (Q86:A)
 };
 
 layout(set = 0, binding = 0) uniform FrameUniforms {
@@ -298,7 +299,7 @@ void main() {
         linearRadiance += evaluateBRDF(N, V, directLightDir, albedo, metallic, roughness, shadingModel)
                           * sunColor * effectiveSunPower * shadowFactor;
 
-        // 2. Dynamic Urban Lights + Wet Asphalt Anisotropic Specular Reflection Streaks
+        // 2. Dynamic Urban Lights + Directional Vehicle Headlight/Taillight Spot Cones (Q86:A)
         uint count = min(uFrame.activeLightCount, uint(MAX_CITY_LIGHTS));
         vec3 neonBounceGI = vec3(0.0);
         for (uint i = 0u; i < count; ++i) {
@@ -309,12 +310,22 @@ void main() {
             if (d2 < radius * radius) {
                 float d = sqrt(d2);
                 vec3 L = lVec / max(d, 1e-4);
-                float falloff = clamp(1.0 - pow(d / radius, 4.0), 0.0, 1.0);
-                float atten = (falloff * falloff) / (d2 + 1.0);
-                vec3 lightRad = uLights.lights[i].colorIntensity.rgb * uLights.lights[i].colorIntensity.w * atten;
-                linearRadiance += evaluateBRDF(N, V, L, albedo, metallic, roughness, shadingModel) * lightRad;
-                // Indirect urban neon color bleed (cascaded probe approximation)
-                neonBounceGI += lightRad * 0.14;
+                float spotFactor = 1.0;
+                vec4 spotParam = uLights.lights[i].spotDirCosAngle;
+                if (spotParam.w > -0.99) {
+                    float cosOuter = clamp(spotParam.w, -0.95, 0.995);
+                    float cosInner = min(cosOuter + (1.0 - cosOuter) * 0.35, 0.999);
+                    float cosTheta = dot(-L, normalize(spotParam.xyz));
+                    spotFactor = smoothstep(cosOuter, cosInner, cosTheta);
+                }
+                if (spotFactor > 0.001) {
+                    float falloff = clamp(1.0 - pow(d / radius, 4.0), 0.0, 1.0);
+                    float atten = ((falloff * falloff) / (d2 + 1.0)) * spotFactor;
+                    vec3 lightRad = uLights.lights[i].colorIntensity.rgb * uLights.lights[i].colorIntensity.w * atten;
+                    linearRadiance += evaluateBRDF(N, V, L, albedo, metallic, roughness, shadingModel) * lightRad;
+                    // Indirect urban neon color bleed (cascaded probe approximation)
+                    neonBounceGI += lightRad * 0.14;
+                }
             }
         }
 

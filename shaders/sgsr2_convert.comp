@@ -43,16 +43,20 @@ void main() {
 
     float Exposure_co_rcp = params.preExposure;
     vec2 ViewportSizeInverse = params.ViewportSizeInverse;
-    vec2 gatherCoord = vec2(InputPos) * ViewportSizeInverse;
-    vec2 ViewportUV = gatherCoord + vec2(0.5) * ViewportSizeInverse;
+    vec2 ViewportUV = (vec2(InputPos) + vec2(0.5)) * ViewportSizeInverse;
+
+    // InputDepth is allocated at full displaySize with active DRS sub-rect [0..renderSize-1] (Q84:A)
+    vec2 allocInv = params.displaySizeRcp;
+    vec2 maxGatherUv = max((vec2(params.renderSize) - vec2(1.0)) * allocInv, vec2(0.0));
+    vec2 gatherCoord = min(vec2(InputPos) * allocInv, maxGatherUv);
 
     vec4 topleft = textureGather(InputDepth, gatherCoord, 0);
-    vec2 v10 = vec2(ViewportSizeInverse.x * 2.0, 0.0);
-    vec4 topRight = textureGather(InputDepth, gatherCoord + v10, 0);
-    vec2 v12 = vec2(0.0, ViewportSizeInverse.y * 2.0);
-    vec4 bottomLeft = textureGather(InputDepth, gatherCoord + v12, 0);
-    vec2 v14 = vec2(ViewportSizeInverse.x * 2.0, ViewportSizeInverse.y * 2.0);
-    vec4 bottomRight = textureGather(InputDepth, gatherCoord + v14, 0);
+    vec2 v10 = vec2(allocInv.x * 2.0, 0.0);
+    vec4 topRight = textureGather(InputDepth, min(gatherCoord + v10, maxGatherUv), 0);
+    vec2 v12 = vec2(0.0, allocInv.y * 2.0);
+    vec4 bottomLeft = textureGather(InputDepth, min(gatherCoord + v12, maxGatherUv), 0);
+    vec2 v14 = vec2(allocInv.x * 2.0, allocInv.y * 2.0);
+    vec4 bottomRight = textureGather(InputDepth, min(gatherCoord + v14, maxGatherUv), 0);
 
     float maxC = min(min(min(topleft.y, topRight.x), bottomLeft.z), bottomRight.w);
     float topleft4 = min(min(min(topleft.y, topleft.x), topleft.z), topleft.w);
