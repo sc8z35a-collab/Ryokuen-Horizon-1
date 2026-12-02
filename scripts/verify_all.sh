@@ -432,7 +432,7 @@ fi
 echo "============================================================"
 echo " [5/5] 16 KB ELF Page-Size & GNU_RELRO Verification Gate"
 echo "============================================================"
-READELF_BIN="/opt/android-sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+READELF_BIN="${ANDROID_HOME:-/opt/android-sdk}/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 if [ ! -x "${READELF_BIN}" ]; then
     READELF_BIN="readelf"
 fi
@@ -440,9 +440,9 @@ fi
 for SO_PATH in "${ROOT_DIR}/build/direct-apk/cmake-arm64/libryokuen_engine.so" \
                "${ROOT_DIR}/build/direct-apk/libryokuen_engine.stripped.so"; do
     echo "Inspecting: ${SO_PATH}"
-    "${READELF_BIN}" -l "${SO_PATH}" | grep -E "LOAD|GNU_RELRO|GNU_STACK"
+    "${READELF_BIN}" -lW "${SO_PATH}" | grep -E "LOAD|GNU_RELRO|GNU_STACK"
 
-    BAD_LOADS="$("${READELF_BIN}" -l "${SO_PATH}" | awk '/LOAD/ { align=$NF; if (align != "0x4000" && align != "0x10000") print $0 }')"
+    BAD_LOADS="$("${READELF_BIN}" -lW "${SO_PATH}" | awk '/LOAD/ { align=$NF; if (align != "0x4000" && align != "0x10000") print $0 }')"
     if [ -n "${BAD_LOADS}" ]; then
         echo "ERROR: Found PT_LOAD segment not aligned to 16 KB (0x4000):" >&2
         echo "${BAD_LOADS}" >&2
@@ -451,7 +451,7 @@ for SO_PATH in "${ROOT_DIR}/build/direct-apk/cmake-arm64/libryokuen_engine.so" \
 
     python3 - "${READELF_BIN}" "${SO_PATH}" <<'PY'
 import re, subprocess, sys
-out = subprocess.check_output([sys.argv[1], "-l", sys.argv[2]], text=True)
+out = subprocess.check_output([sys.argv[1], "-lW", sys.argv[2]], text=True)
 loads = []
 for m in re.finditer(r"LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+([RWE ]+?)\s+(0x[0-9a-f]+)", out):
     v, ms, flg, align = int(m.group(1), 16), int(m.group(2), 16), m.group(3).strip(), int(m.group(4), 16)
