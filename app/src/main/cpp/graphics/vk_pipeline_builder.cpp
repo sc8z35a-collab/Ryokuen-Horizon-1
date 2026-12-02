@@ -54,8 +54,8 @@ bool VulkanTbdrRenderer::createStaticCityBuffers(const world::CityMeshData& city
     const VkDeviceSize pedIbSize = static_cast<VkDeviceSize>(std::max<size_t>(dynamicRigs.pedestrianIndices.size(), 1U)) * sizeof(uint32_t);
     const VkDeviceSize lbSize = sizeof(LightUniformBufferGpu) * kFramesInFlight;
 
-    if (!budget.tryAllocate(core::MemoryCategory::Geometry,
-                            vbSize + ibSize + vehVbSize + vehIbSize + pedSrcSize + pedOutSize + pedIbSize + lbSize)) {
+    if (!budgetTracker_.tryAllocate(budget, core::MemoryCategory::Geometry,
+                                    vbSize + ibSize + vehVbSize + vehIbSize + pedSrcSize + pedOutSize + pedIbSize + lbSize)) {
         return false;
     }
 
@@ -168,7 +168,7 @@ bool VulkanTbdrRenderer::createBundledAssetGpuResources(core::MemoryBudgetManage
 
     const VkDeviceSize bVbSize = static_cast<VkDeviceSize>(placedBeacon.size()) * sizeof(world::CityVertex);
     const VkDeviceSize bIbSize = static_cast<VkDeviceSize>(bundledBeaconMesh_.indices.size()) * sizeof(uint32_t);
-    if (!budget.tryAllocate(core::MemoryCategory::Geometry, bVbSize + bIbSize)) {
+    if (!budgetTracker_.tryAllocate(budget, core::MemoryCategory::Geometry, bVbSize + bIbSize)) {
         return false;
     }
     const VkMemoryPropertyFlags hostFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -248,7 +248,7 @@ bool VulkanTbdrRenderer::createBundledAssetGpuResources(core::MemoryBudgetManage
     }
 
     if (stagingBytes.empty() || copyRegions.empty() ||
-        !budget.tryAllocate(core::MemoryCategory::Textures, static_cast<uint64_t>(stagingBytes.size()))) {
+        !budgetTracker_.tryAllocate(budget, core::MemoryCategory::Textures, static_cast<uint64_t>(stagingBytes.size()))) {
         return false;
     }
 
@@ -324,7 +324,7 @@ void VulkanTbdrRenderer::destroyBundledAssetGpuResources() {
 
 bool VulkanTbdrRenderer::createCsmResources(core::MemoryBudgetManager& budget) {
     const uint64_t approxCsmBytes = static_cast<uint64_t>(kCsmResolution) * kCsmResolution * kCsmCascadeCount * 4ULL;
-    if (!budget.tryAllocate(core::MemoryCategory::RenderTargets, approxCsmBytes)) return false;
+    if (!budgetTracker_.tryAllocate(budget, core::MemoryCategory::RenderTargets, approxCsmBytes)) return false;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;

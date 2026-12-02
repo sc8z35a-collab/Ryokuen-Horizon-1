@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 16,
+  "version": 17,
   "metadata": {
-    "timestamp": "2026-12-02T06:52:00Z",
+    "timestamp": "2026-12-02T07:22:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.15.0-phase15",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Khronos Per-Swapchain-Image Present Semaphores, Zero-Poison SGSR 2.0/TAAU Unified Temporal Reset Guard & Double-Buffered RT Arena BLAS Scratch, Self-Verifying RYKPSO1 PSO Cache Envelope (VkPipelineCacheHeaderVersionOne UUID + Manifest-Coupled FIPS 180-4 SHA-256), Android 17 Two-Tier onTrimMemory(20/40), Bounded Exponential-Backoff DeviceLostRecoveryController, C++ JNI Trust-Boundary Input Sanitizer, Formal CMake Validation/APA Toggles, Zero-Allocation Top-32 Dynamic Urban Light Culler, Un-Tinted Lamps & 2.4x Brake-Light Flare + Pedestrian Panic-Dodge Animation, Single-Thread FIFO AsyncSaveDispatcher, Android 17 QPR2 ApplicationExitInfo Diagnosis, Official Gamepad Triggers/D-Pad & Desktop Keyboard Input, Save Schema v4 + Monotonic RGEN v1 Lock, and Android 17 PQC ML-DSA-65 Save Vault v3."
+      "version": "0.16.0-phase16",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Idempotent GpuBudgetTracker Zero-Leak Lifecycle & Partial-Init Rollback, Zero-Extra-VRAM kFramesInFlight=2 Retirement Quarantine for GeometryArena & ArenaBLAS, Overflow-Safe Fail-Closed glTF 2.0/GLB Strict Loader (UNSIGNED_BYTE/16/32, byteStride==0, Finite Vertices) & RYKC Collider Geometry Invariants, Android 16 Zero-Terminated Active-Braking HapticsEngine + HapticsRateLimiter Binder IPC Throttling, Pre-Clamp NaN/Inf Firewall in post_agx_hdr.frag, Khronos Per-Swapchain-Image Present Semaphores, Zero-Poison SGSR 2.0/TAAU Reset Guard, Self-Verifying RYKPSO1 PSO Cache Envelope, Android 17 Two-Tier onTrimMemory(20/40), Bounded DeviceLostRecoveryController, C++ JNI Trust-Boundary Input Sanitizer, Formal CMake Validation/APA Toggles, Save Schema v4 + Monotonic RGEN v1 Lock, and Android 17 PQC ML-DSA-65 Save Vault v3."
     }
   },
   "components": [

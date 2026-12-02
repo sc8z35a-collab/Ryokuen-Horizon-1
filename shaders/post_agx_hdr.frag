@@ -89,6 +89,14 @@ vec3 linearToPQ(vec3 linearNit) {
     return pow((c1 + c2 * Ym1) / (1.0 + c3 * Ym1), vec3(m2));
 }
 
+mediump vec3 safeFiniteRgb(mediump vec3 v) {
+    return (any(isnan(v)) || any(isinf(v))) ? vec3(0.0) : clamp(v, vec3(0.0), vec3(4096.0));
+}
+
+mediump vec4 safeFiniteRgba(mediump vec4 v) {
+    return (any(isnan(v)) || any(isinf(v))) ? vec4(0.0) : clamp(v, vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+}
+
 void main() {
     highp vec2 sampleUv = inUv;
     mediump float rainRimSpec = 0.0;
@@ -114,18 +122,18 @@ void main() {
         }
     }
 
-    mediump vec3 c = clamp(textureLod(uHdrScene, sampleUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 n = clamp(textureLod(uHdrScene, sampleUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 s = clamp(textureLod(uHdrScene, sampleUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 e = clamp(textureLod(uHdrScene, sampleUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
-    mediump vec3 w = clamp(textureLod(uHdrScene, sampleUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 c = safeFiniteRgb(textureLod(uHdrScene, sampleUv, 0.0).rgb);
+    mediump vec3 n = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(0.0, -uPost.invResolution.y), 0.0).rgb);
+    mediump vec3 s = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(0.0, uPost.invResolution.y), 0.0).rgb);
+    mediump vec3 e = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(uPost.invResolution.x, 0.0), 0.0).rgb);
+    mediump vec3 w = safeFiniteRgb(textureLod(uHdrScene, sampleUv + vec2(-uPost.invResolution.x, 0.0), 0.0).rgb);
 
     // Contrast-adaptive sharpening (CAS) in selective FP16
     mediump vec3 minRGB = min(c, min(min(n, s), min(e, w)));
     mediump vec3 maxRGB = max(c, max(max(n, s), max(e, w)));
     mediump vec3 amp = clamp(min(minRGB, 2.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0);
     mediump vec3 weight = -sqrt(amp) * mix(0.0, 0.125, clamp(uPost.sharpness, 0.0, 1.0));
-    mediump vec3 scene = clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), vec3(0.0), vec3(4096.0));
+    mediump vec3 scene = safeFiniteRgb((c + (n + s + e + w) * weight) / max(1.0 + 4.0 * weight, vec3(1e-4)));
 
     // Map full-screen display UV to active Zero-Reallocation DRS sub-rects for pre-upscale targets (Q84:A)
     highp vec2 fullSubUv = clamp(sampleUv * uPost.drsFullUvBounds.xy, vec2(0.0), uPost.drsFullUvBounds.zw);
@@ -141,7 +149,7 @@ void main() {
         scene *= mix(1.0, clamp(aoContact.g, 0.35, 1.0), aoWeight);
 
         // Energy-conserving Fresnel composite of 3x3 denoised SSR/RT reflections (Q80:A)
-        mediump vec4 refl = clamp(textureLod(uReflectionTex, halfSubUv, 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+        mediump vec4 refl = safeFiniteRgba(textureLod(uReflectionTex, halfSubUv, 0.0));
         if (refl.a > 0.005 && uPost.reflectionBlend > 0.005) {
             vec4 g1 = textureLod(uGbuf1, fullSubUv, 0.0);
             vec3 worldN = octDecode(g1.rg);
@@ -154,7 +162,7 @@ void main() {
             mediump float pow5 = oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv * oneMinusNv;
             mediump float fresnel = f0 + (max(1.0 - roughness, f0) - f0) * pow5;
             mediump float specWeight = clamp(refl.a * uPost.reflectionBlend * mix(0.28, 1.0, fresnel) * (1.0 - roughness * 0.75), 0.0, 0.85);
-            scene = clamp(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight, vec3(0.0), vec3(4096.0));
+            scene = safeFiniteRgb(scene * (1.0 - specWeight * 0.55) + refl.rgb * specWeight);
         }
 
         // Exact inverse-exponential Froxel Z coordinate matching volumetric_fog.comp (Q78:A)
@@ -163,7 +171,7 @@ void main() {
         highp float fogMax = max(uPost.fogRangeParams.z, fogNear + 1.0);
         highp float linearDist = camNear / max(depth, 1e-5);
         highp float sliceZ = clamp(log(clamp(linearDist, fogNear, fogMax) / fogNear) / log(fogMax / fogNear), 0.0, 1.0);
-        mediump vec4 froxel = clamp(textureLod(uFroxelFogTex, vec3(sampleUv, sliceZ), 0.0), vec4(0.0), vec4(4096.0, 4096.0, 4096.0, 1.0));
+        mediump vec4 froxel = safeFiniteRgba(textureLod(uFroxelFogTex, vec3(sampleUv, sliceZ), 0.0));
         mediump vec3 fogged = scene * clamp(froxel.a, 0.15, 1.0) + max(froxel.rgb, vec3(0.0));
         scene = mix(scene, fogged, clamp(uPost.fogBlend, 0.0, 1.0));
 
@@ -193,26 +201,29 @@ void main() {
         if (coc > 0.18) {
             highp vec2 off = uPost.invResolution * coc;
             mediump vec3 blur = (scene
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))
-                        + clamp(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0), vec3(4096.0))) * 0.2;
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x,  off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2( off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)
+                        + safeFiniteRgb(textureLod(uHdrScene, clamp(sampleUv + vec2(-off.x, -off.y), vec2(0.001), vec2(0.999)), 0.0).rgb)) * 0.2;
             scene = mix(scene, blur, clamp(coc * 0.20, 0.0, 0.45));
         }
     }
 
     scene += vec3(0.75, 0.86, 1.0) * rainRimSpec;
 
-    mediump vec3 bloom = clamp(textureLod(uBloomTex, sampleUv, 0.0).rgb, vec3(0.0), vec3(4096.0));
+    mediump vec3 bloom = safeFiniteRgb(textureLod(uBloomTex, sampleUv, 0.0).rgb);
     mediump vec3 combined = mix(scene, bloom, clamp(uPost.bloomStrength, 0.0, 0.35));
 
-    // Closed-loop GPU auto-exposure SSBO with safe CPU fallback blend (Q79:A, Q90:A unified SGSR2 & TAAU)
-    highp float gpuExposure = clamp(uExposure.adaptedExposure, 0.25, 4.0);
-    if (isnan(gpuExposure) || isinf(gpuExposure)) {
-        gpuExposure = uPost.exposureScale;
-    }
-    highp float effectiveExposure = mix(uPost.exposureScale, gpuExposure, clamp(uPost.fogRangeParams.w, 0.0, 1.0));
-    mediump vec3 exposed = clamp(combined * effectiveExposure, vec3(0.0), vec3(4096.0));
+    // Closed-loop GPU auto-exposure SSBO with pre-clamp NaN/Inf firewall & safe CPU fallback (Q79:A, Q90:A, Phase 16 Q131:A)
+    highp float safeCpuExposure = (isnan(uPost.exposureScale) || isinf(uPost.exposureScale))
+        ? 1.0
+        : clamp(uPost.exposureScale, 0.25, 4.0);
+    highp float rawGpuExposure = uExposure.adaptedExposure;
+    highp float gpuExposure = (isnan(rawGpuExposure) || isinf(rawGpuExposure))
+        ? safeCpuExposure
+        : clamp(rawGpuExposure, 0.25, 4.0);
+    highp float effectiveExposure = mix(safeCpuExposure, gpuExposure, clamp(uPost.fogRangeParams.w, 0.0, 1.0));
+    mediump vec3 exposed = safeFiniteRgb(combined * effectiveExposure);
 
     // Bit-depth-aware Triangular-PDF OLED dithering (8-bit sRGB: +/-1/255, 10-bit ST.2084 PQ: +/-1/1023, Q107:A)
     highp float framePhase = float((uPost.hdrOutputMode >> 8u) & 0xFFFFu);

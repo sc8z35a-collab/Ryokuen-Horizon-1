@@ -3144,6 +3144,316 @@ void testPhase15Android17TrimMemoryAndJniInputSanitizer() {
     RYK_CHECK(clean.sprint && clean.crouch);
 }
 
+void testPhase16GpuBudgetTrackerLifecycleAndRollback() {
+    using namespace ryokuen::core;
+
+    MemoryBudgetManager budget(12ULL * 1024ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
+    GpuBudgetTracker rendererTracker{};
+    GpuBudgetTracker arenaTracker{};
+
+    // Baseline unrelated GameplayEcs allocation must remain untouched across renderer/arena lifecycles
+    RYK_CHECK(budget.tryAllocate(MemoryCategory::GameplayEcs, 2ULL * 1024ULL * 1024ULL));
+
+    // Simulate 100 repeated Android surfaceDestroyed/surfaceCreated + partial-init rollback cycles
+    for (uint32_t cycle = 0U; cycle < 100U; ++cycle) {
+        RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::Geometry, 8ULL * 1024ULL * 1024ULL));
+        RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::Textures, 2ULL * 1024ULL * 1024ULL));
+        RYK_CHECK(arenaTracker.tryAllocate(budget, MemoryCategory::Geometry, 12ULL * 1024ULL * 1024ULL));
+        if ((cycle % 2U) == 0U) {
+            // Full init succeeds including CSM RenderTargets
+            RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::RenderTargets, 16ULL * 1024ULL * 1024ULL));
+            RYK_CHECK(rendererTracker.trackedTotalBytes() == 26ULL * 1024ULL * 1024ULL);
+        } else {
+            // Partial init fails when an oversized allocation exceeds hard cap -> rollback releases everything
+            RYK_CHECK(!rendererTracker.tryAllocate(budget, MemoryCategory::RenderTargets, 50ULL * 1024ULL * 1024ULL));
+        }
+
+        arenaTracker.releaseAll(budget);
+        rendererTracker.releaseAll(budget);
+        // Double releaseAll must be strictly idempotent (never underflow or touch unrelated categories)
+        arenaTracker.releaseAll(budget);
+        rendererTracker.releaseAll(budget);
+
+        RYK_CHECK(rendererTracker.trackedTotalBytes() == 0ULL);
+        RYK_CHECK(arenaTracker.trackedTotalBytes() == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::Geometry) == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::Textures) == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::RenderTargets) == 0ULL);
+        RYK_CHECK(budget.categoryBytes(MemoryCategory::GameplayEcs) == 2ULL * 1024ULL * 1024ULL);
+        RYK_CHECK(budget.totalUsedBytes() == 2ULL * 1024ULL * 1024ULL);
+    }
+
+    // Overflow guard inside GpuBudgetTracker must fail closed
+    RYK_CHECK(rendererTracker.tryAllocate(budget, MemoryCategory::Geometry, 1024ULL));
+    RYK_CHECK(!rendererTracker.tryAllocate(budget, MemoryCategory::Geometry, std::numeric_limits<uint64_t>::max()));
+    rendererTracker.releaseCategory(budget, MemoryCategory::Geometry);
+    RYK_CHECK(budget.categoryBytes(MemoryCategory::Geometry) == 0ULL);
+}
+
+void testPhase16GeometryArenaAndBlasQuarantineSafety() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+
+    WorldStreamer streamer(20290417U);
+    GeometryArenaPlanner arena{};
+    ArenaBlasBudgetPlanner blasPlanner{};
+
+    // Fill all 9 slots at center (0,0) across frames 1..9
+    streamer.update({0.0f, 1.75f, 0.0f}, 9U);
+    RYK_CHECK(streamer.activeCellCount() == 9U);
+    for (uint64_t f = 1ULL; f <= 9ULL; ++f) {
+        const auto jobs = arena.syncWithStreamer(streamer, f, 1U);
+        RYK_CHECK(jobs.size() == 1U);
+    }
+    RYK_CHECK(arena.occupiedSlotCount() == 9U && arena.quarantinedSlotCount() == 0U);
+
+    // Build all 9 BLAS entries across frames 1..9
+    for (uint64_t f = 1ULL; f <= 9ULL; ++f) {
+        const auto bj = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, arena.slots(), f, 1U);
+        RYK_CHECK(bj.size() == 1U);
+    }
+    RYK_CHECK(blasPlanner.builtSlotCount() == 9U && blasPlanner.quarantinedSlotCount() == 0U);
+
+    // Move east by 1 cell (+300m) -> 3 western cells evict and 3 eastern cells enter active window
+    streamer.update({300.0f, 1.75f, 0.0f}, 9U);
+    RYK_CHECK(streamer.activeCellCount() == 9U);
+
+    // Frame 10 (eviction frame N): evicted slots enter quarantine; ZERO immediate overwrite DMA jobs!
+    const auto jobsF10 = arena.syncWithStreamer(streamer, 10ULL, 1U);
+    RYK_CHECK(jobsF10.empty());
+    RYK_CHECK(arena.occupiedSlotCount() == 6U);
+    RYK_CHECK(arena.quarantinedSlotCount() == 3U);
+    RYK_CHECK(arena.pendingUploadCount() == 3U);
+
+    // Frame 11 (N+1): still inside kQuarantineFrames=2 -> still ZERO overwrite DMA jobs!
+    const auto jobsF11 = arena.syncWithStreamer(streamer, 11ULL, 1U);
+    RYK_CHECK(jobsF11.empty());
+    RYK_CHECK(arena.quarantinedSlotCount() == 3U);
+    RYK_CHECK(arena.pendingUploadCount() == 3U);
+
+    // Frame 12 (N+2): quarantined slots graduate -> safe DMA upload resumes cleanly!
+    const auto jobsF12 = arena.syncWithStreamer(streamer, 12ULL, 1U);
+    RYK_CHECK(jobsF12.size() == 1U);
+    RYK_CHECK(arena.quarantinedSlotCount() == 0U);
+    RYK_CHECK(arena.occupiedSlotCount() == 7U);
+
+    // Verify ArenaBlasBudgetPlanner also enforces 2-frame quarantine before rebuilding an invalidated slot
+    auto mutatedSlots = arena.slots();
+    // Pick a currently built BLAS slot and change its cellKey so it invalidates on Frame 20
+    uint32_t targetSlot = ArenaBlasBudgetPlanner::kSlotCount;
+    for (uint32_t i = 0U; i < ArenaBlasBudgetPlanner::kSlotCount; ++i) {
+        if (blasPlanner.records()[i].built && mutatedSlots[i].occupied) {
+            targetSlot = i;
+            break;
+        }
+    }
+    RYK_CHECK(targetSlot < ArenaBlasBudgetPlanner::kSlotCount);
+    // Keep only already-built slots plus our mutated target slot so targetSlot is the sole candidate
+    for (uint32_t i = 0U; i < ArenaBlasBudgetPlanner::kSlotCount; ++i) {
+        if (i != targetSlot && !blasPlanner.records()[i].built) {
+            mutatedSlots[i].occupied = false;
+        }
+    }
+    mutatedSlots[targetSlot].cellKey ^= 0x12345678ULL;
+
+    // Frame 20: targetSlot invalidates into quarantine -> MUST NOT rebuild on Frame 20
+    const auto blasF20 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, mutatedSlots, 20ULL, 1U);
+    RYK_CHECK(blasF20.empty());
+    RYK_CHECK(blasPlanner.records()[targetSlot].retired && !blasPlanner.records()[targetSlot].built);
+
+    // Frame 21 (N+1): still quarantined -> MUST NOT rebuild on Frame 21
+    const auto blasF21 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, mutatedSlots, 21ULL, 1U);
+    RYK_CHECK(blasF21.empty());
+    RYK_CHECK(blasPlanner.records()[targetSlot].retired);
+
+    // Frame 22 (N+2): quarantine expired -> cleanly rebuilds targetSlot!
+    const auto blasF22 = blasPlanner.planBuilds({0.0f, 0.0f, 0.0f}, mutatedSlots, 22ULL, 1U);
+    RYK_CHECK(blasF22.size() == 1U && blasF22[0].slotIndex == targetSlot);
+    RYK_CHECK(blasPlanner.records()[targetSlot].built && !blasPlanner.records()[targetSlot].retired);
+}
+
+void testPhase16GltfStrictFailClosedAndRykcColliderInvariants() {
+    using namespace ryokuen::assets;
+    using namespace ryokuen::security;
+    using namespace ryokuen::world;
+
+    auto buildGlb = [](const std::string& jsonStr, const std::vector<uint8_t>& binData) -> std::vector<std::byte> {
+        std::string paddedJson = jsonStr;
+        while ((paddedJson.size() % 4U) != 0U) paddedJson.push_back(' ');
+        std::vector<uint8_t> paddedBin = binData;
+        while ((paddedBin.size() % 4U) != 0U) paddedBin.push_back(0U);
+
+        const uint32_t totalLen = static_cast<uint32_t>(12U + 8U + paddedJson.size() + 8U + paddedBin.size());
+        std::vector<uint8_t> raw;
+        raw.reserve(totalLen);
+        auto pushU32 = [&](uint32_t v) {
+            raw.push_back(static_cast<uint8_t>(v & 0xFFU));
+            raw.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+            raw.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+            raw.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+        };
+        pushU32(0x46546C67U); // "glTF"
+        pushU32(2U);          // version 2
+        pushU32(totalLen);
+        pushU32(static_cast<uint32_t>(paddedJson.size()));
+        pushU32(0x4E4F534AU); // "JSON"
+        raw.insert(raw.end(), paddedJson.begin(), paddedJson.end());
+        pushU32(static_cast<uint32_t>(paddedBin.size()));
+        pushU32(0x004E4942U); // "BIN\0"
+        raw.insert(raw.end(), paddedBin.begin(), paddedBin.end());
+
+        std::vector<std::byte> out(raw.size());
+        std::memcpy(out.data(), raw.data(), raw.size());
+        return out;
+    };
+
+    // Valid 3-vertex triangle binary (36B float3 positions + 4B UNSIGNED_BYTE indices [0,1,2,0])
+    const std::array<float, 9> validPos{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::vector<uint8_t> validBin(40U, 0U);
+    std::memcpy(validBin.data(), validPos.data(), 36U);
+    validBin[36] = 0U;
+    validBin[37] = 1U;
+    validBin[38] = 2U;
+
+    const std::string validU8Json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":40}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+
+    // 1. Valid UNSIGNED_BYTE indexed glTF 2.0 must load cleanly
+    LoadedGltfMesh okMesh{};
+    const auto okGlb = buildGlb(validU8Json, validBin);
+    RYK_CHECK(loadGltfFromMemoryStrict(okGlb, okMesh));
+    RYK_CHECK(okMesh.vertices.size() == 3U && okMesh.indices.size() == 3U);
+    RYK_CHECK(okMesh.indices[0] == 0U && okMesh.indices[1] == 1U && okMesh.indices[2] == 2U);
+
+    // 2. maxIndices DoS cap must reject cleanly
+    LoadedGltfMesh capMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(okGlb, capMesh, 250000U, 2U));
+    RYK_CHECK(capMesh.vertices.empty() && capMesh.indices.empty());
+
+    // 3. Single out-of-range index (idx=9 >= 3 vertices) MUST fail-closed (never silently skip!)
+    std::vector<uint8_t> oobBin = validBin;
+    oobBin[38] = 9U;
+    LoadedGltfMesh oobMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(validU8Json, oobBin), oobMesh));
+    RYK_CHECK(oobMesh.vertices.empty() && oobMesh.indices.empty());
+
+    // 4. Non-zero byteStride on indices bufferView (Khronos glTF 2.0 violation) MUST fail-closed
+    const std::string stridedIdxJson =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":40}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4,\"byteStride\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    LoadedGltfMesh strideMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(stridedIdxJson, validBin), strideMesh));
+
+    // 5. Non-multiple-of-3 triangle index count (count=2) MUST fail-closed
+    const std::string badCountJson =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":40}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5121,\"count\":2,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    LoadedGltfMesh badCountMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(badCountJson, validBin), badCountMesh));
+
+    // 6. NaN vertex POSITION float MUST fail-closed
+    std::vector<uint8_t> nanBin = validBin;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(nanBin.data() + 12U, &qnan, sizeof(float));
+    LoadedGltfMesh nanMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(validU8Json, nanBin), nanMesh));
+    RYK_CHECK(nanMesh.vertices.empty());
+
+    // 7. Mismatched NORMAL count (2 normals for 3 positions) MUST fail-closed
+    std::vector<uint8_t> normBin(64U, 0U);
+    std::memcpy(normBin.data(), validPos.data(), 36U);
+    const std::array<float, 6> twoNormals{0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::memcpy(normBin.data() + 36U, twoNormals.data(), 24U);
+    normBin[60] = 0U;
+    normBin[61] = 1U;
+    normBin[62] = 2U;
+    const std::string badNormJson =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":64}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24},"
+        "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":4}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2}]}]}";
+    LoadedGltfMesh badNormMesh{};
+    RYK_CHECK(!loadGltfFromMemoryStrict(buildGlb(badNormJson, normBin), badNormMesh));
+
+    // 8. RYKC chunk collider invariants (Q128:A): inverted AABB (min > max) and NaN collider
+    //    MUST fail-closed EVEN WHEN the SHA-256 header digest is recomputed to match!
+    constexpr size_t kRykcHeaderBytes = 68U; // 9 x uint32_t (36B) + 32B SHA-256
+    auto resignChunk = [](std::vector<std::byte>& chunk) {
+        const auto payload = std::span<const std::byte>(
+            chunk.data() + kRykcHeaderBytes,
+            chunk.size() - kRykcHeaderBytes);
+        const auto digest = Sha256::compute(payload);
+        std::memcpy(chunk.data() + 36U, digest.data(), digest.size());
+    };
+
+    std::vector<std::byte> validChunk = WorldStreamer::serializeVerifiedCellChunk({0, 0}, 20290417U);
+    StreamedCellData parsedCell{};
+    RYK_CHECK(WorldStreamer::validateAndDeserializeChunk(validChunk, parsedCell));
+    RYK_CHECK(!parsedCell.mesh.colliders.empty());
+
+    uint32_t vCount = 0U, iCount = 0U, cCount = 0U;
+    std::memcpy(&vCount, validChunk.data() + 20U, 4U);
+    std::memcpy(&iCount, validChunk.data() + 24U, 4U);
+    std::memcpy(&cCount, validChunk.data() + 28U, 4U);
+    RYK_CHECK(cCount > 0U);
+    const size_t firstColliderOff =
+        kRykcHeaderBytes +
+        static_cast<size_t>(vCount) * sizeof(CityVertex) +
+        static_cast<size_t>(iCount) * sizeof(uint32_t);
+    RYK_CHECK(firstColliderOff + sizeof(AabbCollider) <= validChunk.size());
+
+    // 8a. Inverted AABB collider (minBounds.x > maxBounds.x) with valid re-signed SHA-256 -> fail-closed
+    std::vector<std::byte> invertedChunk = validChunk;
+    AabbCollider badAabb{};
+    std::memcpy(&badAabb, invertedChunk.data() + firstColliderOff, sizeof(AabbCollider));
+    std::swap(badAabb.minBounds.x, badAabb.maxBounds.x);
+    if (badAabb.minBounds.x <= badAabb.maxBounds.x) {
+        badAabb.minBounds.x = badAabb.maxBounds.x + 5.0f;
+    }
+    std::memcpy(invertedChunk.data() + firstColliderOff, &badAabb, sizeof(AabbCollider));
+    resignChunk(invertedChunk);
+    StreamedCellData rejectedCell{};
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(invertedChunk, rejectedCell));
+
+    // 8b. NaN collider bound with valid re-signed SHA-256 -> fail-closed
+    std::vector<std::byte> nanColChunk = validChunk;
+    AabbCollider nanAabb{};
+    std::memcpy(&nanAabb, nanColChunk.data() + firstColliderOff, sizeof(AabbCollider));
+    nanAabb.maxBounds.y = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(nanColChunk.data() + firstColliderOff, &nanAabb, sizeof(AabbCollider));
+    resignChunk(nanColChunk);
+    RYK_CHECK(!WorldStreamer::validateAndDeserializeChunk(nanColChunk, rejectedCell));
+}
+
 } // namespace
 
 int main() {
@@ -3206,7 +3516,10 @@ int main() {
     testPhase15PsoCacheEnvelopeSecurityAndUuidValidation();
     testPhase15TemporalUpscaleResetGuardAndDeviceLostBackoff();
     testPhase15Android17TrimMemoryAndJniInputSanitizer();
+    testPhase16GpuBudgetTrackerLifecycleAndRollback();
+    testPhase16GeometryArenaAndBlasQuarantineSafety();
+    testPhase16GltfStrictFailClosedAndRykcColliderInvariants();
 
-    std::printf("[Ryokuen Phase 15 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 16 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

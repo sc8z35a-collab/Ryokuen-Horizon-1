@@ -1,17 +1,17 @@
-# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 15 Open-World Engine (`0.15.0-phase15`)
+# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 16 Open-World Engine (`0.16.0-phase16`)
 
 Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 モジュラー Render Graph 搭載一人称オープンワールド 3D ゲームエンジン。
 
 ## ドキュメント
 - ストーリー・5 地区都市構成・ルックデブ仕様：[docs/WORLD_AND_STORY_DESIGN.md](docs/WORLD_AND_STORY_DESIGN.md)
 - システムアーキテクチャ・Vulkan 1.3 Render Graph・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
-- サプライチェーン構成（CycloneDX 1.5 SBOM v16）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
+- サプライチェーン構成（CycloneDX 1.5 SBOM v17）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
 
-## Phase 15 実装済みコア機能（`0.15.0-phase15`）
-- **Vulkan スワップチェーン同期準拠・ゼロ汚染時間履歴リセット＆RT Arena BLAS スクラッチ二重化（`Q122:A`）**：Khronos 公式 Swapchain Semaphore Reuse 仕様に従い `renderFinishedSems_` をスワップチェーン画像数分確保・`imageIndex` 添字へ移行。`shouldResetTemporalUpscaleHistory()` でリサイズ／SGSR2↔TAAU 切替／8m 超テレポート／急旋回を検知し、`shaders/sgsr2_upscale.comp` でリセット時 `PrevHistoryOutput` 参照と `mix()` を短絡して未初期化 VRAM 由来 `NaN * 0.0` 汚染を排除。`vk_raytracing.cpp` の Arena BLAS スクラッチバッファを `kFramesInFlight` 二重化。
-- **マニフェスト連動・自己検証型 `RYKPSO1` PSO キャッシュ封筒（`Q123:A`）**：`pso_cache_envelope.hpp` が 32B `VkPipelineCacheHeaderVersionOne`（`vendorID`/`deviceID`/`pipelineCacheUUID`）および `integrity.sha256` ダイジェスト連動 FIPS 180-4 SHA-256 を定数時間検証し、OTA ドライバ更新・シェーダ更新・破損キャッシュを `vkCreatePipelineCache` 呼出前にフェイルクローズ破棄してクリーン再構築。
-- **Android 17 二段階 `onTrimMemory(20/40)`・有限指数バックオフ `DeviceLostRecoveryController`・JNI 信頼境界サニタイズ＆正式 CMake オプション（`Q124:A`, `Q125:A`）**：`TRIM_MEMORY_UI_HIDDEN (20)`（キャッシュ解放＋PSO 先行保存・品質維持）と `TRIM_MEMORY_BACKGROUND (40+)`（積極解放＋スクラッチ収縮＋`RenderGraphGovernor` 降格）を分離。`VK_ERROR_DEVICE_LOST` 復帰を最大 3 回（`0.5s→1.5s→4.0s`）＋永久セーフ停止＆テレメトリ `DevLostRec=n/3` へ制限し、`nativeSetInput` 入口で全 `jfloat` を `std::isfinite`/範囲クランプ、`CMakeLists.txt` に正式な `RYOKUEN_ENABLE_VK_VALIDATION` / `RYOKUEN_ENABLE_APA_MARKERS` オプションを定義。
-- **Phase 1〜14 基盤継承**：固定スタック Top-32 動的ライト選別＆2.4x ブレーキ灯フレア＋歩行者回避骨格、単一スレッド FIFO `AsyncSaveDispatcher`、Android 17 QPR2 `ApplicationExitInfo` 自己診断、ゲームパッドトリガー/D-Pad＋デスクトップキーボード統合、Save Schema v4＋単調 `"RGEN"` 昇格ロック、動的 SSR `[4..32]`、Triangular-PDF OLED ディザ、GGX Ray-Query、AAudio `EXCLUSIVE`→`SHARED`、16KB ELF/`GNU_RELRO`。
+## Phase 16 実装済みコア機能（`0.16.0-phase16`）
+- **冪等 `GpuBudgetTracker` ゼロリーク解放＆`kFramesInFlight=2` 退避検疫（`Q129:A`, `Q130:A`）**：`VulkanTbdrRenderer` と `VulkanGeometryArena` の全 GPU 予算予約を `GpuBudgetTracker` 経由へ統一し、`shutdown()` および初期化途中失敗ロールバック時に全カテゴリを冪等解放（`surfaceDestroyed/Created`・`DEVICE_LOST` 反復時の予算リークを排除）。`GeometryArenaPlanner` と `ArenaBlasBudgetPlanner` に追加 VRAM ゼロの `kQuarantineFrames = 2` 退避検疫（`retiredAtFrame`）を導入し、Frame `N-1` 実行中の頂点・BLAS 領域への同一フレーム DMA／再構築上書き競合を遮断。
+- **オーバーフロー不能・完全フェイルクローズ glTF 2.0 厳格パーサ＆`RYKC` コライダ幾何不変条件（`Q127:A`, `Q128:A`）**：`asset_loader.cpp` の頂点属性・インデックス読取を全 64-bit オーバーフロー検査＋`bufferView`/`buffer` 二重境界検証＋`std::isfinite`＋`NORMAL` 数一致＋`maxIndices` DoS 上限＋`TG3_MODE_TRIANGLES`/`TG3_TYPE_SCALAR`/`byteStride == 0`/`% 3 == 0`/`UNSIGNED_BYTE`/`16`/`32` 全対応＋範囲外インデックス 1 件での即時フェイルクローズへ刷新。`world_streamer.cpp` の `RYKC` チャンク検証にコライダ全座標 `std::isfinite`＋`min <= max`＋`indexCount % 3 == 0` を追加。
+- **Android 16 準拠ゼロ終端アクティブブレーキ・ハプティクス＋`HapticsRateLimiter`＆`post_agx_hdr.frag` 先行 `NaN` 防火壁（`Q131:A`）**：`HapticsEngine` の `BasicEnvelopeBuilder` を終端強度 `0.0f`（各区間 `>= 20ms`）へ準拠修正し、`HapticsRateLimiter`（チャネル別クールダウン `75ms`/`50ms`/`30ms`＋`Float.isFinite` 防御）で連続衝突時の Binder IPC スパムと `NaN` 例外を防止。`shaders/post_agx_hdr.frag` の HDR タップ・反射・フォグ・ブルーム・自動露出 SSBO を `clamp()` 前の `isnan`/`isinf` 防火壁で保護。
+- **Phase 1〜15 基盤継承**：Per-Swapchain-Image Present Semaphore、ゼロ汚染 SGSR 2.0/TAAU リセット、自己検証型 `RYKPSO1` PSO キャッシュ封筒、Android 17 二段階 `onTrimMemory(20/40)`、`DeviceLostRecoveryController`、JNI 入力サニタイズ、正式 CMake Validation/APA オプション、Top-32 動的ライト選別、`AsyncSaveDispatcher` FIFO、Save v4＋単調 `"RGEN"` ロック、16KB ELF/`GNU_RELRO`。
 
 ## ビルド＆全 5 品質ゲート検証
 ```bash

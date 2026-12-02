@@ -22,18 +22,39 @@ uint32_t GeometryArenaPlanner::occupiedSlotCount() const noexcept {
     return count;
 }
 
+uint32_t GeometryArenaPlanner::quarantinedSlotCount() const noexcept {
+    uint32_t count = 0U;
+    for (const auto& s : slots_) {
+        if (s.retired) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::vector<ArenaUploadJob> GeometryArenaPlanner::syncWithStreamer(const world::WorldStreamer& streamer,
                                                                    uint64_t frameTick,
                                                                    uint32_t maxUploadsPerFrame) {
     const auto& active = streamer.activeCells();
 
-    // 1. Evict any GPU slot whose cell was evicted by WorldStreamer
+    // 0. Graduate quarantined slots whose kQuarantineFrames (kFramesInFlight=2) window has elapsed
+    for (auto& slot : slots_) {
+        if (slot.retired && frameTick >= slot.retiredAtFrame &&
+            (frameTick - slot.retiredAtFrame) >= kQuarantineFrames) {
+            slot = ArenaSlotState{};
+        }
+    }
+
+    // 1. Retire any GPU slot whose cell was evicted by WorldStreamer into kFramesInFlight quarantine
+    //    so Frame N-1 in-flight vertex/RT reads are never overwritten by Frame N staging DMA.
     for (auto& slot : slots_) {
         if (!slot.occupied) {
             continue;
         }
         if (active.find(slot.cellKey) == active.end()) {
             slot = ArenaSlotState{};
+            slot.retired = true;
+            slot.retiredAtFrame = frameTick;
             ++totalEvictions_;
         } else {
             slot.lastUsedFrame = frameTick;
@@ -72,23 +93,17 @@ std::vector<ArenaUploadJob> GeometryArenaPlanner::syncWithStreamer(const world::
         if (jobs.size() >= budget) {
             break;
         }
-        // Pick first free slot, or LRU slot if full
+        // Pick first clean (neither occupied nor in-flight quarantined) slot.
+        // If all non-occupied slots are still quarantined, defer upload to pendingUploads_ until safe.
         uint32_t chosenSlot = kSlotCount;
-        uint64_t oldestFrame = UINT64_MAX;
-        uint32_t lruSlot = 0U;
         for (uint32_t i = 0U; i < kSlotCount; ++i) {
-            if (!slots_[i].occupied) {
+            if (!slots_[i].occupied && !slots_[i].retired) {
                 chosenSlot = i;
                 break;
             }
-            if (slots_[i].lastUsedFrame < oldestFrame) {
-                oldestFrame = slots_[i].lastUsedFrame;
-                lruSlot = i;
-            }
         }
         if (chosenSlot == kSlotCount) {
-            chosenSlot = lruSlot;
-            ++totalEvictions_;
+            break;
         }
 
         const auto& cell = active.at(key);
@@ -96,11 +111,13 @@ std::vector<ArenaUploadJob> GeometryArenaPlanner::syncWithStreamer(const world::
         const uint32_t iCount = static_cast<uint32_t>(cell.mesh.indices.size());
 
         slots_[chosenSlot].occupied = true;
+        slots_[chosenSlot].retired = false;
         slots_[chosenSlot].cellKey = key;
         slots_[chosenSlot].coord = cell.coord;
         slots_[chosenSlot].vertexCount = vCount;
         slots_[chosenSlot].indexCount = iCount;
         slots_[chosenSlot].lastUsedFrame = frameTick;
+        slots_[chosenSlot].retiredAtFrame = 0ULL;
 
         ArenaUploadJob job{};
         job.slotIndex = chosenSlot;
@@ -307,6 +324,7 @@ bool VulkanGeometryArena::initialize(VkPhysicalDevice physDevice,
                                      bool enableRayTracingInput) {
     shutdown(device);
     planner_.reset();
+    budgetRef_ = &budget;
     rtInputEnabled_ = enableRayTracingInput;
 
     const VkDeviceSize totalRequired =
@@ -314,7 +332,8 @@ bool VulkanGeometryArena::initialize(VkPhysicalDevice physDevice,
         GeometryArenaPlanner::kTotalIndexArenaBytes +
         kFramesInFlight * GeometryArenaPlanner::kStagingSlotBytes +
         kFramesInFlight * GeometryArenaPlanner::kMaxHlodInstances * sizeof(HlodInstanceGpu);
-    if (!budget.tryAllocate(core::MemoryCategory::Geometry, totalRequired)) {
+    if (!budgetTracker_.tryAllocate(budget, core::MemoryCategory::Geometry, totalRequired)) {
+        budgetRef_ = nullptr;
         return false;
     }
 
@@ -371,6 +390,10 @@ void VulkanGeometryArena::shutdown(VkDevice device) noexcept {
         destroyBuffer(device, hlodUnitVb_);
         destroyBuffer(device, indexArena_);
         destroyBuffer(device, vertexArena_);
+    }
+    if (budgetRef_ != nullptr) {
+        budgetTracker_.releaseAll(*budgetRef_);
+        budgetRef_ = nullptr;
     }
     hlodUnitIndexCount_ = 0U;
     activeHlodCount_ = 0U;

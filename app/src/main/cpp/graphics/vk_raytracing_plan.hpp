@@ -92,15 +92,18 @@ struct ArenaBlasBuildJob {
 
 struct ArenaBlasSlotRecord {
     bool built{false};
+    bool retired{false};
     uint64_t cellKey{0ULL};
     uint32_t indexCount{0U};
     uint64_t estimatedAsBytes{0ULL};
     uint64_t lastBuiltFrame{0ULL};
+    uint64_t retiredAtFrame{0ULL};
 };
 
 class ArenaBlasBudgetPlanner {
 public:
     static constexpr uint32_t kSlotCount = GeometryArenaPlanner::kSlotCount;
+    static constexpr uint64_t kQuarantineFrames = 2ULL; // Matches kFramesInFlight=2 to protect in-flight TLAS reads
     static constexpr uint64_t kMaxArenaBlasTotalBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB cap
 
     void reset() noexcept {
@@ -118,7 +121,15 @@ public:
         uint32_t maxSupportedSlots = kSlotCount) {
         const uint32_t slotLimit = std::min(maxSupportedSlots, kSlotCount);
 
-        // 1. Invalidate any BLAS slot whose GeometryArena cell was evicted or replaced
+        // 0. Graduate retired BLAS slots once kQuarantineFrames have elapsed since invalidation
+        for (auto& r : records_) {
+            if (r.retired && frameTick >= r.retiredAtFrame &&
+                (frameTick - r.retiredAtFrame) >= kQuarantineFrames) {
+                r = ArenaBlasSlotRecord{};
+            }
+        }
+
+        // 1. Invalidate any BLAS slot whose GeometryArena cell was evicted or replaced into quarantine
         uint64_t residentBytes = 0ULL;
         for (uint32_t i = 0U; i < kSlotCount; ++i) {
             const auto& a = arenaSlots[i];
@@ -127,13 +138,15 @@ public:
                                  r.built && (r.cellKey == a.cellKey) && (r.indexCount == a.indexCount);
             if (r.built && !matches) {
                 r = ArenaBlasSlotRecord{};
+                r.retired = true;
+                r.retiredAtFrame = frameTick;
                 ++totalInvalidations_;
             } else if (r.built) {
                 residentBytes += r.estimatedAsBytes;
             }
         }
 
-        // 2. Gather unbuilt resident arena slots sorted by distance to camera (closest first)
+        // 2. Gather unbuilt, non-quarantined resident arena slots sorted by distance to camera (closest first)
         struct Pending {
             uint32_t slot;
             float dist;
@@ -143,7 +156,8 @@ public:
         pending.reserve(slotLimit);
         for (uint32_t i = 0U; i < slotLimit; ++i) {
             const auto& a = arenaSlots[i];
-            if (!a.occupied || a.vertexCount == 0U || a.indexCount < 3U || records_[i].built) {
+            if (!a.occupied || a.vertexCount == 0U || a.indexCount < 3U ||
+                records_[i].built || records_[i].retired) {
                 continue;
             }
             const math::Vec3 center{
@@ -182,10 +196,12 @@ public:
             job.distanceMeters = p.dist;
 
             records_[p.slot].built = true;
+            records_[p.slot].retired = false;
             records_[p.slot].cellKey = a.cellKey;
             records_[p.slot].indexCount = a.indexCount;
             records_[p.slot].estimatedAsBytes = p.estBytes;
             records_[p.slot].lastBuiltFrame = frameTick;
+            records_[p.slot].retiredAtFrame = 0ULL;
             residentBytes += p.estBytes;
             ++totalBuilds_;
             jobs.push_back(job);
@@ -198,6 +214,13 @@ public:
         uint32_t n = 0U;
         for (const auto& r : records_) {
             if (r.built) ++n;
+        }
+        return n;
+    }
+    [[nodiscard]] uint32_t quarantinedSlotCount() const noexcept {
+        uint32_t n = 0U;
+        for (const auto& r : records_) {
+            if (r.retired) ++n;
         }
         return n;
     }

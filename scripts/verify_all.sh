@@ -79,6 +79,7 @@ if command -v java >/dev/null 2>&1; then
     mkdir -p "${RGEN_TEST_DIR}"
     cat > "${RGEN_TEST_DIR}/RgenCodecSelfTest.java" <<'JAVA'
 import android.app.ApplicationExitInfo;
+import com.ryokuen.horizon.haptics.HapticsRateLimiter;
 import com.ryokuen.horizon.input.DesktopGamepadInputMapper;
 import com.ryokuen.horizon.security.AsyncSaveDispatcher;
 import com.ryokuen.horizon.security.KeystoreSaveVault;
@@ -277,7 +278,45 @@ public final class RgenCodecSelfTest {
             throw new AssertionError("Focus-loss failsafe reset leaked active input state");
         }
 
-        System.out.println("[Phase 15 Host JVM Gate] RGEN upgrade lock + AsyncSaveDispatcher FIFO + ExitInfo diagnosis + Desktop/Gamepad input PASSED.");
+        // 10. Phase 16 (Q131:A) HapticsRateLimiter per-channel cooldown, clock-regression safety & NaN sanitization
+        HapticsRateLimiter limiter = new HapticsRateLimiter();
+        if (!limiter.allowTrigger(HapticsRateLimiter.Channel.GEAR_SHIFT, 1000L)) {
+            throw new AssertionError("First GEAR_SHIFT trigger must be allowed");
+        }
+        if (limiter.allowTrigger(HapticsRateLimiter.Channel.GEAR_SHIFT, 1050L)) {
+            throw new AssertionError("GEAR_SHIFT inside 75ms cooldown must be suppressed");
+        }
+        // Cross-channel independence: IMPACT must not be blocked by GEAR_SHIFT cooldown
+        if (!limiter.allowTrigger(HapticsRateLimiter.Channel.IMPACT, 1050L)) {
+            throw new AssertionError("Independent IMPACT channel was wrongly blocked");
+        }
+        if (limiter.allowTrigger(HapticsRateLimiter.Channel.IMPACT, 1099L)) {
+            throw new AssertionError("IMPACT inside 50ms cooldown must be suppressed");
+        }
+        if (!limiter.allowTrigger(HapticsRateLimiter.Channel.IMPACT, 1100L)) {
+            throw new AssertionError("IMPACT at exact 50ms cooldown boundary must be allowed");
+        }
+        if (!limiter.allowTrigger(HapticsRateLimiter.Channel.GEAR_SHIFT, 1075L)) {
+            throw new AssertionError("GEAR_SHIFT at exact 75ms cooldown boundary must be allowed");
+        }
+        // Monotonic clock regression must never permanently lock out haptics
+        if (!limiter.allowTrigger(HapticsRateLimiter.Channel.UI_CLICK, 5000L) ||
+                !limiter.allowTrigger(HapticsRateLimiter.Channel.UI_CLICK, 4000L)) {
+            throw new AssertionError("Clock regression recovery failed for UI_CLICK");
+        }
+        if (limiter.allowTrigger(null, 6000L)) {
+            throw new AssertionError("Null haptics channel must be rejected");
+        }
+        if (Math.abs(HapticsRateLimiter.sanitizeIntensity01(Float.NaN, 0.15f) - 0.15f) > 1e-6f ||
+                Math.abs(HapticsRateLimiter.sanitizeIntensity01(Float.POSITIVE_INFINITY, 0.15f) - 0.15f) > 1e-6f ||
+                Math.abs(HapticsRateLimiter.sanitizeIntensity01(Float.NEGATIVE_INFINITY, 0.15f) - 0.15f) > 1e-6f ||
+                Math.abs(HapticsRateLimiter.sanitizeIntensity01(-2.0f, 0.15f) - 0.15f) > 1e-6f ||
+                Math.abs(HapticsRateLimiter.sanitizeIntensity01(3.5f, 0.15f) - 1.0f) > 1e-6f ||
+                Math.abs(HapticsRateLimiter.sanitizeIntensity01(0.62f, 0.15f) - 0.62f) > 1e-6f) {
+            throw new AssertionError("HapticsRateLimiter.sanitizeIntensity01 failed boundary/NaN checks");
+        }
+
+        System.out.println("[Phase 16 Host JVM Gate] RGEN upgrade lock + AsyncSaveDispatcher FIFO + ExitInfo diagnosis + Desktop/Gamepad input + HapticsRateLimiter PASSED.");
     }
 }
 JAVA
@@ -333,5 +372,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 15 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 16 QUALITY GATES PASSED"
 echo "============================================================"

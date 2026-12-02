@@ -258,6 +258,8 @@ private:
     ANativeWindow* window_{nullptr};
     AAssetManager* assetManager_{nullptr};
     std::string cacheDir_;
+    core::MemoryBudgetManager* budgetRef_{nullptr};
+    core::GpuBudgetTracker budgetTracker_{};
     security::AssetIntegrityManifest integrityManifest_{};
     VulkanCapabilityDecision caps_{};
     CompiledRenderGraph compiledGraph_{};

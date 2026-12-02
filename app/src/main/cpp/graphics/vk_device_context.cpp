@@ -156,6 +156,7 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     window_ = window;
     assetManager_ = assetManager;
     cacheDir_ = cacheDir;
+    budgetRef_ = &budget;
     deviceLost_ = false;
     surfaceMinimized_ = false;
     consecutiveOutOfDateCount_ = 0U;
@@ -169,23 +170,28 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
     prevDisplayHeight_ = 0U;
     activeFroxelIdx_ = 0U;
 
-    if (!loadIntegrityManifest()) return false;
-    if (!verifyAndAuditBundledAssets()) return false;
-    if (!createInstance()) return false;
-    if (!selectPhysicalDevice()) return false;
-    if (!createLogicalDevice()) return false;
-    if (!createCommandAndSyncObjects()) return false;
-    if (!createSamplers()) return false;
-    if (!createStaticCityBuffers(cityData, dynamicRigs, budget)) return false;
+    auto failInit = [&]() -> bool {
+        shutdown();
+        return false;
+    };
+
+    if (!loadIntegrityManifest()) return failInit();
+    if (!verifyAndAuditBundledAssets()) return failInit();
+    if (!createInstance()) return failInit();
+    if (!selectPhysicalDevice()) return failInit();
+    if (!createLogicalDevice()) return failInit();
+    if (!createCommandAndSyncObjects()) return failInit();
+    if (!createSamplers()) return failInit();
+    if (!createStaticCityBuffers(cityData, dynamicRigs, budget)) return failInit();
     if (!createBundledAssetGpuResources(budget)) {
         RYK_CTX_LOGE("Bundled GLB/KTX2 GPU resource upload failed");
-        return false;
+        return failInit();
     }
     if (!geometryArena_.initialize(physicalDevice_, device_, budget, caps_.enableOptionalRayQueryReflections)) {
         RYK_CTX_LOGE("VulkanGeometryArena pre-allocation failed");
-        return false;
+        return failInit();
     }
-    if (!loadOrCreatePipelineCache()) return false;
+    if (!loadOrCreatePipelineCache()) return failInit();
 
     // Optional live VK_KHR_ray_query + 35m dynamic bubble + 9-slot async Arena BLAS initialization (Q55:A, Q74:A)
     if (caps_.enableOptionalRayQueryReflections) {
@@ -205,13 +211,13 @@ bool VulkanTbdrRenderer::initialize(ANativeWindow* window,
         }
     }
 
-    if (!createCsmResources(budget)) return false;
-    if (!createDescriptorSetLayoutsAndPool()) return false;
-    if (!createDynamicCsmPipeline()) return false;
-    if (!createSwapchainResources()) return false;
+    if (!createCsmResources(budget)) return failInit();
+    if (!createDescriptorSetLayoutsAndPool()) return failInit();
+    if (!createDynamicCsmPipeline()) return failInit();
+    if (!createSwapchainResources()) return failInit();
 
     initialized_ = true;
-    RYK_CTX_LOGI("Phase 15 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
+    RYK_CTX_LOGI("Phase 16 Vulkan RenderGraph ready (%zu passes, aliased=%llu KB / %llu KB, HiZMips=%u, ASTC=%d, BeaconIdx=%u, Arena=%llu KB, LocalRead=%d, IndCount=%d, QcomTile=%d, QTileMem=%d, RT=%d [ArenaBLAS=%u], preRot=0x%x): %s",
                  compiledGraph_.executionOrder.size(),
                  static_cast<unsigned long long>(aliasedMemoryPool_.allocatedBytes() / 1024ULL),
                  static_cast<unsigned long long>(physicalAliasPlan_.unaliasedBytes / 1024ULL),
@@ -324,6 +330,11 @@ void VulkanTbdrRenderer::shutdown() {
         device_ = VK_NULL_HANDLE;
     }
 
+    geometryArena_.shutdown(device_);
+    if (budgetRef_ != nullptr) {
+        budgetTracker_.releaseAll(*budgetRef_);
+        budgetRef_ = nullptr;
+    }
     if (surface_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE) {
         vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
@@ -379,9 +390,9 @@ bool VulkanTbdrRenderer::createInstance() {
     VkApplicationInfo appInfo{};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "RyokuenHorizon";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 15, 0);
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 16, 0);
     appInfo.pEngineName = "RyokuenTBDR";
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 15, 0);
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 16, 0);
     appInfo.apiVersion = apiVersion;
 
     VkInstanceCreateInfo ci{};

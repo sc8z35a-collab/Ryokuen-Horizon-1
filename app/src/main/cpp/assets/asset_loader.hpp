@@ -51,9 +51,11 @@ bool parseKtx2ImageStrict(std::span<const std::byte> data,
                           ParsedKtx2Image& out,
                           size_t maxTotalPayloadBytes = 8U * 1024U * 1024U);
 
-// Hardened glTF 2.0 / GLB memory-only loader backed by MIT tinygltf v3 (TG3_STRICT, no filesystem I/O)
+// Hardened glTF 2.0 / GLB memory-only loader backed by MIT tinygltf v3 (TG3_STRICT, no filesystem I/O,
+// overflow-safe bounds, finite vertex/normal checks, UNSIGNED_BYTE/16/32 indices, fail-closed OOB rejection)
 bool loadGltfFromMemoryStrict(std::span<const std::byte> glbOrGltfBytes,
                               LoadedGltfMesh& out,
-                              size_t maxVertices = 250000U);
+                              size_t maxVertices = 250000U,
+                              size_t maxIndices = 750000U);
 
 } // namespace ryokuen::assets

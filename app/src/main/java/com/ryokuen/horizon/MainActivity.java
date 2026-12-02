@@ -37,14 +37,14 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 15).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 16).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
  * - Non-blocking FIFO AsyncSaveDispatcher (zero UI-thread fsync ANR + bounded onDestroy flush + [SAVE:ERR]),
  *   Android 17 QPR2 ApplicationExitInfo startup LMK/REASON_MEMORY_LIMITER self-diagnosis & safe-mode streaming,
  *   Official Android Gamepad analog triggers (RTRIGGER/GAS, LTRIGGER/BRAKE, L2/R2, D-Pad Hat) & Android 17
  *   Desktop Windowing keyboard input with focus-loss failsafe reset.
- * - Android 16 BasicEnvelopeBuilder velocity-scaled haptics + Android 17 PQC ML-DSA-65 Save Vault,
- *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
+ * - Android 16 zero-terminated BasicEnvelopeBuilder haptics + HapticsRateLimiter Binder IPC throttling +
+ *   Android 17 PQC ML-DSA-65 Save Vault, Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
  *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
  * - Android Game State API (GameManager.setGameState) synchronized with 3x3 arena streaming state.
  * - Act 5 three-branch verdict HUD panel + tamper-recovery / exit-diagnosis status banner.
@@ -255,7 +255,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 15 SyncHardened+RykPso1+Trim20/40 Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 16 ZeroLeak+Quarantine+StrictGltf Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
