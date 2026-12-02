@@ -5,6 +5,7 @@
 #include "../core/asset_integrity.hpp"
 #include "../core/math.hpp"
 #include "../core/memory_budget.hpp"
+#include "../core/pso_cache_envelope.hpp"
 #include "../core/render_graph_governor.hpp"
 #include "../core/telemetry.hpp"
 #include "../core/thermal_governor.hpp"
@@ -132,6 +133,8 @@ public:
     void shutdown();
 
     bool resize(uint32_t width, uint32_t height);
+
+    void flushPipelineCache() const;
 
     bool renderFrame(const math::Mat4& view,
                      const math::Vec3& cameraPos,
@@ -443,9 +446,10 @@ private:
     VkCommandPool commandPool_{VK_NULL_HANDLE};
     std::array<VkCommandBuffer, kFramesInFlight> commandBuffers_{};
     std::array<VkSemaphore, kFramesInFlight> imageAvailableSems_{};
-    std::array<VkSemaphore, kFramesInFlight> renderFinishedSems_{};
+    std::vector<VkSemaphore> renderFinishedSems_; // Per-swapchain-image (Khronos Swapchain Semaphore Reuse, Q122:A)
     std::array<VkFence, kFramesInFlight> inFlightFences_{};
     VkQueryPool timestampQueryPool_{VK_NULL_HANDLE};
+    security::VulkanDeviceCacheIdentity deviceCacheId_{};
 
     math::Mat4 prevViewProj_{};
     math::Vec2 prevJitter_{0.0f, 0.0f};
@@ -456,9 +460,13 @@ private:
     uint32_t prevDrsRenderHeight_{0U};
     uint32_t prevDrsHalfRenderWidth_{0U};
     uint32_t prevDrsHalfRenderHeight_{0U};
+    uint32_t prevDisplayWidth_{0U};
+    uint32_t prevDisplayHeight_{0U};
     bool prevHiZValid_{false};
     bool prevReflHistoryValid_{false};
     bool prevFroxelValid_{false};
+    bool prevUpscaleHistoryValid_{false};
+    bool prevUsedSgsr2_{true};
     uint32_t activeFroxelIdx_{0U};
     math::Mat4 prevFroxelViewProj_{};
     math::Vec3 prevFroxelCameraPos_{0.0f, 0.0f, 0.0f};

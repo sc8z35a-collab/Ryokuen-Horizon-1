@@ -277,7 +277,7 @@ public final class RgenCodecSelfTest {
             throw new AssertionError("Focus-loss failsafe reset leaked active input state");
         }
 
-        System.out.println("[Phase 14 Host JVM Gate] RGEN upgrade lock + AsyncSaveDispatcher FIFO + ExitInfo diagnosis + Desktop/Gamepad input PASSED.");
+        System.out.println("[Phase 15 Host JVM Gate] RGEN upgrade lock + AsyncSaveDispatcher FIFO + ExitInfo diagnosis + Desktop/Gamepad input PASSED.");
     }
 }
 JAVA
@@ -333,5 +333,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 14 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 15 QUALITY GATES PASSED"
 echo "============================================================"

@@ -2,9 +2,11 @@
 #include "audio/spatial_audio_engine.hpp"
 #include "core/asset_integrity.hpp"
 #include "core/checked_reader.hpp"
+#include "core/device_lost_recovery.hpp"
 #include "core/ecs.hpp"
 #include "core/math.hpp"
 #include "core/memory_budget.hpp"
+#include "core/pso_cache_envelope.hpp"
 #include "core/render_graph_governor.hpp"
 #include "core/save_format.hpp"
 #include "core/telemetry.hpp"
@@ -2928,6 +2930,220 @@ void testPhase14VehicleBrakeFlagAndPedestrianPanicDodgeAnimation() {
     RYK_CHECK((npcBrakeSync.vehicleInstances()[1].meta[1] & 4U) != 0U); // Emergency-braking NPC car brake flare active
 }
 
+void testPhase15PsoCacheEnvelopeSecurityAndUuidValidation() {
+    using namespace ryokuen::security;
+
+    // 1. Parse manifest and verify manifestDigest changes when manifest text changes
+    AssetIntegrityManifest manifestA{};
+    AssetIntegrityManifest manifestB{};
+    const std::string textA =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  shaders/sgsr2_upscale.comp.spv\n";
+    const std::string textB =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  shaders/sgsr2_upscale.comp.spv\n";
+    RYK_CHECK(manifestA.parseManifestText(textA));
+    RYK_CHECK(manifestB.parseManifestText(textB));
+    RYK_CHECK(!Sha256::constantTimeEqualsBytes(manifestA.manifestDigest(), manifestB.manifestDigest()));
+
+    // 2. Construct valid 32B VkPipelineCacheHeaderVersionOne + 96B opaque driver payload
+    VulkanDeviceCacheIdentity adreno825{};
+    adreno825.vendorId = 0x5143U; // Qualcomm
+    adreno825.deviceId = 0x43050A01U;
+    for (uint8_t i = 0U; i < 16U; ++i) {
+        adreno825.pipelineCacheUuid[i] = static_cast<uint8_t>(0xA0U + i);
+    }
+
+    auto makeRawVkCache = [](uint32_t headerSize, uint32_t headerVer, const VulkanDeviceCacheIdentity& id,
+                             size_t extraBytes) {
+        std::vector<std::byte> raw(32U + extraBytes, std::byte{0x5AU});
+        auto writeLe = [&](size_t off, uint32_t v) {
+            raw[off + 0U] = static_cast<std::byte>(v & 0xFFU);
+            raw[off + 1U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+            raw[off + 2U] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+            raw[off + 3U] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+        };
+        writeLe(0U, headerSize);
+        writeLe(4U, headerVer);
+        writeLe(8U, id.vendorId);
+        writeLe(12U, id.deviceId);
+        std::memcpy(raw.data() + 16U, id.pipelineCacheUuid.data(), 16U);
+        return raw;
+    };
+
+    const auto validRaw = makeRawVkCache(32U, 1U, adreno825, 96U);
+    RYK_CHECK(PsoCacheEnvelope::validateVulkanHeaderV1(validRaw, adreno825));
+
+    // 3. Valid pack -> zero-copy unpack roundtrip
+    const auto packed = PsoCacheEnvelope::pack(validRaw, manifestA.manifestDigest(), adreno825);
+    RYK_CHECK(packed.size() == PsoCacheEnvelope::kEnvelopeHeaderBytes + validRaw.size());
+    std::span<const std::byte> unpacked{};
+    RYK_CHECK(PsoCacheEnvelope::unpackAndVerify(packed, manifestA.manifestDigest(), adreno825, unpacked));
+    RYK_CHECK(unpacked.size() == validRaw.size());
+    RYK_CHECK(std::memcmp(unpacked.data(), validRaw.data(), validRaw.size()) == 0);
+
+    // 4. Reject 1-bit payload tamper fail-closed
+    auto tamperedPayload = packed;
+    tamperedPayload.back() ^= std::byte{0x01};
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(tamperedPayload, manifestA.manifestDigest(), adreno825, unpacked));
+    RYK_CHECK(unpacked.empty());
+
+    // 5. Reject shader/asset manifest upgrade (automatic invalidation without manual filename bump)
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(packed, manifestB.manifestDigest(), adreno825, unpacked));
+
+    // 6. Reject HyperOS OTA driver UUID change & vendor/device mismatch
+    VulkanDeviceCacheIdentity otaDriver = adreno825;
+    otaDriver.pipelineCacheUuid[15] ^= 0xFFU;
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(packed, manifestA.manifestDigest(), otaDriver, unpacked));
+
+    VulkanDeviceCacheIdentity wrongVendor = adreno825;
+    wrongVendor.vendorId = 0x13B5U; // ARM
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(packed, manifestA.manifestDigest(), wrongVendor, unpacked));
+
+    // 7. Reject truncated file, magic corruption, reserved non-zero, and malformed headerSize/headerVersion
+    auto truncated = packed;
+    truncated.pop_back();
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(truncated, manifestA.manifestDigest(), adreno825, unpacked));
+
+    auto badMagic = packed;
+    badMagic[0] = std::byte{'X'};
+    RYK_CHECK(!PsoCacheEnvelope::unpackAndVerify(badMagic, manifestA.manifestDigest(), adreno825, unpacked));
+
+    auto badHeaderSize = makeRawVkCache(200U, 1U, adreno825, 32U); // headerSize > payloadSize
+    RYK_CHECK(!PsoCacheEnvelope::validateVulkanHeaderV1(badHeaderSize, adreno825));
+    RYK_CHECK(PsoCacheEnvelope::pack(badHeaderSize, manifestA.manifestDigest(), adreno825).empty());
+
+    auto badHeaderVer = makeRawVkCache(32U, 2U, adreno825, 32U);
+    RYK_CHECK(!PsoCacheEnvelope::validateVulkanHeaderV1(badHeaderVer, adreno825));
+}
+
+void testPhase15TemporalUpscaleResetGuardAndDeviceLostBackoff() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::core;
+
+    // 1. Unified SGSR 2.0 / TAAU temporal history reset guard
+    TemporalUpscaleResetInput steady{};
+    steady.prevHistoryValid = true;
+    steady.prevUsedSgsr2 = true;
+    steady.currUsedSgsr2 = true;
+    steady.prevDisplayWidth = 2772U;
+    steady.prevDisplayHeight = 1280U;
+    steady.currDisplayWidth = 2772U;
+    steady.currDisplayHeight = 1280U;
+    steady.prevCameraPos = {0.0f, 1.7f, 10.0f};
+    steady.currCameraPos = {0.2f, 1.7f, 9.6f};
+    steady.prevCameraForward = {0.0f, 0.0f, -1.0f};
+    steady.currCameraForward = {0.05f, 0.0f, -0.9987f};
+    RYK_CHECK(!shouldResetTemporalUpscaleHistory(steady));
+
+    // Post-resize / fresh allocation -> MUST reset
+    auto invalidHist = steady;
+    invalidHist.prevHistoryValid = false;
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(invalidHist));
+
+    auto resized = steady;
+    resized.currDisplayWidth = 1280U;
+    resized.currDisplayHeight = 2772U;
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(resized));
+
+    // SGSR 2.0 <-> TAAU mode switch -> MUST reset
+    auto modeSwitch = steady;
+    modeSwitch.currUsedSgsr2 = false;
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(modeSwitch));
+
+    // Save restore / vehicle summon teleport (>8m) -> MUST reset
+    auto teleport = steady;
+    teleport.currCameraPos = {0.0f, 1.7f, 30.0f};
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(teleport));
+
+    // Abrupt 180-deg camera snap -> MUST reset
+    auto snap = steady;
+    snap.currCameraForward = {0.0f, 0.0f, 1.0f};
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(snap));
+
+    // Adversarial NaN camera pose -> MUST reset
+    auto nanPose = steady;
+    nanPose.currCameraPos.x = std::numeric_limits<float>::quiet_NaN();
+    RYK_CHECK(shouldResetTemporalUpscaleHistory(nanPose));
+
+    // 2. Bounded exponential-backoff DeviceLostRecoveryController (0.5s -> 1.5s -> 4.0s, max 3 -> permanent halt)
+    DeviceLostRecoveryController rec{};
+    RYK_CHECK(!rec.isRecoveryPending() && !rec.isPermanentlyHalted() && rec.attempts() == 0U);
+
+    rec.notifyDeviceLost(10.0);
+    RYK_CHECK(rec.isRecoveryPending());
+    RYK_CHECK(!rec.shouldAttemptRecovery(10.49));
+    RYK_CHECK(rec.nextRetryRemainingSeconds(10.2) > 0.25);
+    RYK_CHECK(rec.shouldAttemptRecovery(10.50));
+
+    // Attempt 1 fails -> backoff escalates to +1.5s (12.0s)
+    rec.recordAttemptResult(false, 10.5);
+    RYK_CHECK(rec.attempts() == 1U && !rec.isPermanentlyHalted());
+    RYK_CHECK(!rec.shouldAttemptRecovery(11.99));
+    RYK_CHECK(rec.shouldAttemptRecovery(12.00));
+
+    // Attempt 2 fails -> backoff escalates to +4.0s (16.0s)
+    rec.recordAttemptResult(false, 12.0);
+    RYK_CHECK(rec.attempts() == 2U && !rec.isPermanentlyHalted());
+    RYK_CHECK(!rec.shouldAttemptRecovery(15.99));
+    RYK_CHECK(rec.shouldAttemptRecovery(16.00));
+
+    // Attempt 3 fails -> permanently halted, zero further spin retries even after +1000s
+    rec.recordAttemptResult(false, 16.0);
+    RYK_CHECK(rec.attempts() == 3U && rec.isPermanentlyHalted() && !rec.isRecoveryPending());
+    rec.notifyDeviceLost(20.0);
+    RYK_CHECK(!rec.shouldAttemptRecovery(1000.0));
+
+    // Reset + transient single-attempt recovery success
+    rec.reset();
+    rec.notifyDeviceLost(5.0);
+    RYK_CHECK(rec.shouldAttemptRecovery(5.5));
+    rec.recordAttemptResult(true, 5.5);
+    RYK_CHECK(rec.successfulRecoveries() == 1U && !rec.isRecoveryPending() && !rec.isPermanentlyHalted());
+}
+
+void testPhase15Android17TrimMemoryAndJniInputSanitizer() {
+    using namespace ryokuen::core;
+    using namespace ryokuen::world;
+
+    // 1. Android 15-17 two-tier onTrimMemory(20 vs 40) policy separation
+    const auto noneAct = evaluateAndroidTrimMemory(0);
+    RYK_CHECK(noneAct.mappedLevel == TrimLevel::None && !noneAct.evictStreamingCache && !noneAct.flushPsoCache);
+
+    const auto uiHidden = evaluateAndroidTrimMemory(20); // TRIM_MEMORY_UI_HIDDEN
+    RYK_CHECK(uiHidden.mappedLevel == TrimLevel::Moderate);
+    RYK_CHECK(uiHidden.evictStreamingCache && uiHidden.flushPsoCache);
+    RYK_CHECK(!uiHidden.notifyMemoryAnomaly && !uiHidden.shrinkScratchBuffers);
+
+    const auto background = evaluateAndroidTrimMemory(40); // TRIM_MEMORY_BACKGROUND
+    RYK_CHECK(background.mappedLevel == TrimLevel::Critical);
+    RYK_CHECK(background.evictStreamingCache && background.flushPsoCache);
+    RYK_CHECK(background.notifyMemoryAnomaly && background.shrinkScratchBuffers);
+
+    const auto completeLegacy = evaluateAndroidTrimMemory(80);
+    RYK_CHECK(completeLegacy.mappedLevel == TrimLevel::Critical && completeLegacy.notifyMemoryAnomaly);
+
+    const auto legacyLow = evaluateAndroidTrimMemory(10);
+    RYK_CHECK(legacyLow.mappedLevel == TrimLevel::Low && legacyLow.evictStreamingCache && !legacyLow.notifyMemoryAnomaly);
+
+    // 2. C++ JNI trust-boundary input sanitizer rejects NaN/Inf and clamps extreme spikes
+    PlayerInputState hostile{};
+    hostile.moveForward = std::numeric_limits<float>::quiet_NaN();
+    hostile.moveRight = -std::numeric_limits<float>::infinity();
+    hostile.lookDeltaYaw = 999.0f;
+    hostile.lookDeltaPitch = -999.0f;
+    hostile.gyroYawRate = 500.0f;
+    hostile.gyroPitchRate = std::numeric_limits<float>::infinity();
+    hostile.sprint = true;
+    hostile.crouch = true;
+
+    const PlayerInputState clean = sanitizePlayerInput(hostile);
+    RYK_CHECK(clean.moveForward == 0.0f && clean.moveRight == 0.0f);
+    RYK_CHECK(std::fabs(clean.lookDeltaYaw - 1.5f) < 1e-6f);
+    RYK_CHECK(std::fabs(clean.lookDeltaPitch + 1.5f) < 1e-6f);
+    RYK_CHECK(std::fabs(clean.gyroYawRate - 12.0f) < 1e-6f);
+    RYK_CHECK(clean.gyroPitchRate == 0.0f);
+    RYK_CHECK(clean.sprint && clean.crouch);
+}
+
 } // namespace
 
 int main() {
@@ -2987,7 +3203,10 @@ int main() {
     testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn();
     testPhase14ZeroAllocTop32LightCullerAndBrakeFlare();
     testPhase14VehicleBrakeFlagAndPedestrianPanicDodgeAnimation();
+    testPhase15PsoCacheEnvelopeSecurityAndUuidValidation();
+    testPhase15TemporalUpscaleResetGuardAndDeviceLostBackoff();
+    testPhase15Android17TrimMemoryAndJniInputSanitizer();
 
-    std::printf("[Ryokuen Phase 14 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 15 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

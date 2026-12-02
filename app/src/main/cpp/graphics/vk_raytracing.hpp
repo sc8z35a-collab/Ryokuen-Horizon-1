@@ -150,7 +150,7 @@ private:
     std::array<VkAccelerationStructureKHR, kMaxArenaBlasSlots> arenaBlas_{};
     std::array<RtBufferSlice, kMaxArenaBlasSlots> arenaBlasBufs_{};
     std::array<VkDeviceAddress, kMaxArenaBlasSlots> arenaBlasAddrs_{};
-    RtBufferSlice arenaBlasScratchBuf_{};
+    std::array<RtBufferSlice, kFramesInFlight> arenaBlasScratchBufs_{};
     ArenaBlasBudgetPlanner arenaBlasPlanner_{};
 
     // Phase 9 (Q90:A): Full kFramesInFlight double-buffering eliminates CPU/GPU WRITE_AFTER_READ hazards

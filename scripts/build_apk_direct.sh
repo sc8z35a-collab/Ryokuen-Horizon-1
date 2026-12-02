@@ -57,8 +57,8 @@ sed 's/<manifest /<manifest package="com.ryokuen.horizon" /' \
     --manifest "${MERGED_MANIFEST}" \
     --min-sdk-version 35 \
     --target-sdk-version 36 \
-    --version-code 14 \
-    --version-name "0.14.0-phase14" \
+    --version-code 15 \
+    --version-name "0.15.0-phase15" \
     -A "${ROOT_DIR}/app/src/main/assets" \
     --auto-add-overlay \
     -o "${APK_BASE}" \

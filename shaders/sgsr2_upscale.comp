@@ -100,12 +100,23 @@ void main() {
     float depthfactor = mda.z;
     float ColorMax = mda.w;
 
-    vec4 History = textureLod(PrevHistoryOutput, PrevUV, 0.0);
-    vec3 HistoryColor = History.xyz;
-    float Wfactor = clamp(abs(History.w), 0.0, 1.0);
+    // Phase 15 (Q122:A): Bypass uninitialized PrevHistoryOutput on reset frames (eliminates NaN * 0.0 poisoning)
+    vec3 HistoryColor = vec3(0.0);
+    float Wfactor = 0.0;
+    bool validHistory = (params.reset == 0u);
+    if (validHistory) {
+        vec4 History = textureLod(PrevHistoryOutput, PrevUV, 0.0);
+        if (!any(isnan(History)) && !any(isinf(History))) {
+            HistoryColor = History.xyz;
+            Wfactor = clamp(abs(History.w), 0.0, 1.0);
+        } else {
+            validHistory = false;
+        }
+    }
 
     vec4 Upsampledcw = vec4(0.0);
-    float kernelfactor = clamp(Wfactor + float(params.reset), 0.0, 1.0);
+    float resetFlag = validHistory ? 0.0 : 1.0;
+    float kernelfactor = clamp(Wfactor + resetFlag, 0.0, 1.0);
     float biasmax = Biasmax_viewportXScale - Biasmax_viewportXScale * kernelfactor;
     float biasmin = max(1.0, 0.3 + 0.3 * biasmax);
     float biasfactor = max(0.25 * depthfactor, kernelfactor);
@@ -155,28 +166,30 @@ void main() {
     Upsampledcw.xyz = clamp(Upsampledcw.xyz / max(Upsampledcw.w, 1e-6), rectboxmin - vec3(0.05), rectboxmax + vec3(0.05));
     Upsampledcw.w *= (1.0 / 3.0);
 
-    float OneMinusWfactor = 1.0 - Wfactor;
-    float baseupdate = OneMinusWfactor - OneMinusWfactor * depthfactor;
-    baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w * 10.0, clamp(10.0 * motion_viewport_len, 0.0, 1.0)));
-    baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w, clamp(motion_viewport_len * 0.05, 0.0, 1.0)));
-    float basealpha = baseupdate;
+    if (validHistory) {
+        float OneMinusWfactor = 1.0 - Wfactor;
+        float baseupdate = OneMinusWfactor - OneMinusWfactor * depthfactor;
+        baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w * 10.0, clamp(10.0 * motion_viewport_len, 0.0, 1.0)));
+        baseupdate = min(baseupdate, mix(baseupdate, Upsampledcw.w, clamp(motion_viewport_len * 0.05, 0.0, 1.0)));
+        float basealpha = baseupdate;
 
-    const float EPSILON = 1.192e-07;
-    float boxscale = max(depthfactor, clamp(motion_viewport_len * 0.05, 0.0, 1.0));
-    float boxsize = mix(scalefactor, 1.0, boxscale);
-    vec3 sboxvar = rectboxvar * boxsize;
-    rectboxmax = min(rectboxmax, rectboxcenter + sboxvar);
-    rectboxmin = max(rectboxmin, rectboxcenter - sboxvar);
+        const float EPSILON = 1.192e-07;
+        float boxscale = max(depthfactor, clamp(motion_viewport_len * 0.05, 0.0, 1.0));
+        float boxsize = mix(scalefactor, 1.0, boxscale);
+        vec3 sboxvar = rectboxvar * boxsize;
+        rectboxmax = min(rectboxmax, rectboxcenter + sboxvar);
+        rectboxmin = max(rectboxmin, rectboxcenter - sboxvar);
 
-    vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
-    float startLerpValue = ((abs(mda.x) + abs(mda.y)) > 1e-6) ? 0.0 : params.MinLerpContribution;
-    float lerpcontribution = (any(greaterThan(rectboxmin, HistoryColor)) || any(greaterThan(HistoryColor, rectboxmax))) ? startLerpValue : 1.0;
+        vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
+        float startLerpValue = ((abs(mda.x) + abs(mda.y)) > 1e-6) ? 0.0 : params.MinLerpContribution;
+        float lerpcontribution = (any(greaterThan(rectboxmin, HistoryColor)) || any(greaterThan(HistoryColor, rectboxmax))) ? startLerpValue : 1.0;
 
-    HistoryColor = mix(clampedcolor, HistoryColor, clamp(lerpcontribution, 0.0, 1.0));
-    basealpha = mix(min(basealpha, 0.1), basealpha, clamp(lerpcontribution, 0.0, 1.0));
+        HistoryColor = mix(clampedcolor, HistoryColor, clamp(lerpcontribution, 0.0, 1.0));
+        basealpha = mix(min(basealpha, 0.1), basealpha, clamp(lerpcontribution, 0.0, 1.0));
 
-    float alpha = clamp(Upsampledcw.w / max(EPSILON, basealpha + Upsampledcw.w) + float(params.reset), 0.0, 1.0);
-    Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+        float alpha = clamp(Upsampledcw.w / max(EPSILON, basealpha + Upsampledcw.w), 0.0, 1.0);
+        Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+    }
     imageStore(HistoryOutput, ivec2(gid), vec4(Upsampledcw.xyz, Wfactor));
 
     float x_z = Upsampledcw.x - Upsampledcw.z;

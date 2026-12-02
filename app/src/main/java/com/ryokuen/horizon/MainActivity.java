@@ -37,7 +37,7 @@ import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 14).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 15).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
  * - Non-blocking FIFO AsyncSaveDispatcher (zero UI-thread fsync ANR + bounded onDestroy flush + [SAVE:ERR]),
  *   Android 17 QPR2 ApplicationExitInfo startup LMK/REASON_MEMORY_LIMITER self-diagnosis & safe-mode streaming,
@@ -255,7 +255,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 14 ZeroAllocLights+AsyncSave+DesktopInput Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 15 SyncHardened+RykPso1+Trim20/40 Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,

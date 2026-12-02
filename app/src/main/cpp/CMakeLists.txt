@@ -63,10 +63,16 @@ if(ANDROID)
         vulkan
     )
 
+    # Phase 15 (Q125:A): Formal CMake toggles eliminating silent -D flag drift
+    option(RYOKUEN_ENABLE_VK_VALIDATION "Enable VK_LAYER_KHRONOS_validation layer on Android builds" OFF)
+    option(RYOKUEN_ENABLE_APA_MARKERS "Enable VK_EXT_debug_utils / APA pass markers on Android builds" OFF)
+
     # Compiler hardening + 16 KB page-size ELF & GNU_RELRO alignment (Google Play requirement)
     target_compile_definitions(ryokuen_engine PRIVATE
         VK_USE_PLATFORM_ANDROID_KHR
         _FORTIFY_SOURCE=2
+        $<$<BOOL:${RYOKUEN_ENABLE_VK_VALIDATION}>:RYOKUEN_ENABLE_VK_VALIDATION=1>
+        $<$<BOOL:${RYOKUEN_ENABLE_APA_MARKERS}>:RYOKUEN_ENABLE_APA_MARKERS=1>
     )
     target_compile_options(ryokuen_engine PRIVATE
         -Wall -Wextra -Wpedantic

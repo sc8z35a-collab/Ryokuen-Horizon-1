@@ -1,4 +1,5 @@
 #include "../audio/spatial_audio_engine.hpp"
+#include "../core/device_lost_recovery.hpp"
 #include "../core/ecs.hpp"
 #include "../core/memory_budget.hpp"
 #include "../core/render_graph_governor.hpp"
@@ -40,6 +41,7 @@ struct EngineInstance {
     std::unique_ptr<ryokuen::core::MemoryBudgetManager> memoryBudget;
     ryokuen::core::ThermalGovernor thermalGovernor{30U};
     ryokuen::core::RenderGraphGovernor rgGovernor{};
+    ryokuen::core::DeviceLostRecoveryController deviceLostRecovery{};
     ryokuen::core::FrameTelemetry telemetry{};
     ryokuen::ecs::Registry ecsRegistry{};
     ryokuen::world::CityMeshData cityData{};
@@ -145,8 +147,10 @@ Java_com_ryokuen_horizon_MainActivity_nativeCreate(JNIEnv* env, jobject /*thiz*/
         }
     }
 
+    constexpr uint64_t kMinRamBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxRamBytes = 64ULL * 1024ULL * 1024ULL * 1024ULL;
     const uint64_t ramBytes = (totalDeviceRamBytes > 0)
-                                  ? static_cast<uint64_t>(totalDeviceRamBytes)
+                                  ? std::clamp(static_cast<uint64_t>(totalDeviceRamBytes), kMinRamBytes, kMaxRamBytes)
                                   : (12ULL * 1024ULL * 1024ULL * 1024ULL);
     engine->memoryBudget = std::make_unique<ryokuen::core::MemoryBudgetManager>(ramBytes);
     engine->thermalManager = AThermal_acquireManager();
@@ -225,6 +229,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeSetSurface(JNIEnv* env, jobject /*th
                                                 engine->cityData,
                                                 engine->dynamicRigs,
                                                 *engine->memoryBudget);
+    if (ok) {
+        engine->deviceLostRecovery.reset();
+    }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -248,18 +255,35 @@ Java_com_ryokuen_horizon_MainActivity_nativeSetInput(JNIEnv* /*env*/, jobject /*
                                                      jboolean advanceTimeFast) {
     auto* engine = fromHandle(handle);
     if (!engine) return;
+    // Phase 15 (Q125:A): Enforce C++ JNI trust-boundary finite/range sanitization
+    ryokuen::world::PlayerInputState rawIn{};
+    rawIn.moveForward = moveForward;
+    rawIn.moveRight = moveRight;
+    rawIn.lookDeltaYaw = lookDeltaYaw;
+    rawIn.lookDeltaPitch = lookDeltaPitch;
+    rawIn.gyroYawRate = gyroYawRate;
+    rawIn.gyroPitchRate = gyroPitchRate;
+    rawIn.sprint = (sprint == JNI_TRUE);
+    rawIn.crouch = (crouch == JNI_TRUE);
+    rawIn.toggleVehicle = (toggleVehicle == JNI_TRUE);
+    rawIn.cycleWeather = (cycleWeather == JNI_TRUE);
+    rawIn.advanceTimeFast = (advanceTimeFast == JNI_TRUE);
+    const auto cleanIn = ryokuen::world::sanitizePlayerInput(rawIn);
+
     std::scoped_lock lock(engine->mutex);
-    engine->pendingInput.moveForward = moveForward;
-    engine->pendingInput.moveRight = moveRight;
-    engine->pendingInput.lookDeltaYaw += lookDeltaYaw;
-    engine->pendingInput.lookDeltaPitch += lookDeltaPitch;
-    engine->pendingInput.gyroYawRate = gyroYawRate;
-    engine->pendingInput.gyroPitchRate = gyroPitchRate;
-    engine->pendingInput.sprint = (sprint == JNI_TRUE);
-    engine->pendingInput.crouch = (crouch == JNI_TRUE);
-    engine->pendingInput.toggleVehicle = (toggleVehicle == JNI_TRUE);
-    engine->pendingInput.cycleWeather = (cycleWeather == JNI_TRUE);
-    engine->pendingInput.advanceTimeFast = (advanceTimeFast == JNI_TRUE);
+    engine->pendingInput.moveForward = cleanIn.moveForward;
+    engine->pendingInput.moveRight = cleanIn.moveRight;
+    engine->pendingInput.lookDeltaYaw = ryokuen::world::sanitizeFiniteInputFloat(
+        engine->pendingInput.lookDeltaYaw + cleanIn.lookDeltaYaw, -3.14159f, 3.14159f);
+    engine->pendingInput.lookDeltaPitch = ryokuen::world::sanitizeFiniteInputFloat(
+        engine->pendingInput.lookDeltaPitch + cleanIn.lookDeltaPitch, -3.14159f, 3.14159f);
+    engine->pendingInput.gyroYawRate = cleanIn.gyroYawRate;
+    engine->pendingInput.gyroPitchRate = cleanIn.gyroPitchRate;
+    engine->pendingInput.sprint = cleanIn.sprint;
+    engine->pendingInput.crouch = cleanIn.crouch;
+    engine->pendingInput.toggleVehicle = cleanIn.toggleVehicle;
+    engine->pendingInput.cycleWeather = cleanIn.cycleWeather;
+    engine->pendingInput.advanceTimeFast = cleanIn.advanceTimeFast;
 }
 
 JNIEXPORT void JNICALL
@@ -304,12 +328,28 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
     auto* engine = fromHandle(handle);
     if (!engine) return 0;
     std::scoped_lock lock(engine->mutex);
-    if (!engine->renderer.isInitialized()) return 0;
 
     const auto frameWorkStart = std::chrono::steady_clock::now();
+    const double elapsedSec = std::chrono::duration<double>(frameWorkStart - engine->startTime).count();
+
+    if (!engine->renderer.isInitialized()) {
+        // Phase 15 (Q124:A): Bounded exponential-backoff VK_ERROR_DEVICE_LOST recovery (max 3 attempts, 0.5s/1.5s/4.0s)
+        if (engine->nativeWindow != nullptr && engine->deviceLostRecovery.shouldAttemptRecovery(elapsedSec)) {
+            engine->thermalGovernor.setUserPreferredFps(30U);
+            engine->rgGovernor.notifyMemoryAnomaly();
+            const bool reinitOk = engine->renderer.initialize(engine->nativeWindow,
+                                                              engine->assetManager,
+                                                              engine->cacheDir,
+                                                              engine->cityData,
+                                                              engine->dynamicRigs,
+                                                              *engine->memoryBudget);
+            engine->deviceLostRecovery.recordAttemptResult(reinitOk, elapsedSec);
+        }
+        return 0;
+    }
+
     const float dt = std::clamp(std::chrono::duration<float>(frameWorkStart - engine->lastFrameTime).count(), 0.001f, 0.1f);
     engine->lastFrameCpuMs = dt * 1000.0f;
-    const double elapsedSec = std::chrono::duration<double>(frameWorkStart - engine->startTime).count();
     engine->lastFrameTime = frameWorkStart;
 
     if (engine->thermalManager != nullptr && engine->thermalGovernor.shouldPoll(elapsedSec)) {
@@ -588,13 +628,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeRenderFrame(JNIEnv* /*env*/, jobject
 
     if (!ok && engine->renderer.isDeviceLost() && engine->nativeWindow != nullptr) {
         engine->renderer.shutdown();
-        engine->thermalGovernor.setUserPreferredFps(30U);
-        engine->renderer.initialize(engine->nativeWindow,
-                                    engine->assetManager,
-                                    engine->cacheDir,
-                                    engine->cityData,
-                                    engine->dynamicRigs,
-                                    *engine->memoryBudget);
+        engine->deviceLostRecovery.notifyDeviceLost(elapsedSec);
     }
 
     ++engine->frameCounter;
@@ -621,17 +655,24 @@ Java_com_ryokuen_horizon_MainActivity_nativeOnTrimMemory(JNIEnv* /*env*/, jobjec
     if (!engine) return;
     std::scoped_lock lock(engine->mutex);
 
-    ryokuen::core::TrimLevel level = ryokuen::core::TrimLevel::None;
-    if (androidTrimLevel >= 15) level = ryokuen::core::TrimLevel::Critical;
-    else if (androidTrimLevel >= 10) level = ryokuen::core::TrimLevel::Low;
-    else if (androidTrimLevel >= 5) level = ryokuen::core::TrimLevel::Moderate;
-
-    const auto action = engine->memoryBudget->evaluateTrim(level);
-    if (action.evictStreamingCache) {
+    // Phase 15 (Q124:A): Android 15-17 two-tier onTrimMemory policy (UI_HIDDEN=20 vs BACKGROUND=40+)
+    const auto trimPolicy = ryokuen::core::evaluateAndroidTrimMemory(androidTrimLevel);
+    const auto budgetAction = engine->memoryBudget->evaluateTrim(trimPolicy.mappedLevel);
+    if (trimPolicy.evictStreamingCache || budgetAction.evictStreamingCache) {
         engine->worldStreamer.evictAll();
         engine->cachedColliderWorldRevision = UINT64_MAX;
         engine->memoryBudget->release(ryokuen::core::MemoryCategory::StreamingCache,
                                       engine->memoryBudget->categoryBytes(ryokuen::core::MemoryCategory::StreamingCache));
+    }
+    if (trimPolicy.shrinkScratchBuffers) {
+        engine->streamedCollidersScratch.clear();
+        engine->streamedCollidersScratch.shrink_to_fit();
+    }
+    if (trimPolicy.notifyMemoryAnomaly) {
+        engine->rgGovernor.notifyMemoryAnomaly();
+    }
+    if (trimPolicy.flushPsoCache) {
+        engine->renderer.flushPipelineCache();
     }
 }
 
@@ -648,7 +689,7 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
     const std::string objective = engine->missionDirector.objectiveSummary(pos);
     char buf[1024]{};
     std::snprintf(buf, sizeof(buf),
-                  "%s | %s | %s %.0fkm/h G%u | DRS=%ux%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) AudRec=%u | %s",
+                  "%s | %s | %s %.0fkm/h G%u | DRS=%ux%u | Arena=%u/9 HLOD=%u IndC=%d | DynL=%u Alias=%llu/%lluKB LocalRd=%d QTileMem=%d RT=%d(B%u) AudRec=%u DevLostRec=%u/%u%s | %s",
                   base.c_str(),
                   ryokuen::world::WorldStreamer::districtName(engine->worldStreamer.currentDistrict()),
                   engine->player.inVehicle() ? "DRIVE" : "FOOT",
@@ -666,6 +707,9 @@ Java_com_ryokuen_horizon_MainActivity_nativeGetTelemetryJson(JNIEnv* env, jobjec
                   engine->renderer.isRayQueryLive() ? 1 : 0,
                   engine->renderer.builtArenaBlasCount(),
                   engine->spatialAudio.reconnectRecoveryCount(),
+                  engine->deviceLostRecovery.attempts(),
+                  ryokuen::core::DeviceLostRecoveryController::kMaxRecoveryAttempts,
+                  engine->deviceLostRecovery.isPermanentlyHalted() ? "!HALT" : "",
                   objective.c_str());
     return env->NewStringUTF(buf);
 }

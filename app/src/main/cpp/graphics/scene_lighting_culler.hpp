@@ -380,4 +380,23 @@ private:
                                                           float normalY,
                                                           float rainWetness) noexcept;
 
+// Phase 15 (Q122:A): Unified SGSR 2.0 / TAAU temporal history reset guard
+// Forces history reset after swapchain resize/recreation, SGSR2 <-> TAAU fallback switch,
+// save-restore / vehicle-summon camera teleports (>8m), sharp camera cuts, or non-finite poses.
+struct TemporalUpscaleResetInput {
+    bool prevHistoryValid{false};
+    bool prevUsedSgsr2{true};
+    bool currUsedSgsr2{true};
+    uint32_t prevDisplayWidth{0U};
+    uint32_t prevDisplayHeight{0U};
+    uint32_t currDisplayWidth{0U};
+    uint32_t currDisplayHeight{0U};
+    math::Vec3 prevCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 currCameraPos{0.0f, 0.0f, 0.0f};
+    math::Vec3 prevCameraForward{0.0f, 0.0f, -1.0f};
+    math::Vec3 currCameraForward{0.0f, 0.0f, -1.0f};
+};
+
+[[nodiscard]] bool shouldResetTemporalUpscaleHistory(const TemporalUpscaleResetInput& input) noexcept;
+
 } // namespace ryokuen::graphics

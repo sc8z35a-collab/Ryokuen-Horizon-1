@@ -98,4 +98,54 @@ private:
     std::array<uint64_t, static_cast<size_t>(MemoryCategory::Count)> usageBytes_{};
 };
 
+struct AndroidTrimPolicyAction {
+    TrimLevel mappedLevel{TrimLevel::None};
+    bool evictStreamingCache{false};
+    bool flushPsoCache{false};
+    bool notifyMemoryAnomaly{false};
+    bool shrinkScratchBuffers{false};
+};
+
+// Android 15-17 (API 35-37) ComponentCallbacks2.onTrimMemory constants:
+// - TRIM_MEMORY_UI_HIDDEN (20): UI no longer visible -> evict reconstructible streaming cache &
+//   persist PSO cache while preserving warm resume quality tier (no forced anomaly downgrade).
+// - TRIM_MEMORY_BACKGROUND (40+): Background LMK / Android 17 Memory Limiter candidate ->
+//   aggressive eviction, PSO persistence, scratch shrink, and RenderGraphGovernor anomaly step-down.
+// - Legacy < 20 (RUNNING_MODERATE=5, RUNNING_LOW=10, RUNNING_CRITICAL=15) remain safely mapped.
+[[nodiscard]] inline AndroidTrimPolicyAction evaluateAndroidTrimMemory(int32_t androidTrimLevel) noexcept {
+    AndroidTrimPolicyAction out{};
+    if (androidTrimLevel >= 40) {
+        out.mappedLevel = TrimLevel::Critical;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = true;
+        out.notifyMemoryAnomaly = true;
+        out.shrinkScratchBuffers = true;
+    } else if (androidTrimLevel >= 20) {
+        out.mappedLevel = TrimLevel::Moderate;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = true;
+        out.notifyMemoryAnomaly = false;
+        out.shrinkScratchBuffers = false;
+    } else if (androidTrimLevel >= 15) {
+        out.mappedLevel = TrimLevel::Critical;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = true;
+        out.notifyMemoryAnomaly = true;
+        out.shrinkScratchBuffers = true;
+    } else if (androidTrimLevel >= 10) {
+        out.mappedLevel = TrimLevel::Low;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = false;
+        out.notifyMemoryAnomaly = false;
+        out.shrinkScratchBuffers = false;
+    } else if (androidTrimLevel >= 5) {
+        out.mappedLevel = TrimLevel::Moderate;
+        out.evictStreamingCache = true;
+        out.flushPsoCache = false;
+        out.notifyMemoryAnomaly = false;
+        out.shrinkScratchBuffers = false;
+    }
+    return out;
+}
+
 } // namespace ryokuen::core

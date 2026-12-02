@@ -1,17 +1,17 @@
-# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 14 Open-World Engine (`0.14.0-phase14`)
+# RYOKUEN HORIZON（緑苑ホライゾン）— Phase 15 Open-World Engine (`0.15.0-phase15`)
 
 Android 16〜17+（基準端末：POCO F7 / Snapdragon 8s Gen 4 / Adreno 825 / HyperOS 3+）をターゲットとした、ネイティブ C++20/C11 + Vulkan 1.3 モジュラー Render Graph 搭載一人称オープンワールド 3D ゲームエンジン。
 
 ## ドキュメント
 - ストーリー・5 地区都市構成・ルックデブ仕様：[docs/WORLD_AND_STORY_DESIGN.md](docs/WORLD_AND_STORY_DESIGN.md)
 - システムアーキテクチャ・Vulkan 1.3 Render Graph・セキュリティ監査：[docs/ARCHITECTURE_AND_GRAPHICS.md](docs/ARCHITECTURE_AND_GRAPHICS.md)
-- サプライチェーン構成（CycloneDX 1.5 SBOM v15）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
+- サプライチェーン構成（CycloneDX 1.5 SBOM v16）：[sbom/ryokuen-horizon.cdx.json](sbom/ryokuen-horizon.cdx.json)
 
-## Phase 14 実装済みコア機能（`0.14.0-phase14`）
-- **真のゼロアロケーション `noexcept` Top-32 動的ライト選別＆車両ブレーキ灯 2.4x フレア＋歩行者緊急退避ボーン連動（`Q117:A`）**：`scene_lighting_culler.cpp` から毎フレーム `std::vector` 確保を完全排除し固定スタック Top-32 挿入配列へ置換（OOM `std::terminate` リスク根絶）。`dynamic_entity.vert` で発光ランプへの車体塗装色乗算を除外し、プレイヤー／NPC 制動時にリアテールライトバー（`2.4x`）および動的赤色スポットコーン（`2.35x`・到達距離 `+4.5m`）を連動増光。歩行者 16 ボーン計算に緊急車両回避時の高速歩幅・前傾ポーズを接続。
-- **単一スレッド FIFO 非同期セーブワーカー＆Android 17 QPR2 `ApplicationExitInfo` 起動時自己診断（`Q118:A`, `Q120:A`）**：`AsyncSaveDispatcher.java` で `onPause()`／Verdict 確定時の 3 回 `fsync()` を UI スレッドから完全分離（防御的クローン・FIFO 順序保証・`onDestroy()` 1500ms フラッシュ・失敗時 HUD `[SAVE:ERR]` 表示）。`AnomalyProfilerBridge.java` が起動時に `getHistoricalProcessExitReasons()` で直前の `REASON_LOW_MEMORY` / `REASON_MEMORY_LIMITER`（`"MemoryLimiter:AnonSwap"`）を検知し自動で省メモリ起動へ移行（`device_bench_poco_f7.sh` も `REASON_MEMORY_LIMITER` / `lowMemoryExits` 監視対応）。
-- **Android 公式ゲームパッドトリガー／D-Pad＆Android 17 Desktop Windowing 外部キーボード統合入力（`Q119:A`）**：`DesktopGamepadInputMapper.java` でアナログトリガー（`AXIS_RTRIGGER`/`AXIS_GAS`・`AXIS_LTRIGGER`/`AXIS_BRAKE`・`KEYCODE_BUTTON_R2`/`L2`）・D-Pad Hat・外部キーボード（WASD/矢印＋機能キー、同時押し相殺、OS ショートカット非奪取）を統合し、`onWindowFocusChanged(false)` / `onPause()` 時の全入力ゼロクリアで暴走を防止。
-- **Phase 1〜13 基盤継承**：空/路面/フォグ物理一貫化＆ゼロ UBO 稲妻イラディアンス、固定空間グリッド＆反応型交通クラクション/歩行者回避、Save Schema v4（FIPS 180-4 SHA-256＋コライダ安全車両復元）、単調 `"RGEN"` v1 `.gen` 昇格ロック、動的 SSR `[4..32]`、Triangular-PDF OLED ディザ、GGX Ray-Query、AAudio `EXCLUSIVE`→`SHARED`、Zero-Sync-Hazard `kFramesInFlight = 2`、Save Vault v3（`ML-DSA-65`）、16KB ELF/`GNU_RELRO`。
+## Phase 15 実装済みコア機能（`0.15.0-phase15`）
+- **Vulkan スワップチェーン同期準拠・ゼロ汚染時間履歴リセット＆RT Arena BLAS スクラッチ二重化（`Q122:A`）**：Khronos 公式 Swapchain Semaphore Reuse 仕様に従い `renderFinishedSems_` をスワップチェーン画像数分確保・`imageIndex` 添字へ移行。`shouldResetTemporalUpscaleHistory()` でリサイズ／SGSR2↔TAAU 切替／8m 超テレポート／急旋回を検知し、`shaders/sgsr2_upscale.comp` でリセット時 `PrevHistoryOutput` 参照と `mix()` を短絡して未初期化 VRAM 由来 `NaN * 0.0` 汚染を排除。`vk_raytracing.cpp` の Arena BLAS スクラッチバッファを `kFramesInFlight` 二重化。
+- **マニフェスト連動・自己検証型 `RYKPSO1` PSO キャッシュ封筒（`Q123:A`）**：`pso_cache_envelope.hpp` が 32B `VkPipelineCacheHeaderVersionOne`（`vendorID`/`deviceID`/`pipelineCacheUUID`）および `integrity.sha256` ダイジェスト連動 FIPS 180-4 SHA-256 を定数時間検証し、OTA ドライバ更新・シェーダ更新・破損キャッシュを `vkCreatePipelineCache` 呼出前にフェイルクローズ破棄してクリーン再構築。
+- **Android 17 二段階 `onTrimMemory(20/40)`・有限指数バックオフ `DeviceLostRecoveryController`・JNI 信頼境界サニタイズ＆正式 CMake オプション（`Q124:A`, `Q125:A`）**：`TRIM_MEMORY_UI_HIDDEN (20)`（キャッシュ解放＋PSO 先行保存・品質維持）と `TRIM_MEMORY_BACKGROUND (40+)`（積極解放＋スクラッチ収縮＋`RenderGraphGovernor` 降格）を分離。`VK_ERROR_DEVICE_LOST` 復帰を最大 3 回（`0.5s→1.5s→4.0s`）＋永久セーフ停止＆テレメトリ `DevLostRec=n/3` へ制限し、`nativeSetInput` 入口で全 `jfloat` を `std::isfinite`/範囲クランプ、`CMakeLists.txt` に正式な `RYOKUEN_ENABLE_VK_VALIDATION` / `RYOKUEN_ENABLE_APA_MARKERS` オプションを定義。
+- **Phase 1〜14 基盤継承**：固定スタック Top-32 動的ライト選別＆2.4x ブレーキ灯フレア＋歩行者回避骨格、単一スレッド FIFO `AsyncSaveDispatcher`、Android 17 QPR2 `ApplicationExitInfo` 自己診断、ゲームパッドトリガー/D-Pad＋デスクトップキーボード統合、Save Schema v4＋単調 `"RGEN"` 昇格ロック、動的 SSR `[4..32]`、Triangular-PDF OLED ディザ、GGX Ray-Query、AAudio `EXCLUSIVE`→`SHARED`、16KB ELF/`GNU_RELRO`。
 
 ## ビルド＆全 5 品質ゲート検証
 ```bash

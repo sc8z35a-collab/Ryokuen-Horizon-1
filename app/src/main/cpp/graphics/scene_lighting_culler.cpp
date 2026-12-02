@@ -1178,4 +1178,41 @@ float computeLightningSurfaceIrradianceHost(float flashIntensity,
     return std::clamp(diffTerm + specTerm, 0.0f, 12.0f);
 }
 
+bool shouldResetTemporalUpscaleHistory(const TemporalUpscaleResetInput& input) noexcept {
+    if (!input.prevHistoryValid) {
+        return true;
+    }
+    if (input.prevUsedSgsr2 != input.currUsedSgsr2) {
+        return true;
+    }
+    if (input.currDisplayWidth == 0U || input.currDisplayHeight == 0U ||
+        input.prevDisplayWidth != input.currDisplayWidth ||
+        input.prevDisplayHeight != input.currDisplayHeight) {
+        return true;
+    }
+    auto finiteVec3 = [](const math::Vec3& v) noexcept {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    if (!finiteVec3(input.prevCameraPos) || !finiteVec3(input.currCameraPos) ||
+        !finiteVec3(input.prevCameraForward) || !finiteVec3(input.currCameraForward)) {
+        return true;
+    }
+    const math::Vec3 delta = input.currCameraPos - input.prevCameraPos;
+    const float distSq = math::dot(delta, delta);
+    if (!std::isfinite(distSq) || distSq > (8.0f * 8.0f)) {
+        return true; // Save restore, vehicle summon (>18m), or discontinuous teleport
+    }
+    const float prevLenSq = math::dot(input.prevCameraForward, input.prevCameraForward);
+    const float currLenSq = math::dot(input.currCameraForward, input.currCameraForward);
+    if (prevLenSq <= 1e-6f || currLenSq <= 1e-6f) {
+        return true;
+    }
+    const math::Vec3 prevDir = input.prevCameraForward * (1.0f / std::sqrt(prevLenSq));
+    const math::Vec3 currDir = input.currCameraForward * (1.0f / std::sqrt(currLenSq));
+    if (math::dot(prevDir, currDir) < 0.35f) {
+        return true; // Abrupt >~70 deg camera cut invalidating temporal reprojection
+    }
+    return false;
+}
+
 } // namespace ryokuen::graphics

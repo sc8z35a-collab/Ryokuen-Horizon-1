@@ -295,6 +295,21 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     ssrU.stepParams[0] = std::clamp(rgSchedule.ssrMaxSteps, kMinHiZSsrSteps, kMaxHiZSsrSteps);
     std::memcpy(compBase + 4U * kComputeSlotStride, &ssrU, sizeof(ssrU));
 
+    // Phase 15 (Q122:A): Unified temporal upscaler reset guard (post-resize, SGSR2<->TAAU switch, >8m teleport, snap)
+    const bool resetUpscaleHistory = shouldResetTemporalUpscaleHistory({
+        prevUpscaleHistoryValid_,
+        prevUsedSgsr2_,
+        rgSchedule.useSgsr2Upscaler,
+        prevDisplayWidth_,
+        prevDisplayHeight_,
+        w,
+        h,
+        prevCameraPos_,
+        cameraPos,
+        prevCameraForward_,
+        cleanCamFwd
+    });
+
     Sgsr2UniformsGpu sgsrU{};
     sgsrU.renderSize[0] = renderW; sgsrU.renderSize[1] = renderH;
     sgsrU.displaySize[0] = w; sgsrU.displaySize[1] = h;
@@ -304,8 +319,8 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     std::memcpy(sgsrU.clipToPrevClip, clipToPrevClip.m.data(), 64U);
     sgsrU.preExposure = 1.0f; sgsrU.cameraFovAngleHor = 70.0f * math::kDegToRad * logicalAspect;
     sgsrU.cameraNear = 0.12f; sgsrU.minLerpContribution = 0.08f;
-    sgsrU.sameCameraFrmNum = (totalFrameCounter_ == 0U) ? 0U : 1U;
-    sgsrU.reset = (totalFrameCounter_ == 0U) ? 1U : 0U;
+    sgsrU.sameCameraFrmNum = resetUpscaleHistory ? 0U : 1U;
+    sgsrU.reset = resetUpscaleHistory ? 1U : 0U;
     std::memcpy(compBase + 5U * kComputeSlotStride, &sgsrU, sizeof(sgsrU));
 
     TaauUniformsGpu taauU{};
@@ -314,7 +329,7 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     taauU.invRenderSize[0] = 1.0f / static_cast<float>(renderW); taauU.invRenderSize[1] = 1.0f / static_cast<float>(renderH);
     taauU.invDisplaySize[0] = 1.0f / static_cast<float>(w); taauU.invDisplaySize[1] = 1.0f / static_cast<float>(h);
     taauU.blendAlpha = 0.12f; taauU.varianceGamma = 1.25f;
-    taauU.resetHistory = (totalFrameCounter_ == 0U) ? 1U : 0U;
+    taauU.resetHistory = resetUpscaleHistory ? 1U : 0U;
     std::memcpy(compBase + 6U * kComputeSlotStride, &taauU, sizeof(taauU));
 
     // Preserve previous-frame viewProj & camera motion before overwriting prevViewProj_ (Q91:A, Q93:A)
@@ -1090,14 +1105,18 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     }
     vkEndCommandBuffer(cmd);
 
+    if (imageIndex >= renderFinishedSems_.size() || renderFinishedSems_[imageIndex] == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkSemaphore presentWaitSem = renderFinishedSems_[imageIndex];
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1U, &imageAvailableSems_[currentFrame_], &waitStage, 1U, &cmd, 1U, &renderFinishedSems_[currentFrame_]};
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1U, &imageAvailableSems_[currentFrame_], &waitStage, 1U, &cmd, 1U, &presentWaitSem};
     if (vkQueueSubmit(graphicsQueue_, 1U, &si, inFlightFences_[currentFrame_]) == VK_ERROR_DEVICE_LOST) {
         deviceLost_ = true;
         return false;
     }
 
-    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1U, &renderFinishedSems_[currentFrame_], 1U, &swapchain_, &imageIndex, nullptr};
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1U, &presentWaitSem, 1U, &swapchain_, &imageIndex, nullptr};
     VkResult presRes = vkQueuePresentKHR(graphicsQueue_, &pi);
     if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR) {
         ++consecutiveOutOfDateCount_;
@@ -1114,7 +1133,11 @@ bool VulkanTbdrRenderer::renderFrame(const math::Mat4& view,
     prevDrsRenderHeight_ = renderH;
     prevDrsHalfRenderWidth_ = halfRenderW;
     prevDrsHalfRenderHeight_ = halfRenderH;
+    prevDisplayWidth_ = w;
+    prevDisplayHeight_ = h;
+    prevUsedSgsr2_ = rgSchedule.useSgsr2Upscaler;
     prevHiZValid_ = true;
+    prevUpscaleHistoryValid_ = true;
 
     currentFrame_ = (currentFrame_ + 1U) % kFramesInFlight;
     ++totalFrameCounter_;

@@ -299,18 +299,24 @@ void VulkanRayQueryContext::initializeArenaBlasPool(VkPhysicalDevice physDevice,
                         &buildInfo, &maxSlotPrims, &sizeInfo);
 
     const VkDeviceSize scratchBytes = std::max<VkDeviceSize>(sizeInfo.buildScratchSize, 256ULL);
+    const VkDeviceSize totalScratchBytes = scratchBytes * kFramesInFlight;
     if (sizeInfo.accelerationStructureSize == 0ULL ||
-        scratchBytes + sizeInfo.accelerationStructureSize > ArenaBlasBudgetPlanner::kMaxArenaBlasTotalBytes) {
+        totalScratchBytes + sizeInfo.accelerationStructureSize > ArenaBlasBudgetPlanner::kMaxArenaBlasTotalBytes) {
         return;
     }
 
-    if (!createRtBuffer(physDevice, device, scratchBytes,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, arenaBlasScratchBuf_)) {
-        return;
+    for (uint32_t f = 0U; f < kFramesInFlight; ++f) {
+        if (!createRtBuffer(physDevice, device, scratchBytes,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, arenaBlasScratchBufs_[f])) {
+            for (uint32_t prev = 0U; prev < f; ++prev) {
+                destroyRtBuffer(device, arenaBlasScratchBufs_[prev]);
+            }
+            return;
+        }
     }
 
-    VkDeviceSize usedBytes = scratchBytes;
+    VkDeviceSize usedBytes = totalScratchBytes;
     for (uint32_t i = 0U; i < kMaxArenaBlasSlots; ++i) {
         if (usedBytes + sizeInfo.accelerationStructureSize > ArenaBlasBudgetPlanner::kMaxArenaBlasTotalBytes) {
             break;
@@ -630,10 +636,10 @@ void VulkanRayQueryContext::recordBuildTlasAndDispatch(
         return;
     }
 
-    // 1. Async per-slot Arena BLAS build (max 1 closest unbuilt cell/frame, inline on GPU without stalls, Q74:A)
+    // 1. Async per-slot Arena BLAS build (max 1 closest unbuilt cell/frame, inline on GPU without stalls, Q74:A, Q122:A)
     bool builtArenaBlasThisFrame = false;
     if (allocatedArenaBlasSlots_ > 0U && arenaVbAddr_ != 0ULL && arenaIbAddr_ != 0ULL &&
-        arenaBlasScratchBuf_.deviceAddress != 0ULL) {
+        arenaBlasScratchBufs_[f].deviceAddress != 0ULL) {
         const auto jobs = arenaBlasPlanner_.planBuilds(
             cameraPos, arenaSlots, frameIndex, 1U, allocatedArenaBlasSlots_);
         if (!jobs.empty()) {
@@ -662,7 +668,7 @@ void VulkanRayQueryContext::recordBuildTlasAndDispatch(
                 blasBuild.dstAccelerationStructure = arenaBlas_[job.slotIndex];
                 blasBuild.geometryCount = 1U;
                 blasBuild.pGeometries = &geom;
-                blasBuild.scratchData.deviceAddress = arenaBlasScratchBuf_.deviceAddress;
+                blasBuild.scratchData.deviceAddress = arenaBlasScratchBufs_[f].deviceAddress;
 
                 VkAccelerationStructureBuildRangeInfoKHR blasRange{};
                 blasRange.primitiveCount = job.indexCount / 3U;
@@ -823,7 +829,9 @@ void VulkanRayQueryContext::shutdown(VkDevice device) noexcept {
         for (uint32_t i = 0U; i < kMaxArenaBlasSlots; ++i) {
             destroyRtBuffer(device, arenaBlasBufs_[i]);
         }
-        destroyRtBuffer(device, arenaBlasScratchBuf_);
+        for (uint32_t f = 0U; f < kFramesInFlight; ++f) {
+            destroyRtBuffer(device, arenaBlasScratchBufs_[f]);
+        }
         for (uint32_t f = 0U; f < kFramesInFlight; ++f) {
             destroyRtBuffer(device, rtParamsUbos_[f]);
             destroyRtBuffer(device, tlasInstancesBufs_[f]);

@@ -3,6 +3,8 @@
 #include "../core/math.hpp"
 #include "city_generator.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -21,6 +23,30 @@ struct PlayerInputState {
     bool cycleWeather{false};
     bool advanceTimeFast{false};
 };
+
+// Phase 15 (Q125:A): C++ JNI trust-boundary input sanitizer rejecting NaN/Inf and clamping ranges.
+[[nodiscard]] inline float sanitizeFiniteInputFloat(float v, float lo, float hi) noexcept {
+    if (!std::isfinite(v)) {
+        return 0.0f;
+    }
+    return std::clamp(v, lo, hi);
+}
+
+[[nodiscard]] inline PlayerInputState sanitizePlayerInput(const PlayerInputState& raw) noexcept {
+    PlayerInputState clean{};
+    clean.moveForward = sanitizeFiniteInputFloat(raw.moveForward, -1.0f, 1.0f);
+    clean.moveRight = sanitizeFiniteInputFloat(raw.moveRight, -1.0f, 1.0f);
+    clean.lookDeltaYaw = sanitizeFiniteInputFloat(raw.lookDeltaYaw, -1.5f, 1.5f);
+    clean.lookDeltaPitch = sanitizeFiniteInputFloat(raw.lookDeltaPitch, -1.5f, 1.5f);
+    clean.gyroYawRate = sanitizeFiniteInputFloat(raw.gyroYawRate, -12.0f, 12.0f);
+    clean.gyroPitchRate = sanitizeFiniteInputFloat(raw.gyroPitchRate, -12.0f, 12.0f);
+    clean.sprint = raw.sprint;
+    clean.crouch = raw.crouch;
+    clean.toggleVehicle = raw.toggleVehicle;
+    clean.cycleWeather = raw.cycleWeather;
+    clean.advanceTimeFast = raw.advanceTimeFast;
+    return clean;
+}
 
 struct WeatherCycleState {
     float timeOfDayHours{20.5f}; // Default: Rainy neon evening showcasing HDR & puddles

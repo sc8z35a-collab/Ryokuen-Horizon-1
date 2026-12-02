@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 15,
+  "version": 16,
   "metadata": {
-    "timestamp": "2026-12-02T06:06:00Z",
+    "timestamp": "2026-12-02T06:52:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.14.0-phase14",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Zero-Allocation noexcept Fixed Top-32 Dynamic Urban Light Culler, Un-Tinted Vehicle Lamps + 2.4x Braking Crimson Taillight Bar & Spot-Cone Flare + Pedestrian Panic-Dodge 16-Bone Evasion Animation, Single-Thread FIFO AsyncSaveDispatcher (zero UI-thread fsync ANR + bounded onDestroy flush + [SAVE:ERR]), Android 17 QPR2 ApplicationExitInfo Startup LMK/REASON_MEMORY_LIMITER Self-Diagnosis, Official Gamepad Analog Triggers/D-Pad & Android 17 Desktop Windowing Keyboard Input with Focus-Loss Failsafe Reset, Sky/Road/Fog Physical Coherence & Zero-UBO Lightning Irradiance, Zero-Alloc Spatial Grid & Reactive Traffic/Pedestrian AI, Save Schema v4 (FIPS 180-4 SHA-256 + collider-safe vehicle spawn), Monotonic RGEN v1 .gen Upgrade Lock, Dynamic Hi-Z SSR [4..32], Triangular-PDF OLED Dithering, Instance-Tagged GGX Ray-Query Reflections, Lock-Free Multi-Emitter NPC Traffic Doppler + AAudio EXCLUSIVE->SHARED Fallback, Zero-Sync-Hazard kFramesInFlight=2 double-buffering, Zero-Reallocation DRS, and Android 17 PQC ML-DSA-65 Save Vault v3."
+      "version": "0.15.0-phase15",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Khronos Per-Swapchain-Image Present Semaphores, Zero-Poison SGSR 2.0/TAAU Unified Temporal Reset Guard & Double-Buffered RT Arena BLAS Scratch, Self-Verifying RYKPSO1 PSO Cache Envelope (VkPipelineCacheHeaderVersionOne UUID + Manifest-Coupled FIPS 180-4 SHA-256), Android 17 Two-Tier onTrimMemory(20/40), Bounded Exponential-Backoff DeviceLostRecoveryController, C++ JNI Trust-Boundary Input Sanitizer, Formal CMake Validation/APA Toggles, Zero-Allocation Top-32 Dynamic Urban Light Culler, Un-Tinted Lamps & 2.4x Brake-Light Flare + Pedestrian Panic-Dodge Animation, Single-Thread FIFO AsyncSaveDispatcher, Android 17 QPR2 ApplicationExitInfo Diagnosis, Official Gamepad Triggers/D-Pad & Desktop Keyboard Input, Save Schema v4 + Monotonic RGEN v1 Lock, and Android 17 PQC ML-DSA-65 Save Vault v3."
     }
   },
   "components": [
@@ -28,12 +28,12 @@
     {
       "type": "library",
       "name": "SnapdragonGameStudios/snapdragon-gsr",
-      "version": "2.0.0-commit-d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e-drs-subrect",
+      "version": "2.0.0-commit-d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e-drs-subrect-zero-poison",
       "scope": "required",
-      "description": "Qualcomm Snapdragon Game Super Resolution 2.0 (BSD-3-Clause) temporal upscaling compute shaders ported to Vulkan 1.3 GLSL 460 with Phase 8 integer-clamped Zero-Reallocation DRS sub-rect reads (shaders/sgsr2_upscale.comp).",
+      "description": "Qualcomm Snapdragon Game Super Resolution 2.0 (BSD-3-Clause) temporal upscaling compute shaders ported to Vulkan 1.3 GLSL 460 with Phase 8 integer-clamped Zero-Reallocation DRS sub-rect reads and Phase 15 zero-poison reset history bypass (shaders/sgsr2_upscale.comp).",
       "licenses": [{ "license": { "id": "BSD-3-Clause" } }],
       "hashes": [
-        { "alg": "SHA-256", "content": "6093a9f3f170cad23f22a6b23603b1b01e6686b2cb9378fd48aa6ef655c16cad" }
+        { "alg": "SHA-256", "content": "d41d997e6f0f1ee5ad11cfa76aa1b6e0ea3354d195165c6b57cc8ffc157f4a08" }
       ],
       "externalReferences": [{ "type": "vcs", "url": "https://github.com/SnapdragonGameStudios/snapdragon-gsr" }]
     },
