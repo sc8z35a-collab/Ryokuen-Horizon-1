@@ -38,6 +38,7 @@ struct CockpitTelemetry {
     bool absOrDriftActive{false};
     float lastImpactSpeedMs{0.0f};
     bool hitTrafficVehicle{false};
+    bool brakingActive{false}; // True when brake pedal or handbrake is active (Q117:A)
 };
 
 // Raycast 4-wheel suspension + simplified Pacejka Magic Formula tire model

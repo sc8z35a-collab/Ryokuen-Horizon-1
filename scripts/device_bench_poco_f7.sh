@@ -160,7 +160,8 @@ exit_txt = read_text(exit_path)
 val_errors = len(re.findall(r"VUID-|Validation Error", log_txt))
 val_warnings = len(re.findall(r"Validation Warning", log_txt))
 integrity_errors = len(re.findall(r"Startup integrity failure|SHA-256 integrity mismatch|Rejected unsafe relative asset path", log_txt))
-mem_limiter_kills = len(re.findall(r"MemoryLimiter", exit_txt))
+mem_limiter_kills = len(re.findall(r"REASON_MEMORY_LIMITER|MemoryLimiter", exit_txt))
+low_memory_kills = len(re.findall(r"REASON_LOW_MEMORY", exit_txt))
 
 def extract_ms(pattern, text):
     m = re.search(pattern, text)
@@ -203,6 +204,7 @@ report = {
     "vulkanValidationWarnings": val_warnings,
     "assetIntegrityErrors": integrity_errors,
     "memoryLimiterExits": mem_limiter_kills,
+    "lowMemoryExits": low_memory_kills,
     "gfxinfoFrameTimeMs": {
         "p50": p50,
         "p90": p90,

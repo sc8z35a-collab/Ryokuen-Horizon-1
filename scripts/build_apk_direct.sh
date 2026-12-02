@@ -57,18 +57,20 @@ sed 's/<manifest /<manifest package="com.ryokuen.horizon" /' \
     --manifest "${MERGED_MANIFEST}" \
     --min-sdk-version 35 \
     --target-sdk-version 36 \
-    --version-code 13 \
-    --version-name "0.13.0-phase13" \
+    --version-code 14 \
+    --version-name "0.14.0-phase14" \
     -A "${ROOT_DIR}/app/src/main/assets" \
     --auto-add-overlay \
     -o "${APK_BASE}" \
     "${RES_DIR}/res.zip"
 
-echo "[Direct APK 4/6] Compiling Java 17 host shell (MainActivity + KeystoreSaveVault + HapticsEngine + AnomalyProfilerBridge) & dexing..."
+echo "[Direct APK 4/6] Compiling Java 17 host shell (MainActivity + KeystoreSaveVault + AsyncSaveDispatcher + DesktopGamepadInputMapper + HapticsEngine + AnomalyProfilerBridge) & dexing..."
 javac --release 17 -Xlint:all -Werror \
     -cp "${PLATFORM_JAR}" \
     -d "${JAVA_CLASSES_DIR}" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/security/KeystoreSaveVault.java" \
+    "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/security/AsyncSaveDispatcher.java" \
+    "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/input/DesktopGamepadInputMapper.java" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/haptics/HapticsEngine.java" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/telemetry/AnomalyProfilerBridge.java" \
     "${ROOT_DIR}/app/src/main/java/com/ryokuen/horizon/MainActivity.java"

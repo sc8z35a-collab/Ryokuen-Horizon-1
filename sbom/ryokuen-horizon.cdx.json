@@ -2,14 +2,14 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7f4d2e90-81c4-4a3f-9d12-5e9a3c1f0804",
-  "version": 14,
+  "version": 15,
   "metadata": {
-    "timestamp": "2026-12-02T05:45:00Z",
+    "timestamp": "2026-12-02T06:06:00Z",
     "component": {
       "type": "application",
       "name": "Ryokuen-Horizon",
-      "version": "0.13.0-phase13",
-      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Sky/Road/Fog Physical Coherence (unobstructed lunar/starfield/FBM storm sky LUT, underpass dry-asphalt shelter masking, zero-UBO-expansion storm lightning surface & 3D froxel fog irradiance coupling), Zero-Allocation Fixed-Capacity Spatial Hash Grid + Reactive NPC Traffic Emergency Braking & Dual-Tone Horn Audio + Pedestrian High-Speed Vehicle Evasion, Save Schema v4 (built-in FIPS 180-4 SHA-256 inner digest + collider-safe vehicle pose persistence + v1/v2/v3 migration), Monotonic RGEN v1 .gen Upgrade-Lock Sentinel (.gen + .gen.bak blocking post-upgrade legacy 8-byte downgrade fail-closed), Dynamic Thermal-Coupled Hi-Z SSR Step Budgets ([4..32]), Bit-Depth-Aware Triangular-PDF OLED Dithering, Instance-Tagged GGX Ray-Query Reflections, Lock-Free Multi-Emitter NPC Traffic Doppler + AAudio EXCLUSIVE->SHARED Fallback, Zero-Sync-Hazard kFramesInFlight=2 double-buffering, Zero-Reallocation DRS (1.0..0.65), and Android 17 PQC ML-DSA-65 Save Vault v3."
+      "version": "0.14.0-phase14",
+      "description": "First-person open-world 3D game engine targeting Android 16-17+ / Vulkan 1.3+ (POCO F7 baseline) with Zero-Allocation noexcept Fixed Top-32 Dynamic Urban Light Culler, Un-Tinted Vehicle Lamps + 2.4x Braking Crimson Taillight Bar & Spot-Cone Flare + Pedestrian Panic-Dodge 16-Bone Evasion Animation, Single-Thread FIFO AsyncSaveDispatcher (zero UI-thread fsync ANR + bounded onDestroy flush + [SAVE:ERR]), Android 17 QPR2 ApplicationExitInfo Startup LMK/REASON_MEMORY_LIMITER Self-Diagnosis, Official Gamepad Analog Triggers/D-Pad & Android 17 Desktop Windowing Keyboard Input with Focus-Loss Failsafe Reset, Sky/Road/Fog Physical Coherence & Zero-UBO Lightning Irradiance, Zero-Alloc Spatial Grid & Reactive Traffic/Pedestrian AI, Save Schema v4 (FIPS 180-4 SHA-256 + collider-safe vehicle spawn), Monotonic RGEN v1 .gen Upgrade Lock, Dynamic Hi-Z SSR [4..32], Triangular-PDF OLED Dithering, Instance-Tagged GGX Ray-Query Reflections, Lock-Free Multi-Emitter NPC Traffic Doppler + AAudio EXCLUSIVE->SHARED Fallback, Zero-Sync-Hazard kFramesInFlight=2 double-buffering, Zero-Reallocation DRS, and Android 17 PQC ML-DSA-65 Save Vault v3."
     }
   },
   "components": [

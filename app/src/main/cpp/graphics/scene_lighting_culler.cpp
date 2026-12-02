@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <vector>
 
 namespace ryokuen::graphics {
 
@@ -167,19 +166,39 @@ uint32_t buildDynamicUrbanLightList(
     const float wetBoost = 1.0f + std::clamp(rainWetness, 0.0f, 1.0f) * 0.35f;
     const float urbanScale = (0.42f + 0.88f * nightFactor) * wetBoost;
 
-    std::vector<RankedLight> candidates;
-    candidates.reserve(heroLights.size() + vehicleInstances.size() * 2U + 40U);
+    std::array<RankedLight, 32> topLights{};
+    uint32_t topCount = 0U;
+
+    auto isBetterRank = [](const RankedLight& a, const RankedLight& b) noexcept -> bool {
+        if (a.score != b.score) {
+            return a.score < b.score;
+        }
+        return a.tieKey < b.tieKey;
+    };
 
     auto pushCandidate = [&](const math::Vec3& pos, float radius,
                              float r, float g, float b, float intensity,
                              const math::Vec3& spotDir, float cosOuterHalfAngle,
-                             float priorityWeight, uint64_t tieKey) {
+                             float priorityWeight, uint64_t tieKey) noexcept {
         const float dist = math::length(pos - cameraPos);
-        if (dist > radius + 165.0f) {
+        if (!std::isfinite(dist) || dist > radius + 165.0f) {
             return;
         }
         const bool visible = sphereIntersectsFrustum(frustum, pos, radius);
         const float visWeight = visible ? 0.45f : 1.0f;
+        const float score = (dist + 1.0f) * visWeight * priorityWeight;
+        if (!std::isfinite(score)) {
+            return;
+        }
+
+        // Fast reject before building CityLightGpu if stack Top-K buffer is full and worse than tail
+        if (topCount == cap) {
+            const auto& worst = topLights[topCount - 1U];
+            if (score > worst.score || (score == worst.score && tieKey >= worst.tieKey)) {
+                return;
+            }
+        }
+
         world::CityLightGpu cl{};
         cl.posRadius[0] = pos.x;
         cl.posRadius[1] = pos.y;
@@ -194,10 +213,24 @@ uint32_t buildDynamicUrbanLightList(
         cl.spotDirCosAngle[1] = nSpot.y;
         cl.spotDirCosAngle[2] = nSpot.z;
         cl.spotDirCosAngle[3] = cosOuterHalfAngle;
-        candidates.push_back({cl, (dist + 1.0f) * visWeight * priorityWeight, tieKey});
+
+        const RankedLight item{cl, score, tieKey};
+        uint32_t insertPos = topCount;
+        while (insertPos > 0U && isBetterRank(item, topLights[insertPos - 1U])) {
+            if (insertPos < cap) {
+                topLights[insertPos] = topLights[insertPos - 1U];
+            }
+            --insertPos;
+        }
+        if (insertPos < cap) {
+            topLights[insertPos] = item;
+            if (topCount < cap) {
+                ++topCount;
+            }
+        }
     };
 
-    // 1. Player (index 0) and NPC vehicle directional headlights (-Z forward cone) & crimson taillights (+Z rear cone, Q86:A)
+    // 1. Player (index 0) and NPC vehicle directional headlights (-Z forward cone) & crimson taillights (+Z rear cone, Q86:A, Q117:A)
     constexpr float kHeadlightCosOuter = 0.898794f; // cos(26 deg) focused forward beam
     constexpr float kTaillightCosOuter = 0.573576f; // cos(55 deg) broad crimson rear glow
     constexpr math::Vec3 kIsotropicDir{0.0f, -1.0f, 0.0f};
@@ -209,8 +242,12 @@ uint32_t buildDynamicUrbanLightList(
         const math::Vec3 rearDir = math::normalize({v.currModel[8], v.currModel[9], v.currModel[10]});
         const math::Vec3 fwdDir = -rearDir;
         const bool isPlayer = (i == 0U);
+        const bool isBraking = ((v.meta[1] & 4U) != 0U);
         const float headIntensity = (isPlayer ? 28.0f : 18.0f) * (0.65f + 0.75f * nightFactor) * wetBoost;
-        const float tailIntensity = (isPlayer ? 13.0f : 8.5f) * (0.70f + 0.65f * nightFactor) * wetBoost;
+        const float baseTail = (isPlayer ? 13.0f : 8.5f) * (0.70f + 0.65f * nightFactor) * wetBoost;
+        const float tailIntensity = isBraking ? std::min(baseTail * 2.35f, 48.0f) : baseTail;
+        const float tailRadius = (isPlayer ? 14.0f : 9.5f) + (isBraking ? 4.5f : 0.0f);
+        const float tailPriority = (isPlayer ? 0.22f : 0.85f) * (isBraking ? 0.78f : 1.0f);
 
         // Place emitter right at bumper lens and tilt beam slightly downward toward wet asphalt
         const math::Vec3 headPos = pos + fwdDir * 2.35f + math::Vec3{0.0f, 0.78f, 0.0f};
@@ -222,10 +259,10 @@ uint32_t buildDynamicUrbanLightList(
                       0.94f, 0.96f, 1.00f, headIntensity,
                       headBeamDir, kHeadlightCosOuter,
                       isPlayer ? 0.12f : 0.65f, 0x10000ULL + static_cast<uint64_t>(i) * 2ULL);
-        pushCandidate(tailPos, isPlayer ? 14.0f : 9.5f,
-                      1.00f, 0.08f, 0.12f, tailIntensity,
+        pushCandidate(tailPos, tailRadius,
+                      1.00f, isBraking ? 0.12f : 0.08f, isBraking ? 0.09f : 0.12f, tailIntensity,
                       tailBeamDir, kTaillightCosOuter,
-                      isPlayer ? 0.22f : 0.85f, 0x10001ULL + static_cast<uint64_t>(i) * 2ULL);
+                      tailPriority, 0x10001ULL + static_cast<uint64_t>(i) * 2ULL);
     }
 
     // 2. Active 3x3 streamed district streetlamps & neon beacons (isotropic point lights)
@@ -270,19 +307,10 @@ uint32_t buildDynamicUrbanLightList(
                       0.85f, 0x20000ULL + static_cast<uint64_t>(i));
     }
 
-    std::sort(candidates.begin(), candidates.end(),
-              [](const RankedLight& a, const RankedLight& b) {
-                  if (a.score != b.score) {
-                      return a.score < b.score;
-                  }
-                  return a.tieKey < b.tieKey;
-              });
-
-    const uint32_t outCount = static_cast<uint32_t>(std::min<size_t>(candidates.size(), cap));
-    for (uint32_t i = 0U; i < outCount; ++i) {
-        outLights[i] = candidates[i].light;
+    for (uint32_t i = 0U; i < topCount; ++i) {
+        outLights[i] = topLights[i].light;
     }
-    return outCount;
+    return topCount;
 }
 
 float computeSpotConeAttenuation(const math::Vec3& lightPos,

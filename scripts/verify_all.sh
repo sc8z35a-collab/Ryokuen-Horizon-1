@@ -72,18 +72,25 @@ echo " [4/5] Direct Android Debug & Stripped Release APK Gate"
 echo "============================================================"
 ./scripts/build_apk_direct.sh
 
-# Live JVM AES-256-GCM cryptographic self-test of KeystoreSaveVault RGEN v1 .gen counter & monotonic upgrade lock (Q110:A, Q115:A)
+# Live JVM cryptographic & host-shell self-test: KeystoreSaveVault RGEN lock + AsyncSaveDispatcher + AnomalyProfilerBridge + DesktopGamepadInputMapper (Q110:A, Q115:A, Q118:A-Q121:A)
 if command -v java >/dev/null 2>&1; then
     RGEN_TEST_DIR="${ROOT_DIR}/build/direct-apk/rgen-test"
     rm -rf "${RGEN_TEST_DIR}"
     mkdir -p "${RGEN_TEST_DIR}"
     cat > "${RGEN_TEST_DIR}/RgenCodecSelfTest.java" <<'JAVA'
+import android.app.ApplicationExitInfo;
+import com.ryokuen.horizon.input.DesktopGamepadInputMapper;
+import com.ryokuen.horizon.security.AsyncSaveDispatcher;
 import com.ryokuen.horizon.security.KeystoreSaveVault;
+import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
@@ -148,7 +155,6 @@ public final class RgenCodecSelfTest {
         File genFile = new File(tempDir, "autosave.gen");
         File genBakFile = new File(tempDir, "autosave.gen.bak");
 
-        // 6a. First read of legacy 8B .gen succeeds AND immediately upgrades both .gen and .gen.bak to 44B RGEN v1
         writeRaw(genFile, legacy.array());
         KeystoreSaveVault.GenerationReadResult mig = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
         if (mig.tampered || !mig.migratedLegacy || mig.generation != 19L) {
@@ -157,56 +163,121 @@ public final class RgenCodecSelfTest {
         if (genFile.length() != 44L || !genBakFile.exists() || genBakFile.length() != 44L) {
             throw new AssertionError("Expected 44B .gen & .gen.bak after migration");
         }
-
-        // 6b. Second read returns upgraded generation without re-migrating
         KeystoreSaveVault.GenerationReadResult postMig = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
         if (postMig.tampered || postMig.migratedLegacy || postMig.generation != 19L) {
             throw new AssertionError("Post-migration read mismatch");
         }
-
-        // 6c. Plaintext downgrade attack (overwriting .gen back to legacy 8B after upgrade) MUST fail closed
         byte[] savedPrimary44 = Files.readAllBytes(genFile.toPath());
         writeRaw(genFile, legacy.array());
-        KeystoreSaveVault.GenerationReadResult downgradeRes = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
-        if (!downgradeRes.tampered) {
+        if (!KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key).tampered) {
             throw new AssertionError("Post-upgrade legacy 8B downgrade was NOT rejected fail-closed!");
         }
-
-        // 6d. Single-file primary .gen deletion while .gen.bak survives MUST fail closed
         if (!genFile.delete()) {
             throw new AssertionError("Failed to delete test .gen");
         }
-        KeystoreSaveVault.GenerationReadResult deletedRes = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
-        if (!deletedRes.tampered) {
+        if (!KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key).tampered) {
             throw new AssertionError("Primary .gen deletion was NOT rejected fail-closed!");
         }
-
-        // 6e. Domain-separated AAD replay (copying primary .gen over .gen.bak) MUST fail closed
         writeRaw(genFile, savedPrimary44);
         writeRaw(genBakFile, savedPrimary44);
-        KeystoreSaveVault.GenerationReadResult domainReplayRes = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
-        if (!domainReplayRes.tampered) {
+        if (!KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key).tampered) {
             throw new AssertionError("Primary->Backup AAD domain replay was NOT rejected fail-closed!");
         }
-
-        // 6f. Monotonic write + crash split heal (primary=26, bak=25 -> heals to 26) + rollback rejection (primary=24 < bak=26)
         if (!KeystoreSaveVault.writeAuthenticatedGenerationFloor(tempDir, "autosave", 25L, key)) {
             throw new AssertionError("writeAuthenticatedGenerationFloor(25) failed");
         }
-        byte[] primary26 = KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 26L, key);
-        writeRaw(genFile, primary26);
+        writeRaw(genFile, KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 26L, key));
         KeystoreSaveVault.GenerationReadResult healed = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
         if (healed.tampered || healed.generation != 26L) {
             throw new AssertionError("Split-write heal failed: gen=" + healed.generation + " tampered=" + healed.tampered);
         }
-        byte[] primary24 = KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 24L, key);
-        writeRaw(genFile, primary24);
-        KeystoreSaveVault.GenerationReadResult rolledBack = KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key);
-        if (!rolledBack.tampered) {
+        writeRaw(genFile, KeystoreSaveVault.encodeAuthenticatedGenerationBlob("autosave", 24L, key));
+        if (!KeystoreSaveVault.readAndEnforceGenerationFloor(tempDir, "autosave", key).tampered) {
             throw new AssertionError("Primary rollback (24 < bak 26) was NOT rejected fail-closed!");
         }
 
-        System.out.println("[SaveVault RGEN Gate] AES-256-GCM .gen round-trip, tamper, cross-slot AAD, monotonic upgrade lock & 8B downgrade rejection PASSED.");
+        // 7. Phase 14 (Q118:A, Q120:A) AsyncSaveDispatcher FIFO order, defensive clone, failure isolation & bounded flush
+        AsyncSaveDispatcher dispatcher = new AsyncSaveDispatcher();
+        List<Integer> observedOrder = Collections.synchronizedList(new ArrayList<>());
+        byte[] mutableBuf = new byte[] { 1 };
+        for (int i = 1; i <= 5; i++) {
+            mutableBuf[0] = (byte) i;
+            final int expectedSeq = i;
+            boolean enqueued = dispatcher.enqueueSave("autosave", mutableBuf, (slot, data) -> {
+                if (expectedSeq == 1) {
+                    try { Thread.sleep(8L); } catch (InterruptedException ignored) {}
+                }
+                observedOrder.add((int) data[0]);
+                return expectedSeq != 3; // Inject single failure on save #3
+            });
+            if (!enqueued) {
+                throw new AssertionError("enqueueSave failed for seq=" + i);
+            }
+            mutableBuf[0] = (byte) 99; // Mutate caller buffer immediately to prove defensive clone
+        }
+        if (!dispatcher.flushAndShutdown(1500L)) {
+            throw new AssertionError("AsyncSaveDispatcher failed to flush within 1500ms");
+        }
+        if (observedOrder.size() != 5 || observedOrder.get(0) != 1 || observedOrder.get(4) != 5) {
+            throw new AssertionError("FIFO save order violated: " + observedOrder);
+        }
+        if (dispatcher.getCompletedSaveCount() != 4L || dispatcher.getFailedSaveCount() != 1L || dispatcher.hasLastSaveFailed()) {
+            throw new AssertionError("Unexpected save counters: ok=" + dispatcher.getCompletedSaveCount()
+                    + " fail=" + dispatcher.getFailedSaveCount() + " lastFail=" + dispatcher.hasLastSaveFailed());
+        }
+        if (dispatcher.enqueueSave("autosave", new byte[] { 7 }, (s, d) -> true)) {
+            throw new AssertionError("Post-shutdown enqueueSave must be rejected");
+        }
+
+        // 8. Phase 14 (Q118:A) Android 17 QPR2 ApplicationExitInfo classifier
+        if (AnomalyProfilerBridge.classifyExitReason(17, "cgroup limit", 17) != AnomalyProfilerBridge.ExitDiagnosis.MEMORY_LIMITER) {
+            throw new AssertionError("Explicit REASON_MEMORY_LIMITER not classified");
+        }
+        if (AnomalyProfilerBridge.classifyExitReason(ApplicationExitInfo.REASON_OTHER, "MemoryLimiter:AnonSwap", -1)
+                != AnomalyProfilerBridge.ExitDiagnosis.MEMORY_LIMITER) {
+            throw new AssertionError("MemoryLimiter:AnonSwap description not classified");
+        }
+        if (AnomalyProfilerBridge.classifyExitReason(ApplicationExitInfo.REASON_LOW_MEMORY, "lmk", -1)
+                != AnomalyProfilerBridge.ExitDiagnosis.LOW_MEMORY) {
+            throw new AssertionError("REASON_LOW_MEMORY not classified");
+        }
+        if (AnomalyProfilerBridge.classifyExitReason(ApplicationExitInfo.REASON_EXIT_SELF, "clean exit", -1)
+                != AnomalyProfilerBridge.ExitDiagnosis.NORMAL) {
+            throw new AssertionError("Normal exit misclassified");
+        }
+
+        // 9. Phase 14 (Q119:A) DesktopGamepadInputMapper triggers, keyboard WASD cancellation, NaN clamp & focus-loss reset
+        DesktopGamepadInputMapper mapper = new DesktopGamepadInputMapper();
+        mapper.updateGamepadMotion(0.05f, -0.05f, 0f, 0f, 0f, 0f, 0.80f, 0f, 0f, 0f);
+        if (Math.abs(mapper.getEffectiveMoveForward() - 0.80f) > 1e-4f || Math.abs(mapper.getEffectiveMoveRight()) > 1e-4f) {
+            throw new AssertionError("Analog RTRIGGER throttle or stick deadzone failed");
+        }
+        mapper.updateGamepadMotion(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0.65f);
+        if (Math.abs(mapper.getEffectiveMoveForward() - (-0.65f)) > 1e-4f) {
+            throw new AssertionError("AXIS_BRAKE reverse/brake mapping failed");
+        }
+        mapper.updateGamepadMotion(Float.NaN, Float.POSITIVE_INFINITY, Float.NaN, Float.NEGATIVE_INFINITY,
+                0f, 0f, Float.NaN, 0f, 0f, 0f);
+        if (!Float.isFinite(mapper.getEffectiveMoveForward()) || !Float.isFinite(mapper.getEffectiveMoveRight())) {
+            throw new AssertionError("NaN/Inf gamepad axis was not sanitized");
+        }
+        mapper.setKeyForward(true);
+        mapper.setKeyBackward(true);
+        mapper.setKeySprint(true);
+        mapper.setKeyHandbrake(true);
+        if (Math.abs(mapper.getEffectiveMoveForward()) > 1e-4f || !mapper.isSprintActive() || !mapper.isCrouchOrHandbrakeActive()) {
+            throw new AssertionError("Opposite keyboard key cancellation or modifier state failed");
+        }
+        mapper.setKeyBackward(false);
+        mapper.setGamepadR2(true);
+        mapper.triggerVehicleToggle();
+        mapper.resetAllOnFocusLoss();
+        if (mapper.getEffectiveMoveForward() != 0f || mapper.getEffectiveMoveRight() != 0f ||
+                mapper.isSprintActive() || mapper.isCrouchOrHandbrakeActive() || mapper.consumeVehicleTogglePulse()) {
+            throw new AssertionError("Focus-loss failsafe reset leaked active input state");
+        }
+
+        System.out.println("[Phase 14 Host JVM Gate] RGEN upgrade lock + AsyncSaveDispatcher FIFO + ExitInfo diagnosis + Desktop/Gamepad input PASSED.");
     }
 }
 JAVA
@@ -262,5 +333,5 @@ PY
 done
 
 echo "============================================================"
-echo " ALL 5 PHASE 13 QUALITY GATES PASSED"
+echo " ALL 5 PHASE 14 QUALITY GATES PASSED"
 echo "============================================================"

@@ -306,6 +306,7 @@ void VehiclePhysics::step(float dtSeconds,
     cockpit_.engineRpm = 900.0f + gearFrac * 6300.0f + throttle * 350.0f;
     cockpit_.lateralG = accelLat / kGravity;
     cockpit_.absOrDriftActive = (std::fabs(alphaRear) > 0.18f || input.handbrake);
+    cockpit_.brakingActive = (brake > 0.05f || input.handbrake);
 }
 
 math::Vec3 VehiclePhysics::cockpitEyePosition() const noexcept {

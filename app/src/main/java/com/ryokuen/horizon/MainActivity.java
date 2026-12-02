@@ -31,20 +31,23 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.ryokuen.horizon.haptics.HapticsEngine;
+import com.ryokuen.horizon.input.DesktopGamepadInputMapper;
+import com.ryokuen.horizon.security.AsyncSaveDispatcher;
 import com.ryokuen.horizon.security.KeystoreSaveVault;
 import com.ryokuen.horizon.telemetry.AnomalyProfilerBridge;
 
 /**
- * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 13).
+ * Ryokuen Horizon Android 16-17+ Native Vulkan Host Activity (Phase 14).
  * - Offline-first (NO INTERNET/dangerous permissions; normal VIBRATE only).
- * - Sky/Road/Fog Physical Coherence (unobstructed sky LUT, underpass dry-asphalt shelter, zero-UBO lightning irradiance)
- *   + Zero-Alloc Spatial Grid & Reactive Traffic Emergency Braking/Horn & Pedestrian Vehicle Evasion
- *   + Save Schema v4 (FIPS 180-4 SHA-256 + collider-safe vehicle pose) + Monotonic RGEN v1 .gen Upgrade Lock.
+ * - Non-blocking FIFO AsyncSaveDispatcher (zero UI-thread fsync ANR + bounded onDestroy flush + [SAVE:ERR]),
+ *   Android 17 QPR2 ApplicationExitInfo startup LMK/REASON_MEMORY_LIMITER self-diagnosis & safe-mode streaming,
+ *   Official Android Gamepad analog triggers (RTRIGGER/GAS, LTRIGGER/BRAKE, L2/R2, D-Pad Hat) & Android 17
+ *   Desktop Windowing keyboard input with focus-loss failsafe reset.
  * - Android 16 BasicEnvelopeBuilder velocity-scaled haptics + Android 17 PQC ML-DSA-65 Save Vault,
  *   Background Audio Hardening + AAudio hot-plug recovery, dynamic WindowInsets
  *   (displayCutout | captionBar | systemGestures), density/fontScale config continuity & TRIGGER_TYPE_ANOMALY.
  * - Android Game State API (GameManager.setGameState) synchronized with 3x3 arena streaming state.
- * - Act 5 three-branch verdict HUD panel + tamper-recovery status banner.
+ * - Act 5 three-branch verdict HUD panel + tamper-recovery / exit-diagnosis status banner.
  */
 public final class MainActivity extends Activity
         implements SurfaceHolder.Callback, Choreographer.FrameCallback, SensorEventListener {
@@ -89,15 +92,20 @@ public final class MainActivity extends Activity
     private LinearLayout actionsPanel;
     private LinearLayout verdictPanel;
     private KeystoreSaveVault saveVault;
+    private AsyncSaveDispatcher asyncSaveDispatcher;
     private HapticsEngine hapticsEngine;
     private AnomalyProfilerBridge anomalyProfilerBridge;
     private GameManager gameManager;
     private SensorManager sensorManager;
     private Sensor gyroSensor;
 
+    private final DesktopGamepadInputMapper inputMapper = new DesktopGamepadInputMapper();
+
     private int lastGameStateMode = -1;
     private boolean lastGameStateLoading = false;
     private String vaultStatusTag = "";
+    private String exitStatusTag = "";
+    private boolean hudFastTimeToggle = false;
 
     private int movePointerId = -1;
     private float moveOriginX = 0f;
@@ -106,17 +114,8 @@ public final class MainActivity extends Activity
     private float lastLookX = 0f;
     private float lastLookY = 0f;
 
-    private float moveForward = 0f;
-    private float moveRight = 0f;
-    private float lookDeltaYaw = 0f;
-    private float lookDeltaPitch = 0f;
     private float gyroYawRate = 0f;
     private float gyroPitchRate = 0f;
-    private boolean sprintActive = false;
-    private boolean crouchActive = false;
-    private boolean vehicleTogglePulse = false;
-    private boolean weatherCyclePulse = false;
-    private boolean fastTimeHeld = false;
     private long lastHudUpdateMs = 0L;
     private long lastDriftHapticMs = 0L;
 
@@ -125,6 +124,7 @@ public final class MainActivity extends Activity
         super.onCreate(savedInstanceState);
 
         saveVault = new KeystoreSaveVault(this);
+        asyncSaveDispatcher = new AsyncSaveDispatcher();
         hapticsEngine = new HapticsEngine(this);
         anomalyProfilerBridge = new AnomalyProfilerBridge();
         gameManager = getSystemService(GameManager.class);
@@ -152,6 +152,16 @@ public final class MainActivity extends Activity
             }
         });
 
+        // Android 17 QPR2 ApplicationExitInfo startup LMK / REASON_MEMORY_LIMITER self-diagnosis (Q118:A)
+        AnomalyProfilerBridge.ExitDiagnosis prevExit = anomalyProfilerBridge.inspectPreviousExitReason(this);
+        if (prevExit == AnomalyProfilerBridge.ExitDiagnosis.MEMORY_LIMITER && engineHandle != 0L) {
+            nativeOnMemoryAnomaly(engineHandle);
+            exitStatusTag = "[EXIT:MEMLIM] ";
+        } else if (prevExit == AnomalyProfilerBridge.ExitDiagnosis.LOW_MEMORY && engineHandle != 0L) {
+            nativeOnMemoryAnomaly(engineHandle);
+            exitStatusTag = "[EXIT:LMK] ";
+        }
+
         KeystoreSaveVault.LoadResult loadRes = saveVault.loadWithDiagnostics("autosave");
         if (loadRes.plaintext != null && engineHandle != 0L) {
             boolean restored = nativeRestoreSave(engineHandle, loadRes.plaintext);
@@ -171,6 +181,23 @@ public final class MainActivity extends Activity
 
         buildAdaptiveLayout();
         configureEdgeToEdgeImmersive();
+    }
+
+    private String buildDiagnosticPrefix() {
+        String saveErr = (asyncSaveDispatcher != null && asyncSaveDispatcher.hasLastSaveFailed())
+                ? "[SAVE:ERR] "
+                : "";
+        return exitStatusTag + vaultStatusTag + saveErr;
+    }
+
+    private void enqueueAutosaveFromEngine() {
+        if (engineHandle == 0L || asyncSaveDispatcher == null) {
+            return;
+        }
+        byte[] payload = nativeSerializeSave(engineHandle);
+        if (payload != null) {
+            asyncSaveDispatcher.enqueueSave("autosave", payload, saveVault::saveAtomic);
+        }
     }
 
     private void updateGameState(boolean isLoading, int mode) {
@@ -208,10 +235,7 @@ public final class MainActivity extends Activity
             if (verdictPanel != null) {
                 verdictPanel.setVisibility(View.GONE);
             }
-            byte[] payload = nativeSerializeSave(engineHandle);
-            if (payload != null) {
-                saveVault.saveAtomic("autosave", payload);
-            }
+            enqueueAutosaveFromEngine();
         }
     }
 
@@ -231,7 +255,7 @@ public final class MainActivity extends Activity
         hudTelemetryView.setBackgroundColor(Color.argb(128, 10, 16, 24));
         hudTelemetryView.setPadding(18, 10, 18, 10);
         hudTelemetryView.setTextSize(11f);
-        hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + "Phase 13 SkyFlash+ReactiveAI+SaveV4+RgenLock Ready");
+        hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + "Phase 14 ZeroAllocLights+AsyncSave+DesktopInput Ready");
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -242,29 +266,28 @@ public final class MainActivity extends Activity
         actionsPanel = new LinearLayout(this);
         actionsPanel.setOrientation(LinearLayout.HORIZONTAL);
         actionsPanel.addView(createHudButton("SCAN", v -> {
-            if (engineHandle != 0L) {
-                nativeTriggerScanPulse(engineHandle);
-            }
+            inputMapper.triggerScanPulse();
             hapticsEngine.playUiClick();
         }));
         actionsPanel.addView(createHudButton("WEATHER", v -> {
-            weatherCyclePulse = true;
+            inputMapper.triggerWeatherCycle();
             hapticsEngine.playUiClick();
         }));
         actionsPanel.addView(createHudButton("DRIVE", v -> {
-            vehicleTogglePulse = true;
+            inputMapper.triggerVehicleToggle();
             hapticsEngine.playGearShiftPulse();
         }));
         actionsPanel.addView(createHudButton("DRIFT/CR", v -> {
-            crouchActive = !crouchActive;
+            inputMapper.toggleCrouch();
             hapticsEngine.playUiClick();
         }));
         actionsPanel.addView(createHudButton("SPRINT", v -> {
-            sprintActive = !sprintActive;
+            inputMapper.toggleHudSprint();
             hapticsEngine.playUiClick();
         }));
         actionsPanel.addView(createHudButton("TIME+", v -> {
-            fastTimeHeld = !fastTimeHeld;
+            hudFastTimeToggle = !hudFastTimeToggle;
+            inputMapper.setHudFastTimeHeld(hudFastTimeToggle);
             hapticsEngine.playUiClick();
         }));
 
@@ -385,15 +408,15 @@ public final class MainActivity extends Activity
                     float y = event.getY(i);
                     if (id == movePointerId) {
                         float maxRadius = Math.max(view.getHeight() * 0.16f, 120f);
-                        moveRight = clamp((x - moveOriginX) / maxRadius, -1f, 1f);
-                        moveForward = clamp((moveOriginY - y) / maxRadius, -1f, 1f);
+                        float fwd = clamp((moveOriginY - y) / maxRadius, -1f, 1f);
+                        float right = clamp((x - moveOriginX) / maxRadius, -1f, 1f);
+                        inputMapper.setTouchMove(fwd, right);
                     } else if (id == lookPointerId) {
                         float dx = x - lastLookX;
                         float dy = y - lastLookY;
                         lastLookX = x;
                         lastLookY = y;
-                        lookDeltaYaw += dx * 0.0038f;
-                        lookDeltaPitch -= dy * 0.0032f;
+                        inputMapper.addTouchLookDelta(dx * 0.0038f, -dy * 0.0032f);
                     }
                 }
                 return true;
@@ -403,8 +426,7 @@ public final class MainActivity extends Activity
             case MotionEvent.ACTION_CANCEL: {
                 if (pointerId == movePointerId || action == MotionEvent.ACTION_CANCEL) {
                     movePointerId = -1;
-                    moveForward = 0f;
-                    moveRight = 0f;
+                    inputMapper.clearTouchMove();
                 }
                 if (pointerId == lookPointerId || action == MotionEvent.ACTION_CANCEL) {
                     lookPointerId = -1;
@@ -418,14 +440,22 @@ public final class MainActivity extends Activity
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
-        if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
-                event.getAction() == MotionEvent.ACTION_MOVE) {
-            moveRight = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_X), 0.12f);
-            moveForward = -applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Y), 0.12f);
-            float rx = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Z), 0.12f);
-            float ry = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_RZ), 0.12f);
-            lookDeltaYaw += rx * 0.045f;
-            lookDeltaPitch -= ry * 0.035f;
+        final int src = event.getSource();
+        final boolean isJoystickOrDpad =
+                ((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) ||
+                ((src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD);
+        if (isJoystickOrDpad && event.getAction() == MotionEvent.ACTION_MOVE) {
+            inputMapper.updateGamepadMotion(
+                    event.getAxisValue(MotionEvent.AXIS_X),
+                    event.getAxisValue(MotionEvent.AXIS_Y),
+                    event.getAxisValue(MotionEvent.AXIS_Z),
+                    event.getAxisValue(MotionEvent.AXIS_RZ),
+                    event.getAxisValue(MotionEvent.AXIS_HAT_X),
+                    event.getAxisValue(MotionEvent.AXIS_HAT_Y),
+                    event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+                    event.getAxisValue(MotionEvent.AXIS_GAS),
+                    event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+                    event.getAxisValue(MotionEvent.AXIS_BRAKE));
             return true;
         }
         return super.onGenericMotionEvent(event);
@@ -433,27 +463,95 @@ public final class MainActivity extends Activity
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if ((event.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
+        final int src = event.getSource();
+        if (((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) ||
+                ((src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD)) {
             if (keyCode == KeyEvent.KEYCODE_BUTTON_Y) {
-                vehicleTogglePulse = true;
-                hapticsEngine.playGearShiftPulse();
+                if (event.getRepeatCount() == 0) {
+                    inputMapper.triggerVehicleToggle();
+                    hapticsEngine.playGearShiftPulse();
+                }
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_X) {
-                weatherCyclePulse = true;
-                hapticsEngine.playUiClick();
+                if (event.getRepeatCount() == 0) {
+                    inputMapper.triggerWeatherCycle();
+                    hapticsEngine.playUiClick();
+                }
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
-                sprintActive = true;
+                inputMapper.setGamepadSprint(true);
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_R1) {
-                if (engineHandle != 0L) {
-                    nativeTriggerScanPulse(engineHandle);
+                if (event.getRepeatCount() == 0) {
+                    inputMapper.triggerScanPulse();
+                    hapticsEngine.playUiClick();
                 }
-                hapticsEngine.playUiClick();
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
-                crouchActive = !crouchActive;
+                if (event.getRepeatCount() == 0) {
+                    inputMapper.toggleCrouch();
+                }
                 return true;
+            } else if (keyCode == KeyEvent.KEYCODE_BUTTON_R2) {
+                inputMapper.setGamepadR2(true);
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_BUTTON_L2) {
+                inputMapper.setGamepadL2(true);
+                return true;
+            }
+        }
+
+        // Android 17 Desktop Windowing / external keyboard controls (never swallow OS Meta/Alt/Ctrl shortcuts, Q119:A)
+        if ((src & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD &&
+                !event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_W:
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    inputMapper.setKeyForward(true);
+                    return true;
+                case KeyEvent.KEYCODE_S:
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    inputMapper.setKeyBackward(true);
+                    return true;
+                case KeyEvent.KEYCODE_A:
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    inputMapper.setKeyLeft(true);
+                    return true;
+                case KeyEvent.KEYCODE_D:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    inputMapper.setKeyRight(true);
+                    return true;
+                case KeyEvent.KEYCODE_SHIFT_LEFT:
+                case KeyEvent.KEYCODE_SHIFT_RIGHT:
+                    inputMapper.setKeySprint(true);
+                    return true;
+                case KeyEvent.KEYCODE_SPACE:
+                case KeyEvent.KEYCODE_C:
+                    inputMapper.setKeyHandbrake(true);
+                    return true;
+                case KeyEvent.KEYCODE_H:
+                    inputMapper.setKeyFastTime(true);
+                    return true;
+                case KeyEvent.KEYCODE_E:
+                    if (event.getRepeatCount() == 0) {
+                        inputMapper.triggerVehicleToggle();
+                        hapticsEngine.playGearShiftPulse();
+                    }
+                    return true;
+                case KeyEvent.KEYCODE_F:
+                    if (event.getRepeatCount() == 0) {
+                        inputMapper.triggerScanPulse();
+                        hapticsEngine.playUiClick();
+                    }
+                    return true;
+                case KeyEvent.KEYCODE_T:
+                    if (event.getRepeatCount() == 0) {
+                        inputMapper.triggerWeatherCycle();
+                        hapticsEngine.playUiClick();
+                    }
+                    return true;
+                default:
+                    break;
             }
         }
         return super.onKeyDown(keyCode, event);
@@ -461,11 +559,46 @@ public final class MainActivity extends Activity
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
-            sprintActive = false;
-            return true;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BUTTON_L1:
+                inputMapper.setGamepadSprint(false);
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_R2:
+                inputMapper.setGamepadR2(false);
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_L2:
+                inputMapper.setGamepadL2(false);
+                return true;
+            case KeyEvent.KEYCODE_W:
+            case KeyEvent.KEYCODE_DPAD_UP:
+                inputMapper.setKeyForward(false);
+                return true;
+            case KeyEvent.KEYCODE_S:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                inputMapper.setKeyBackward(false);
+                return true;
+            case KeyEvent.KEYCODE_A:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                inputMapper.setKeyLeft(false);
+                return true;
+            case KeyEvent.KEYCODE_D:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                inputMapper.setKeyRight(false);
+                return true;
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT:
+                inputMapper.setKeySprint(false);
+                return true;
+            case KeyEvent.KEYCODE_SPACE:
+            case KeyEvent.KEYCODE_C:
+                inputMapper.setKeyHandbrake(false);
+                return true;
+            case KeyEvent.KEYCODE_H:
+                inputMapper.setKeyFastTime(false);
+                return true;
+            default:
+                return super.onKeyUp(keyCode, event);
         }
-        return super.onKeyUp(keyCode, event);
     }
 
     @Override
@@ -508,16 +641,20 @@ public final class MainActivity extends Activity
     public void doFrame(long frameTimeNanos) {
         if (!running) return;
         if (engineHandle != 0L && surfaceReady) {
+            if (inputMapper.consumeScanPulse()) {
+                nativeTriggerScanPulse(engineHandle);
+            }
             nativeSetInput(engineHandle,
-                    moveForward, moveRight,
-                    lookDeltaYaw, lookDeltaPitch,
+                    inputMapper.getEffectiveMoveForward(),
+                    inputMapper.getEffectiveMoveRight(),
+                    inputMapper.consumeLookDeltaYaw(),
+                    inputMapper.consumeLookDeltaPitch(),
                     gyroYawRate, gyroPitchRate,
-                    sprintActive, crouchActive,
-                    vehicleTogglePulse, weatherCyclePulse, fastTimeHeld);
-            lookDeltaYaw = 0f;
-            lookDeltaPitch = 0f;
-            vehicleTogglePulse = false;
-            weatherCyclePulse = false;
+                    inputMapper.isSprintActive(),
+                    inputMapper.isCrouchOrHandbrakeActive(),
+                    inputMapper.consumeVehicleTogglePulse(),
+                    inputMapper.consumeWeatherCyclePulse(),
+                    inputMapper.isFastTimeHeld());
 
             int frameFlags = nativeRenderFrame(engineHandle);
             long nowMs = System.currentTimeMillis();
@@ -546,15 +683,27 @@ public final class MainActivity extends Activity
 
             if (nowMs - lastHudUpdateMs >= 400L) {
                 lastHudUpdateMs = nowMs;
-                hudTelemetryView.setText("RYOKUEN HORIZON // " + vaultStatusTag + nativeGetTelemetryJson(engineHandle));
+                hudTelemetryView.setText("RYOKUEN HORIZON // " + buildDiagnosticPrefix() + nativeGetTelemetryJson(engineHandle));
             }
         }
         Choreographer.getInstance().postFrameCallback(this);
     }
 
+    private void resetTransientInputs() {
+        movePointerId = -1;
+        lookPointerId = -1;
+        gyroYawRate = 0f;
+        gyroPitchRate = 0f;
+        hudFastTimeToggle = false;
+        inputMapper.resetAllOnFocusLoss();
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) {
+            resetTransientInputs();
+        }
         // Android 17 Background Audio Hardening: restrict AAudio strictly to focused foreground state (Q67:A)
         setForegroundAudioActive(hasFocus);
     }
@@ -578,17 +727,14 @@ public final class MainActivity extends Activity
         running = false;
         activityResumed = false;
         Choreographer.getInstance().removeFrameCallback(this);
+        resetTransientInputs();
         if (sensorManager != null) {
             sensorManager.unregisterListener(this);
         }
         setForegroundAudioActive(false);
         updateGameState(false, GameState.MODE_NONE);
-        if (engineHandle != 0L) {
-            byte[] payload = nativeSerializeSave(engineHandle);
-            if (payload != null) {
-                saveVault.saveAtomic("autosave", payload);
-            }
-        }
+        // Serialize in memory on UI thread (~us) and offload 3x fsync KeystoreSaveVault to FIFO worker (Q118:A, Q120:A)
+        enqueueAutosaveFromEngine();
         super.onPause();
     }
 
@@ -611,6 +757,9 @@ public final class MainActivity extends Activity
     @Override
     protected void onDestroy() {
         setForegroundAudioActive(false);
+        if (asyncSaveDispatcher != null) {
+            asyncSaveDispatcher.flushAndShutdown(1500L);
+        }
         if (engineHandle != 0L) {
             nativeDestroy(engineHandle);
             engineHandle = 0L;
@@ -620,9 +769,5 @@ public final class MainActivity extends Activity
 
     private static float clamp(float v, float lo, float hi) {
         return Math.max(lo, Math.min(hi, v));
-    }
-
-    private static float applyDeadzone(float v, float deadzone) {
-        return (Math.abs(v) < deadzone) ? 0f : v;
     }
 }

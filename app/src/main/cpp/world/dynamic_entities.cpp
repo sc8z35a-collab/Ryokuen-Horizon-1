@@ -213,12 +213,15 @@ void DynamicEntitySceneSync::buildFrameData(const VehiclePhysics& playerCar,
 
     for (size_t i = 0; i < totalCars; ++i) {
         math::Mat4 curr{};
+        bool braking = false;
         if (i == 0U) {
             curr = composeTransform(playerCar.position(), playerCar.yaw(),
                                     playerCar.pitchBodyRoll(), playerCar.rollBodyLean());
+            braking = playerCar.cockpit().brakingActive;
         } else {
             const auto& tv = traffic[i - 1U];
             curr = composeTransform(tv.position, tv.headingRad);
+            braking = tv.emergencyBraking || tv.stoppedAtSignal || (tv.speedMs < 1.2f);
         }
         const bool hadPrev = (prevVehicleModels_[i].m[15] > 0.5f &&
                               (std::fabs(prevVehicleModels_[i].m[12]) + std::fabs(prevVehicleModels_[i].m[14]) > 1e-3f));
@@ -230,12 +233,12 @@ void DynamicEntitySceneSync::buildFrameData(const VehiclePhysics& playerCar,
         const auto& col = kCarPalette[i % kCarPalette.size()];
         std::memcpy(inst.colorTint, col.data(), 16U);
         inst.meta[0] = 0U;
-        inst.meta[1] = 2U; // headlights active
+        inst.meta[1] = 2U | (braking ? 4U : 0U); // bit1=headlights active, bit2=brake lights flaring (Q117:A)
         vehicleInstances_[i] = inst;
         prevVehicleModels_[i] = curr;
     }
 
-    // 2. Pedestrians: instanced transforms + 16-bone procedural walking & umbrella palettes
+    // 2. Pedestrians: instanced transforms + 16-bone procedural walking, panic-dodge & umbrella palettes (Q117:A)
     const auto& peds = crowd.pedestrians();
     const size_t totalPeds = std::min<size_t>(peds.size(), kMaxDynamicPedestrians);
     pedestrianInstances_.resize(totalPeds);
@@ -259,33 +262,41 @@ void DynamicEntitySceneSync::buildFrameData(const VehiclePhysics& playerCar,
         inst.colorTint[2] = 0.85f;
         inst.colorTint[3] = 1.0f;
         inst.meta[0] = 1U;
-        inst.meta[1] = p.holdingUmbrella ? 1U : 0U;
+        inst.meta[1] = (p.holdingUmbrella ? 1U : 0U) | (p.evadingVehicle ? 2U : 0U);
         pedestrianInstances_[i] = inst;
         prevPedModels_[i] = curr;
 
-        // Populate 16-bone procedural walk cycle & umbrella deployment palette
+        // Populate 16-bone procedural walk / panic-evasion sprint cycle & umbrella deployment palette
         const size_t baseBone = i * kBonesPerPedestrian;
-        const float walkPhase = elapsedSeconds * 5.2f * p.speedMultiplier + static_cast<float>(p.id) * 0.85f;
-        const float strideAngle = std::sin(walkPhase) * 0.42f;
-        const float bobY = std::fabs(std::cos(walkPhase)) * 0.045f;
+        const float cadence = p.evadingVehicle ? 10.5f : 5.2f;
+        const float maxStrideRad = p.evadingVehicle ? 0.74f : 0.42f;
+        const float walkPhase = elapsedSeconds * cadence * p.speedMultiplier + static_cast<float>(p.id) * 0.85f;
+        const float strideAngle = std::sin(walkPhase) * maxStrideRad;
+        const float bobY = std::fabs(std::cos(walkPhase)) * (p.evadingVehicle ? 0.075f : 0.045f);
+        const math::Mat4 torsoMat = p.evadingVehicle
+            ? math::multiply(makeTranslation(0.0f, bobY + 0.90f, 0.0f),
+                             math::multiply(makeRotX(-0.26f), makeTranslation(0.0f, -0.90f, 0.0f)))
+            : makeTranslation(0.0f, bobY, 0.0f);
 
         boneMatrices_[baseBone + 0U] = makeTranslation(0.0f, bobY, 0.0f);
-        boneMatrices_[baseBone + 1U] = makeTranslation(0.0f, bobY, 0.0f);
-        boneMatrices_[baseBone + 2U] = makeTranslation(0.0f, bobY, 0.0f);
+        boneMatrices_[baseBone + 1U] = torsoMat;
+        boneMatrices_[baseBone + 2U] = torsoMat;
         boneMatrices_[baseBone + 3U] = math::multiply(makeTranslation(0.0f, 0.82f, 0.0f),
                                                       math::multiply(makeRotX(strideAngle), makeTranslation(0.0f, -0.82f, 0.0f)));
         boneMatrices_[baseBone + 4U] = math::multiply(makeTranslation(0.0f, 0.82f, 0.0f),
                                                       math::multiply(makeRotX(-strideAngle), makeTranslation(0.0f, -0.82f, 0.0f)));
+        const float armScale = p.evadingVehicle ? 1.15f : 0.75f;
         boneMatrices_[baseBone + 5U] = math::multiply(makeTranslation(0.0f, 1.32f, 0.0f),
-                                                      math::multiply(makeRotX(-strideAngle * 0.75f), makeTranslation(0.0f, -1.32f, 0.0f)));
-        boneMatrices_[baseBone + 6U] = p.holdingUmbrella
+                                                      math::multiply(makeRotX(-strideAngle * armScale), makeTranslation(0.0f, -1.32f, 0.0f)));
+        boneMatrices_[baseBone + 6U] = (p.holdingUmbrella && !p.evadingVehicle)
                                            ? math::multiply(makeTranslation(0.0f, 1.32f, 0.0f),
                                                             math::multiply(makeRotX(-0.95f), makeTranslation(0.0f, -1.32f, 0.0f)))
                                            : math::multiply(makeTranslation(0.0f, 1.32f, 0.0f),
-                                                            math::multiply(makeRotX(strideAngle * 0.75f), makeTranslation(0.0f, -1.32f, 0.0f)));
-        // Bone 14: Umbrella canopy (full scale when raining, collapsed to 0 when dry)
+                                                            math::multiply(makeRotX(strideAngle * armScale), makeTranslation(0.0f, -1.32f, 0.0f)));
+        // Bone 14: Umbrella canopy (full scale when raining, tilted during panic dodge, collapsed when dry)
         boneMatrices_[baseBone + 14U] = p.holdingUmbrella
-                                            ? makeTranslation(0.0f, bobY * 0.6f, 0.0f)
+                                            ? math::multiply(makeTranslation(0.0f, bobY * 0.6f, 0.0f),
+                                                             p.evadingVehicle ? makeRotX(-0.18f) : math::Mat4{})
                                             : makeScale(0.0f, 0.0f, 0.0f);
     }
 }

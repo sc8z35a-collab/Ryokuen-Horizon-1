@@ -2764,6 +2764,170 @@ void testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn() {
     RYK_CHECK(fps.inVehicle());
 }
 
+void testPhase14ZeroAllocTop32LightCullerAndBrakeFlare() {
+    using namespace ryokuen::graphics;
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    WorldStreamer streamer{};
+    streamer.update({0.0f, 1.7f, 0.0f});
+
+    // Build 64 hero lights + 2 vehicles (cruising vs braking) + streamed district lights (>100 total candidates)
+    std::vector<CityLightGpu> heroLights;
+    heroLights.reserve(65U);
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        CityLightGpu l{};
+        l.posRadius[0] = -40.0f + static_cast<float>(i % 8U) * 12.0f;
+        l.posRadius[1] = 6.0f;
+        l.posRadius[2] = -10.0f - static_cast<float>(i / 8U) * 14.0f;
+        l.posRadius[3] = 18.0f;
+        l.colorIntensity[0] = 0.2f;
+        l.colorIntensity[1] = 0.8f;
+        l.colorIntensity[2] = 1.0f;
+        l.colorIntensity[3] = 14.0f;
+        l.spotDirCosAngle[0] = 0.0f;
+        l.spotDirCosAngle[1] = -1.0f;
+        l.spotDirCosAngle[2] = 0.0f;
+        l.spotDirCosAngle[3] = -2.0f;
+        heroLights.push_back(l);
+    }
+    // Include an adversarial NaN light that must be rejected cleanly without tainting top-32 output
+    CityLightGpu badLight{};
+    badLight.posRadius[0] = std::numeric_limits<float>::quiet_NaN();
+    badLight.posRadius[3] = 20.0f;
+    heroLights.push_back(badLight);
+
+    auto makeVehicleInst = [](float x, float z, bool braking) {
+        DynamicInstanceGpu inst{};
+        Mat4 m{};
+        m.m[12] = x;
+        m.m[13] = 0.0f;
+        m.m[14] = z;
+        std::memcpy(inst.currModel, m.m.data(), 64U);
+        std::memcpy(inst.prevModel, m.m.data(), 64U);
+        inst.meta[0] = 0U;
+        inst.meta[1] = 2U | (braking ? 4U : 0U);
+        return inst;
+    };
+
+    const Vec3 camPos{0.0f, 1.7f, 0.0f};
+    const Mat4 view = lookAt(camPos, {0.0f, 1.7f, -20.0f}, {0.0f, 1.0f, 0.0f});
+    const Mat4 proj = perspectiveReverseZ(1.05f, 16.0f / 9.0f, 0.12f, 2000.0f);
+    const FrustumPlanes frustum = extractVulkanReverseZFrustum(multiply(proj, view));
+
+    // Compare identical vehicle position cruising vs braking
+    const std::array<DynamicInstanceGpu, 1> cruiseVeh{makeVehicleInst(0.0f, -12.0f, false)};
+    const std::array<DynamicInstanceGpu, 1> brakeVeh{makeVehicleInst(0.0f, -12.0f, true)};
+
+    std::array<CityLightGpu, 32> outCruise{};
+    std::array<CityLightGpu, 32> outBrake{};
+    const uint32_t countCruise = buildDynamicUrbanLightList(
+        camPos, frustum, 21.0f, 0.85f, heroLights, cruiseVeh, streamer, 32U, outCruise);
+    const uint32_t countBrake = buildDynamicUrbanLightList(
+        camPos, frustum, 21.0f, 0.85f, heroLights, brakeVeh, streamer, 32U, outBrake);
+
+    RYK_CHECK(countCruise == 32U && countBrake == 32U);
+
+    // Find crimson taillight cone (red-dominant spot with cosOuter ~0.57) in both outputs
+    auto findTailLight = [](const std::array<CityLightGpu, 32>& lights) -> CityLightGpu {
+        for (const auto& l : lights) {
+            if (l.spotDirCosAngle[3] > 0.4f && l.spotDirCosAngle[3] < 0.7f && l.colorIntensity[0] > 0.9f) {
+                return l;
+            }
+        }
+        return CityLightGpu{};
+    };
+    const CityLightGpu cruiseTail = findTailLight(outCruise);
+    const CityLightGpu brakeTail = findTailLight(outBrake);
+    RYK_CHECK(cruiseTail.colorIntensity[3] > 5.0f);
+    RYK_CHECK(brakeTail.colorIntensity[3] > cruiseTail.colorIntensity[3] * 1.8f);
+    RYK_CHECK(brakeTail.posRadius[3] > cruiseTail.posRadius[3] + 3.5f);
+
+    bool allFinite = true;
+    for (const auto& l : outBrake) {
+        if (!std::isfinite(l.posRadius[0]) || !std::isfinite(l.posRadius[3]) ||
+            !std::isfinite(l.colorIntensity[3]) || l.colorIntensity[3] > 48.0f) {
+            allFinite = false;
+            break;
+        }
+    }
+    RYK_CHECK(allFinite);
+}
+
+void testPhase14VehicleBrakeFlagAndPedestrianPanicDodgeAnimation() {
+    using namespace ryokuen::world;
+    using namespace ryokuen::math;
+
+    VehiclePhysics car{};
+    car.reset({0.0f, 0.0f, 10.0f}, 0.0f);
+
+    // 1. Pure throttle -> brakingActive == false
+    VehicleInput accelIn{};
+    accelIn.throttle = 0.8f;
+    car.step(1.0f / 30.0f, accelIn, 0.2f, {});
+    RYK_CHECK(!car.cockpit().brakingActive);
+
+    // 2. Brake pedal -> brakingActive == true
+    VehicleInput brakeIn{};
+    brakeIn.brake = 0.75f;
+    car.step(1.0f / 30.0f, brakeIn, 0.2f, {});
+    RYK_CHECK(car.cockpit().brakingActive);
+
+    // 3. Handbrake -> brakingActive == true
+    VehicleInput hbIn{};
+    hbIn.handbrake = true;
+    car.step(1.0f / 30.0f, hbIn, 0.2f, {});
+    RYK_CHECK(car.cockpit().brakingActive);
+
+    // 4. DynamicEntitySceneSync propagates braking bit (0x4) & panic-dodge pedestrian torso lean + flag (0x2)
+    CrowdTrafficSimulation calmSim{};
+    calmSim.initialize(8U, 4U);
+    calmSim.step(1.0f / 30.0f, 0U, {200.0f, 0.0f, 200.0f}, 0.0f);
+
+    DynamicEntitySceneSync calmSync{};
+    calmSync.buildFrameData(car, calmSim, 1.25f);
+    RYK_CHECK(!calmSync.vehicleInstances().empty());
+    RYK_CHECK((calmSync.vehicleInstances()[0].meta[1] & 4U) != 0U); // Player car braking flare active
+    RYK_CHECK((calmSync.pedestrianInstances()[0].meta[1] & 2U) == 0U); // Not evading
+    const Mat4 calmTorso = calmSync.pedestrianBoneMatrices()[1U];
+    RYK_CHECK(std::fabs(calmTorso.m[6]) < 1e-4f); // Upright torso (zero pitch sine)
+
+    // Trigger both NPC emergency braking AND pedestrian high-speed vehicle evasion
+    CrowdTrafficSimulation alertSim{};
+    alertSim.initialize(8U, 4U);
+    const Vec3 ped0Pos = alertSim.pedestrians()[0].position;
+    PlayerTrafficContext dangerCtx{};
+    dangerCtx.vehiclePosition = {ped0Pos.x - 0.5f, 0.0f, ped0Pos.z + 7.5f};
+    dangerCtx.vehicleVelocity = {0.0f, 0.0f, -18.0f};
+    dangerCtx.playerInVehicle = true;
+    dangerCtx.vehicleActive = true;
+    alertSim.step(1.0f / 30.0f, 0U, dangerCtx.vehiclePosition, 0.0f, dangerCtx);
+    RYK_CHECK(alertSim.pedestrians()[0].evadingVehicle);
+
+    // Also verify NPC emergency braking sets meta[1] bit 2 (0x4)
+    CrowdTrafficSimulation npcBrakeSim{};
+    npcBrakeSim.initialize(4U, 4U);
+    const auto leadNpc = npcBrakeSim.trafficVehicles()[0];
+    const float dirZ = (leadNpc.laneIndex == 0U) ? -1.0f : 1.0f;
+    PlayerTrafficContext npcBlockCtx{};
+    npcBlockCtx.vehiclePosition = {leadNpc.position.x, 0.0f, leadNpc.position.z + dirZ * 7.0f};
+    npcBlockCtx.vehicleVelocity = {0.0f, 0.0f, 0.0f};
+    npcBlockCtx.playerInVehicle = true;
+    npcBlockCtx.vehicleActive = true;
+    npcBrakeSim.step(1.0f / 30.0f, 0U, npcBlockCtx.vehiclePosition, 0.0f, npcBlockCtx);
+
+    DynamicEntitySceneSync alertSync{};
+    alertSync.buildFrameData(car, alertSim, 1.25f);
+    RYK_CHECK((alertSync.pedestrianInstances()[0].meta[1] & 2U) != 0U);
+    const Mat4 evadeTorso = alertSync.pedestrianBoneMatrices()[1U];
+    RYK_CHECK(std::fabs(evadeTorso.m[6]) > 0.20f); // Forward panic lean pitch (~-0.26 rad -> |sin| ~= 0.257)
+
+    DynamicEntitySceneSync npcBrakeSync{};
+    npcBrakeSync.buildFrameData(car, npcBrakeSim, 1.25f);
+    RYK_CHECK(npcBrakeSync.vehicleInstances().size() >= 2U);
+    RYK_CHECK((npcBrakeSync.vehicleInstances()[1].meta[1] & 4U) != 0U); // Emergency-braking NPC car brake flare active
+}
+
 } // namespace
 
 int main() {
@@ -2821,7 +2985,9 @@ int main() {
     testPhase13ZeroAllocSpatialGridReactiveBrakingHornAndPedEvasion();
     testPhase13DualToneTrafficHornAudioDspAndSanitization();
     testPhase13SaveSchemaV4Sha256AndColliderSafeVehicleSpawn();
+    testPhase14ZeroAllocTop32LightCullerAndBrakeFlare();
+    testPhase14VehicleBrakeFlagAndPedestrianPanicDodgeAnimation();
 
-    std::printf("[Ryokuen Phase 13 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
+    std::printf("[Ryokuen Phase 14 Host ASan/UBSan Gate] Checks Run: %d, Failed: %d\n", gTestsRun, gTestsFailed);
     return (gTestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
